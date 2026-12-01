@@ -3171,6 +3171,14 @@ mod client_auth_tests {
 
         empty.client_secret = "real-secret".to_string();
         assert!(!client_secret_matches(&empty, ""));
-        assert!(client_secret_matches(&empty, "real-secret"));
+        // A legacy plaintext record is not a usable credential after cutover.
+        assert!(!client_secret_matches(&empty, "real-secret"));
+
+        // A v1 at-rest record verifies the presented raw secret, and still
+        // rejects empty or incorrect presentations.
+        let stored = empty.for_storage();
+        assert!(!client_secret_matches(&stored, ""));
+        assert!(!client_secret_matches(&stored, "wrong-secret"));
+        assert!(client_secret_matches(&stored, "real-secret"));
     }
 }
