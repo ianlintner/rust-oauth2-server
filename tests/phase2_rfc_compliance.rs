@@ -665,6 +665,75 @@ async fn rfc7523_client_secret_jwt_authentication() {
     );
 }
 
+/// RFC 7523 §3 item 4: an assertion whose `exp` is further ahead than the
+/// server's replay-retention window must be rejected, otherwise the `jti`
+/// could be forgotten while the assertion is still acceptable (CWE-294).
+///
+/// @rfc 7523
+/// @section 3
+/// @requirement Reject client assertions whose lifetime exceeds the replay retention window.
+#[actix_web::test]
+async fn client_assertion_with_excessive_lifetime_is_rejected() {
+    const ISSUER: &str = "https://auth.example.com";
+
+    let mut client = Client::new(
+        "client_hmac_long_lived".to_string(),
+        "super_secret_for_jwt_test_1234".to_string(),
+        vec!["https://app.example/cb".to_string()],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "JWT HMAC Client".to_string(),
+    );
+    client.token_endpoint_auth_method = "client_secret_jwt".to_string();
+
+    let (token_pool, client_actor, auth_actor, jwt_secret, metrics, oidc_config) =
+        setup_phase2_context(vec![client.clone()], ISSUER).await;
+    let keyset = Arc::new(RwLock::new(oauth2_core::models::key_set::KeySet::default()));
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(token_pool))
+            .app_data(web::Data::new(client_actor))
+            .app_data(web::Data::new(auth_actor))
+            .app_data(web::Data::new(jwt_secret))
+            .app_data(web::Data::new(metrics))
+            .app_data(web::Data::new(oidc_config))
+            .app_data(web::Data::new(keyset))
+            .app_data(web::Data::new(false))
+            .service(web::scope("/oauth").route(
+                "/token",
+                web::post().to(oauth2_actix::handlers::oauth::token),
+            )),
+    )
+    .await;
+
+    let now = chrono::Utc::now().timestamp();
+    let claims = serde_json::json!({
+        "iss": "client_hmac_long_lived",
+        "sub": "client_hmac_long_lived",
+        "aud": format!("{}/oauth/token", ISSUER),
+        "exp": now + 3600,
+        "iat": now,
+        "jti": uuid::Uuid::new_v4().to_string()
+    });
+    let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    let key = jsonwebtoken::EncodingKey::from_secret(client.client_secret.as_bytes());
+    let assertion = jsonwebtoken::encode(&header, &claims, &key).expect("encode JWT");
+
+    let form_body = format!(
+        "grant_type=client_credentials&client_id=client_hmac_long_lived\
+         &client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer\
+         &client_assertion={assertion}&scope=read"
+    );
+    let req = test::TestRequest::post()
+        .uri("/oauth/token")
+        .insert_header(("Content-Type", "application/x-www-form-urlencoded"))
+        .set_payload(form_body)
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 401, "long-lived assertion must be rejected");
+}
+
 /// RFC 7523: client_secret_jwt with wrong secret must fail.
 ///
 /// @rfc 7523
