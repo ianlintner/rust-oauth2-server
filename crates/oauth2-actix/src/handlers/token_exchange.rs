@@ -146,7 +146,9 @@ pub(crate) async fn exchange(
         mtls_subject_dn,
         mtls_san_uri,
         mtls_san_dns,
-    )?;
+        None, // persistent replay check is wired at the token endpoint
+    )
+    .await?;
 
     // Client authentication succeeded; a CIMD client may now be persisted so
     // the tokens issued below satisfy the foreign key on `clients(client_id)`.

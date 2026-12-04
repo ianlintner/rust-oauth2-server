@@ -31,18 +31,19 @@ pub enum ObserveResult {
     Fresh,
     /// The pair has already been observed — reject the assertion as a replay.
     Replay,
+    /// The guard is full. The assertion must be rejected: evicting an
+    /// existing id would re-open replay for that still-valid assertion.
+    CapacityExhausted,
 }
 
-/// Default hard cap on in-memory entries. Beyond this size the oldest
-/// entries (regardless of TTL) are dropped so a pathological client
-/// cannot exhaust memory by rotating `jti` values.
+/// Default hard cap on in-memory entries. When full, new assertions are
+/// rejected rather than evicting still-valid ids (which would re-open replay).
 const DEFAULT_MAX_ENTRIES: usize = 100_000;
-/// Upper bound on how long any single entry may live. RFC 7523 §3 does
-/// not cap `exp`, but accepting an assertion with a multi-day window
-/// would turn the guard into a near-permanent store. Five minutes is
-/// comfortably past a typical clock-skew allowance and more than long
-/// enough to cover the real replay risk window.
-const MAX_TTL_SECS: u64 = 300;
+
+/// Maximum accepted lifetime of a client assertion (RFC 7523 §3 item 4).
+/// Replay state is retained for this whole window, so an assertion cannot be
+/// replayed after the guard forgets its `jti`.
+pub const MAX_ASSERTION_LIFETIME_SECS: u64 = 300;
 
 #[derive(Debug)]
 pub struct JtiReplayGuard {
@@ -75,12 +76,21 @@ impl JtiReplayGuard {
         }
     }
 
+    /// Test-only: simulate a process restart by forgetting all ids.
+    #[doc(hidden)]
+    pub fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .seen
+            .clear();
+    }
+
     /// Record `(client_id, jti)` with the assertion's remaining validity.
     ///
     /// Returns [`ObserveResult::Replay`] when the pair was already seen and
     /// its previous entry has not yet expired.
     pub fn observe(&self, client_id: &str, jti: &str, ttl: Duration) -> ObserveResult {
-        let ttl = ttl.min(Duration::from_secs(MAX_TTL_SECS));
         let now = Instant::now();
         let expires_at = now + ttl;
         let key = format!("{client_id}\0{jti}");
@@ -98,13 +108,10 @@ impl JtiReplayGuard {
             }
         }
 
-        // Hard cap — drop an arbitrary entry before inserting when full.
-        // Avoids unbounded growth; the TTL sweep above usually keeps the
-        // map well under the cap.
+        // Hard cap — reject the new assertion rather than forgetting a
+        // still-valid id: eviction would re-open replay for that assertion.
         if inner.seen.len() >= self.max_entries {
-            if let Some(k) = inner.seen.keys().next().cloned() {
-                inner.seen.remove(&k);
-            }
+            return ObserveResult::CapacityExhausted;
         }
 
         inner.seen.insert(key, expires_at);
@@ -115,6 +122,11 @@ impl JtiReplayGuard {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap().seen.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -156,29 +168,41 @@ mod tests {
     }
 
     #[test]
-    fn ttl_is_capped_at_max() {
-        // A caller requesting a 1-hour TTL should be silently clamped.
-        // This is an internal invariant — no public accessor for entry
-        // TTL, so assert indirectly by confirming observe() never panics
-        // and the resulting entry does not prevent re-observation after
-        // the cap elapses. (We don't wait 5 minutes in this test; we
-        // simply confirm the clamp does not reject the first observation.)
-        let guard = JtiReplayGuard::new();
+    fn entry_is_retained_for_full_ttl() {
+        // The lifetime bound is enforced by the caller; the guard keeps the
+        // id for the entire TTL it is given (no silent five-minute clamp).
+        let guard = JtiReplayGuard::with_capacity(4);
         assert_eq!(
-            guard.observe("c", "j", Duration::from_secs(86_400)),
+            guard.observe("c", "j", Duration::from_secs(3)),
             ObserveResult::Fresh
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            guard.observe("c", "j", Duration::from_secs(3)),
+            ObserveResult::Replay
         );
     }
 
     #[test]
-    fn cap_drops_entries_to_stay_bounded() {
+    fn jti_guard_full_rejects_new_instead_of_forgetting_old() {
         let guard = JtiReplayGuard::with_capacity(4);
-        for i in 0..8 {
+        for i in 0..4 {
             assert_eq!(
                 guard.observe("c", &format!("j-{i}"), Duration::from_secs(60)),
                 ObserveResult::Fresh
             );
         }
-        assert!(guard.len() <= 4, "entries must be bounded by max_entries");
+        assert_eq!(guard.len(), 4);
+        // A full guard must not evict a still-valid id to make room.
+        assert_eq!(
+            guard.observe("c", "j-4", Duration::from_secs(60)),
+            ObserveResult::CapacityExhausted
+        );
+        assert_eq!(guard.len(), 4);
+        // The original assertion is still remembered, so its replay is caught.
+        assert_eq!(
+            guard.observe("c", "j-0", Duration::from_secs(60)),
+            ObserveResult::Replay
+        );
     }
 }
