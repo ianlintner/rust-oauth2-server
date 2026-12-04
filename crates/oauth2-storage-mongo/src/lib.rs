@@ -520,6 +520,21 @@ impl Storage for MongoStorage {
             .map_err(Self::mongo_err_to_oauth)
     }
 
+    async fn consume_refresh_token(&self, refresh_token: &str) -> Result<bool, OAuth2Error> {
+        // Stored refresh tokens are h1$ verifiers; hash the presented value so
+        // this conditional write targets the same row get_token_by_refresh_token
+        // restored (which carries the raw value).
+        let lookup = oauth2_core::at_rest::hash_bearer(refresh_token);
+        self.tokens
+            .update_one(
+                doc! { "refresh_token": lookup, "revoked": false },
+                doc! { "$set": { "revoked": true } },
+            )
+            .await
+            .map(|r| r.modified_count > 0)
+            .map_err(Self::mongo_err_to_oauth)
+    }
+
     async fn revoke_token_by_id(&self, id: &str) -> Result<u64, OAuth2Error> {
         self.tokens
             .update_one(
@@ -570,12 +585,15 @@ impl Storage for MongoStorage {
             }))
     }
 
-    async fn mark_authorization_code_used(&self, code: &str) -> Result<(), OAuth2Error> {
+    async fn mark_authorization_code_used(&self, code: &str) -> Result<bool, OAuth2Error> {
         let code = oauth2_core::at_rest::protect_bearer(code);
         self.authorization_codes
-            .update_one(doc! { "code": code }, doc! { "$set": { "used": true } })
+            .update_one(
+                doc! { "code": code, "used": false },
+                doc! { "$set": { "used": true } },
+            )
             .await
-            .map(|_| ())
+            .map(|r| r.modified_count > 0)
             .map_err(Self::mongo_err_to_oauth)
     }
 
