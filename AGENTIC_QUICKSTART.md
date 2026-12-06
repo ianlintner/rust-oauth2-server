@@ -171,7 +171,8 @@ and deploy the `e2e-kind` overlay:
 kind create cluster --name oauth2-test
 docker build -t example/oauth2-server:test .
 kind load docker-image example/oauth2-server:test --name oauth2-test
-kubectl apply -k k8s/overlays/e2e-kind
+kubectl create namespace oauth2-server --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -k k8s/overlays/e2e-kind -n oauth2-server
 kubectl port-forward -n oauth2-server svc/oauth2-server 8080:80
 curl http://localhost:8080/health
 ```

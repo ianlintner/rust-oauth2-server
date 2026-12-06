@@ -130,10 +130,11 @@ Remember that Okta and Auth0 routes currently return `503` by design.
 There are two different operations:
 
 - **JWT secret rotation**: rotate `OAUTH2_JWT_SECRET`, redeploy, and expect existing HS256-signed tokens to stop validating
-- **keyset rotation**: `POST /admin/keys/rotate` with an authenticated admin
-  session (it generates a new RS256 key; the old key stays in JWKS for
-  `OAUTH2_JWT_KEY_ROTATION_GRACE_HOURS`, default 24). This server has no
-  `/admin/api/*` routes.
+- **keyset rotation**: `POST /admin/api/keys/rotate` with an authenticated
+  admin session (it generates a new RS256 key; the old key stays in JWKS for
+  `OAUTH2_JWT_KEY_ROTATION_GRACE_HOURS`, default 24). `GET /admin/keys` is the
+  HTML dashboard page; the JSON admin API lives under `/admin/api/*` and the
+  key endpoints are `/admin/api/keys` and `/admin/api/keys/rotate`.
 
 After rotation, verify:
 

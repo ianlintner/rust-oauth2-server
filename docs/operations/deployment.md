@@ -101,11 +101,14 @@ Standard overlays:
 - `k8s/overlays/production-distributed`
 - `k8s/overlays/e2e-kind`, `e2e-kind-extended`, `e2e-kind-observability` (CI / local kind)
 
-Deploy an overlay (the base ships `k8s/base/namespace.yaml` — namespace
-`oauth2-server` — so `-n` is only needed if you also patch the namespace):
+Deploy an overlay. The `k8s/base` kustomization does **not** include
+`namespace.yaml` and the overlays do not set a `namespace:`, so create the
+namespace and pass `-n` explicitly or the objects land in the context's default
+namespace:
 
 ```bash
-kubectl apply -k k8s/overlays/production
+kubectl create namespace oauth2-server --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -k k8s/overlays/production -n oauth2-server
 ```
 
 For the full manifest-level guide, use [the Kubernetes README](https://github.com/ianlintner/rust-oauth2-server/blob/main/k8s/README.md).

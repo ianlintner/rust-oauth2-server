@@ -26,8 +26,11 @@
 accepts either an authenticated admin **session** (`role == "admin"` or an
 email listed in `OAUTH2_ADMIN_EMAILS`) or a **bearer token** issued to a
 `client_id` in `OAUTH2_ADMIN_CLIENT_IDS` that carries the `admin` scope (empty
-list = denied). Unauthenticated or non-admin callers are redirected to
-`/auth/login`. `/events/*` has its own bearer-token check
+list = denied). Unauthenticated session callers are redirected to
+`/auth/login`; an invalid bearer token gets `401 invalid_token`, and an
+authenticated non-admin gets `403 insufficient_permissions` on `/admin/api/*`
+paths or a 302 to `/error?error=forbidden&error_code=403` on HTML paths.
+`/events/*` has its own bearer-token check
 (`OAUTH2_EVENTS_INGEST_BEARER_TOKEN`), not the admin guard.
 
 ---
@@ -38,7 +41,8 @@ This page covers the operator-facing HTTP surface: the admin UI, JSON admin API,
 
 All `/admin/*` routes are protected by `AdminGuard`.
 
-- unauthenticated requests are redirected to `/auth/login`
+- unauthenticated session requests are redirected to `/auth/login`; invalid bearer tokens receive `401 invalid_token`
+- authenticated non-admins receive `403 insufficient_permissions` on `/admin/api/*` paths, or a 302 to `/error?error=forbidden&error_code=403` on HTML paths
 - only admin users should use the admin UI and admin JSON API
 - the seed admin account is configured with `OAUTH2_SEED_USERNAME`, `OAUTH2_SEED_PASSWORD`, and `OAUTH2_SEED_EMAIL`
 
@@ -61,7 +65,7 @@ The UI routes exist only for `GET`; the data behind them comes from the
 
 ## Admin JSON endpoints
 
-All of these are under `/admin/api` and are protected by `AdminGuard`.
+Most of these endpoints are under `/admin/api` and are protected by `AdminGuard`.
 
 | Route                                        | Methods              | Purpose                                   |
 | -------------------------------------------- | -------------------- | ----------------------------------------- |
@@ -86,12 +90,13 @@ All of these are under `/admin/api` and are protected by `AdminGuard`.
 | `/admin/api/audit`                           | `GET`                | Audit log.                                |
 | `/admin/api/device`, `/admin/api/device/{code}/expire` | `GET`, `POST` | Device authorizations.            |
 | `/admin/api/events/recent`                   | `GET`                | Recent events feed.                       |
-| `/admin/api/resources` (and `/resources/{id}`) | `GET`, `POST`, `DELETE` | Protected-resource registry (RFC 8707/9728). |
-| `/admin/api/trusted-issuers` (and `/{id}`)   | `GET`, `POST`, `DELETE` | Trusted issuers (RFC 7523 JWT bearer).   |
+| `/admin/resources` (and `/admin/resources/{id}`) | `GET`, `POST`, `DELETE` | Protected-resource registry (RFC 8707/9728); registered directly under `/admin`, not `/admin/api`. |
+| `/admin/trusted-issuers` (and `/{id}`)   | `GET`, `POST`, `DELETE` | Trusted issuers (RFC 7523 JWT bearer); registered directly under `/admin`, not `/admin/api`.      |
 
 Outside `/admin/api`, client creation also exists as `POST
 /admin/clients/register` (same admin guard; the path the UI and Quickstart
-use).
+use), and the resource and trusted-issuer registries above live directly under
+`/admin`.
 
 !!! note
 Admin access is either an admin session cookie or (for machine callers) a

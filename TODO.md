@@ -44,7 +44,7 @@ This document tracks planned enhancements for the OAuth2 server.
   - Passwordless authentication
   - Multi-device credentials
 
-- [x] ~~**JWT key rotation**~~ — shipped: `POST /admin/keys/rotate` with a grace
+- [x] ~~**JWT key rotation**~~ — shipped: `POST /admin/api/keys/rotate` with a grace
   period (`OAUTH2_JWT_KEY_ROTATION_GRACE_HOURS`) and a JWKS endpoint
   (`/.well-known/jwks.json`). Still open: scheduled/automatic rotation and
   algorithm agility (see the README "Roadmap: key strength" note).
