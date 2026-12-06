@@ -10,7 +10,7 @@ This is useful for local automation and demos, but it is intentionally small. It
 - exchange authorization codes
 - introspect and revoke tokens
 - fetch health, readiness, metrics, and discovery documents
-- call the admin client-registration endpoint
+- call the admin client-registration endpoint and list/delete clients and tokens
 
 ## Important limitations
 
@@ -71,6 +71,9 @@ npm run dev
 | `refresh_token` | refresh-token request |
 | `introspect_token` | token introspection |
 | `revoke_token` | token revocation |
+| `list_clients` | list clients (`/admin/api/clients`) |
+| `list_tokens` | list tokens (`/admin/api/tokens`) |
+| `delete_client` | delete a client |
 | `get_health` | health probe |
 | `get_readiness` | readiness probe |
 | `get_metrics` | raw Prometheus metrics |

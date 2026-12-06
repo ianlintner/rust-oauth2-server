@@ -130,7 +130,10 @@ Remember that Okta and Auth0 routes currently return `503` by design.
 There are two different operations:
 
 - **JWT secret rotation**: rotate `OAUTH2_JWT_SECRET`, redeploy, and expect existing HS256-signed tokens to stop validating
-- **keyset rotation**: use `POST /admin/api/keys/rotate` when you are using managed signing keys and an authenticated admin session
+- **keyset rotation**: `POST /admin/keys/rotate` with an authenticated admin
+  session (it generates a new RS256 key; the old key stays in JWKS for
+  `OAUTH2_JWT_KEY_ROTATION_GRACE_HOURS`, default 24). This server has no
+  `/admin/api/*` routes.
 
 After rotation, verify:
 

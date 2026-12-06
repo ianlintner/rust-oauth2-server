@@ -164,7 +164,7 @@ Please perform these implementation steps following the project's patterns:
      ```
 
 8. **Add OpenAPI Documentation** (if public endpoint):
-   - Location: `crates/oauth2-openapi/src/spec.rs`
+   - Location: `crates/oauth2-openapi/src/lib.rs` (path stubs anchored with `#[utoipa::path]`)
    - Add endpoint spec following OpenAPI 3.0:
      ```rust
      openapi.paths.add(
@@ -275,7 +275,7 @@ Please perform these implementation steps following the project's patterns:
 - [Actix-web Documentation](https://actix.rs/)
 - [Handler Examples](../crates/oauth2-actix/src/handlers/)
 - [Testing Patterns](../tests/rfc_compliance.rs)
-- [OpenAPI Spec](../crates/oauth2-openapi/src/spec.rs)
+- [OpenAPI Spec](../crates/oauth2-openapi/src/lib.rs)
 
 ## Example Usage
 

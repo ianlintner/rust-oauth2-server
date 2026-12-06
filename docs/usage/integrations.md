@@ -95,6 +95,9 @@ The repository includes a separate Node.js stdio server in `mcp-server/`.
 | `refresh_token`     | Refresh-token request                   |
 | `introspect_token`  | Token introspection                     |
 | `revoke_token`      | Token revocation                        |
+| `list_clients`      | List clients via `/admin/api/clients`   |
+| `list_tokens`       | List tokens via `/admin/api/tokens`     |
+| `delete_client`     | Delete a client                         |
 | `get_health`        | Health probe                            |
 | `get_readiness`     | Readiness probe                         |
 | `get_metrics`       | Metrics fetch                           |
@@ -102,8 +105,10 @@ The repository includes a separate Node.js stdio server in `mcp-server/`.
 
 ### Important limitations
 
-- the wrapper is **not** browser/session aware
-- `register_client` targets the admin-protected endpoint `POST /admin/clients/register`
+- the wrapper is **not** browser/session aware; client-registration
+  (`POST /admin/clients/register`) is admin-guarded, so point the wrapper at a
+  server whose registration path you can reach (bearer admin client or by
+  posting with a session cookie yourself)
 - `refresh_token` exists as a tool, but default server configs still reject the refresh grant unless you explicitly enable it
 - it does **not** provide general user CRUD or admin-dashboard automation
 
@@ -112,8 +117,7 @@ Quick setup:
 ```bash
 cd mcp-server
 npm install
-cp .env.example .env
-npm start
+npm start                    # = node src/index.js (stdio); see mcp-server/README.md for client config
 ```
 
 Then point your MCP client at `mcp-server/src/index.js` with `OAUTH2_BASE_URL` set to the running server. The fuller repo-local guide lives in `mcp-server/README.md`.

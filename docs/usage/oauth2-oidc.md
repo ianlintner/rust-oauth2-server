@@ -121,6 +121,12 @@ Both endpoints require client authentication by default. Two methods are support
 | `client_secret_post`  | Send `client_id` and `client_secret` as form fields (shown in the examples) |
 | `client_secret_basic` | Send credentials as an HTTP Basic `Authorization` header                        |
 
+Each client now authenticates with the method it registered in
+`token_endpoint_auth_method` (shared with the token endpoint). A
+`private_key_jwt` / `client_secret_jwt` client must present a client
+assertion at introspection and revocation too — a leftover shared secret no
+longer works there, and mTLS methods are rejected at these endpoints for now.
+
 The discovery document at `/.well-known/openid-configuration` advertises the supported methods in `introspection_endpoint_auth_methods_supported` and `revocation_endpoint_auth_methods_supported`.
 
 Validate a token (`client_secret_post`):
@@ -220,7 +226,8 @@ curl -X POST http://localhost:8080/oauth/par \
   -d "code_challenge_method=S256"
 ```
 
-The response returns `request_uri` (valid for 60 seconds) and `expires_in`. Use the `request_uri` in the authorization redirect:
+The response returns `request_uri` and `expires_in` (60 seconds). Use the
+`request_uri` in the authorization redirect:
 
 ```text
 http://localhost:8080/oauth/authorize?request_uri=REQUEST_URI&client_id=YOUR_CLIENT_ID
@@ -228,7 +235,10 @@ http://localhost:8080/oauth/authorize?request_uri=REQUEST_URI&client_id=YOUR_CLI
 
 ## Dynamic Client Registration (RFC 7591 / RFC 7592)
 
-Register a client programmatically without admin involvement.
+Register a client programmatically without admin involvement. The endpoint is
+**off by default** — enable it with `OAUTH2_DYNAMIC_REGISTRATION_ENABLED=true`
+(otherwise the request is refused with `access_denied`). Privileged scopes
+(`admin`, `write`) cannot be requested here.
 
 Register a new client:
 
@@ -311,9 +321,12 @@ curl http://localhost:8080/oauth/userinfo \
   -H "Authorization: Bearer ACCESS_TOKEN"
 ```
 
-## Registration is admin-scoped
+## Registration is admin-scoped by default
 
-Dynamic client registration for this project is intentionally an admin workflow, not an anonymous public registration endpoint.
+Public RFC 7591 registration (`POST /connect/register`) exists but is gated
+behind `OAUTH2_DYNAMIC_REGISTRATION_ENABLED` (default `false`), and privileged
+scopes (`admin`, `write`) are rejected there. The default way to create a
+client is the admin workflow:
 
 - Route: `POST /admin/clients/register`
 - Authentication: admin session required

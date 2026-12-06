@@ -120,10 +120,10 @@ These are the best place to continue if you want dashboards or alert rules rathe
 
 ## Benchmarks and performance reports
 
-Performance comparisons are generated into:
-
-- `benchmarks/results/comparison-report.md`
-- `benchmarks/results/comparison-data.csv`
+Performance comparisons are generated into the git-ignored `benchmarks/results/`
+directory by the weekly workflow (`comparison-report.md`,
+`comparison-data.csv`); download the `benchmark-results-<run_number>` artifact to
+read a hosted run, or run `benchmarks/run-benchmarks.sh` locally.
 
 The benchmark harness guide lives in the repo-local `benchmarks/README.md` file.
 
