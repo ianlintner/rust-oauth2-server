@@ -108,7 +108,7 @@ impl Storage for GatedStorage {
         Ok(None)
     }
     async fn mark_authorization_code_used(&self, _code: &str) -> Result<bool, OAuth2Error> {
-        Ok(true)
+        Ok(false)
     }
 }
 
