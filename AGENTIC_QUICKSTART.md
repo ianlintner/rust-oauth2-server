@@ -27,10 +27,10 @@ Skills are structured prompts for complex, multi-step tasks.
 - **oauth2-test-flow** - Test OAuth2 flows end-to-end
 - **oauth2-register-client** - Register OAuth2 clients
 - **oauth2-debug-token** - Debug JWT token issues
-- **rfc-compliance-check** - Verify RFC compliance
-- **db-migration** - Create database migrations
-- **deploy-k8s** - Deploy to Kubernetes
-- **add-endpoint** - Add new HTTP endpoints
+- `rfc-compliance-check` - Verify RFC compliance
+- `db-migration` - Create database migrations
+- `deploy-k8s` - Deploy the Kustomize manifests to Kubernetes
+- `add-endpoint` - Add new HTTP endpoints
 
 **Usage**: `"Use the oauth2-test-flow skill to test authorization code + PKCE"`
 
@@ -41,11 +41,11 @@ Skills are structured prompts for complex, multi-step tasks.
 **Available Commands:**
 - `/test` - Run tests with filters
 - `/ci` - Run CI gate checks
-- `/deploy` - Deploy to environment
+- `/deploy` - Deploy Kustomize overlays to an environment
 - `/rfc` - Check RFC compliance
 - `/security` - Run security scans
 - `/migrate` - Create migration
-- `/docs` - Generate documentation
+- `/docs` - Build the MkDocs docs site
 - `/benchmark` - Run benchmarks
 
 ### Agent Instructions - Specialized Expertise
@@ -87,12 +87,13 @@ See [`mcp-server/README.md`](mcp-server/README.md) for configuration.
 1. **Clone and Build**
 
    ```bash
-   git clone https://github.com/ianlintner/rust_oauth2_server.git
-   cd rust_oauth2_server
+   git clone https://github.com/ianlintner/rust-oauth2-server.git
+   cd rust-oauth2-server
    cargo build
    ```
 
-2. **Run Database Migrations**
+2. **Run Database Migrations** (only needed for Postgres; the default SQLite
+   path initializes its schema at startup)
 
    ```bash
    ./scripts/migrate.sh
@@ -101,7 +102,8 @@ See [`mcp-server/README.md`](mcp-server/README.md) for configuration.
 3. **Start the Server**
 
    ```bash
-   export OAUTH2_JWT_SECRET="your-secret-key-at-least-32-characters-long"
+   cp .env.example .env
+   # set OAUTH2_JWT_SECRET, OAUTH2_SESSION_KEY, OAUTH2_SEED_PASSWORD
    cargo run
    ```
 
@@ -159,38 +161,25 @@ Notes:
 - Builds the container image via `Dockerfile` (Linux build) so it works on macOS.
 - Cleans up the namespace and cluster by default (set `--keep-cluster` / `--keep-namespace` to debug).
 
-1. **Install KIND**
+CI uses this script through `.github/workflows/reusable-kind-e2e.yml`
+(`scripts/e2e_kind.sh` and `scripts/e2e_kind_extended.sh` share that workflow
+file). For a manual cluster, install kind per the
+[official instructions](https://kind.sigs.k8s.io/docs/user/quick-start/#installation)
+and deploy the `e2e-kind` overlay:
 
-   ```bash
-   curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64
-   chmod +x ./kind
-   sudo mv ./kind /usr/local/bin/kind
-   ```
+```bash
+kind create cluster --name oauth2-test
+docker build -t example/oauth2-server:test .
+kind load docker-image example/oauth2-server:test --name oauth2-test
+kubectl create namespace oauth2-server --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -k k8s/overlays/e2e-kind -n oauth2-server
+kubectl port-forward -n oauth2-server svc/oauth2-server 8080:80
+curl http://localhost:8080/health
+```
 
-2. **Create Cluster**
-
-   ```bash
-   kind create cluster --name oauth2-test
-   ```
-
-3. **Build and Load Image**
-
-   ```bash
-   docker build -t docker.io/ianlintner068/oauth2-server:test .
-   kind load docker-image docker.io/ianlintner068/oauth2-server:test --name oauth2-test
-   ```
-
-4. **Deploy**
-
-   ```bash
-   kubectl apply -k k8s/base
-   ```
-
-5. **Test**
-   ```bash
-   kubectl port-forward -n oauth2-server svc/oauth2-server 8080:80
-   curl http://localhost:8080/health
-   ```
+The `e2e-kind` overlay pins the image to the `test` tag; `scripts/e2e_kind.sh
+--image <ref>` builds and loads it for you. See
+[`k8s/README.md`](k8s/README.md) for the overlay inventory.
 
 ### Production Deployment
 
@@ -275,47 +264,41 @@ kubectl apply -k k8s/overlays/production
 ## Project Structure
 
 ```
-rust_oauth2_server/
+rust-oauth2-server/                 # Cargo workspace root (binary crate `rust_oauth2_server`)
 ├── .github/
-│   ├── agents/              # Agent instruction files
-│   │   ├── development.md   # Development guidelines
-│   │   ├── operations.md    # Operations procedures
-│   │   ├── database.md      # Database operations
-│   │   └── security.md      # Security practices
-│   └── workflows/           # CI/CD pipelines
-│       ├── ci.yml           # Main CI pipeline
-│       └── e2e-kind.yml     # E2E tests with KIND
-├── docs/                    # Documentation
-│   ├── api/                 # API reference
-│   ├── architecture/        # Architecture docs
-│   ├── flows/               # OAuth2 flow guides
-│   ├── getting-started/     # Getting started guides
-│   ├── deployment/          # Deployment guides
-│   └── operations/          # Operational runbooks
-├── k8s/                     # Kubernetes manifests
-│   ├── base/                # Base resources
-│   └── overlays/            # Environment-specific overlays
-│       ├── dev/
-│       ├── staging/
-│       └── production/
+│   ├── agents/              # Agent instruction files (development, operations, database, security, …)
+│   └── workflows/           # CI/CD pipelines (ci.yml, e2e-kind.yml, security-scan.yml, …)
+├── crates/                  # Workspace member crates
+│   ├── oauth2-actix/        # HTTP handlers (actix-web), middleware, actors
+│   ├── oauth2-config/       # Runtime configuration
+│   ├── oauth2-core/         # Domain models (Client, Token, User, Claims, …)
+│   ├── oauth2-events/       # Event bus and backends
+│   ├── oauth2-observability/# Metrics / tracing
+│   ├── oauth2-openapi/      # OpenAPI spec export
+│   ├── oauth2-ports/        # Storage trait abstraction
+│   ├── oauth2-server/       # Server wiring (lib.rs) + conformance mode
+│   ├── oauth2-social-login/ # Social login providers
+│   ├── oauth2-storage-factory/
+│   ├── oauth2-storage-mongo/
+│   └── oauth2-storage-sqlx/ # SQLite / PostgreSQL
+├── docs/                    # MkDocs site (see mkdocs.yml) plus repo-local design docs
+│   ├── getting-started/     # Quickstart and configuration
+│   ├── usage/               # OAuth/OIDC, admin API, integrations
+│   ├── agents/              # Agent & A2A OAuth
+│   ├── operations/          # Deployment, observability, runbooks
+│   └── development/         # Architecture, extending, testing, contributing
+├── k8s/                     # Kustomize base, components, and overlays
+│   ├── base/                # Shared resources
+│   └── overlays/            # dev, staging, production, production-distributed, e2e-kind*
 ├── mcp-server/              # MCP server for AI integration
-│   ├── src/
-│   │   └── index.js         # Main MCP server
-│   ├── package.json
-│   └── README.md
+│   └── src/index.js         # Main MCP server
 ├── migrations/              # Database migrations
-│   └── sql/                 # Flyway SQL migrations
-├── src/                     # Rust source code
-│   ├── actors/              # Actor implementations
-│   ├── handlers/            # HTTP handlers
-│   ├── models/              # Data models
-│   ├── services/            # Business logic
-│   └── main.rs              # Entry point
-├── tests/                   # Tests
-│   ├── features/            # BDD feature files
-│   ├── bdd.rs               # BDD test runner
-│   └── integration.rs       # Integration tests
-├── Cargo.toml               # Rust dependencies
+│   └── sql/                 # Flyway SQL migrations (V1–V32)
+├── src/
+│   └── main.rs              # Thin binary: calls oauth2_server::run()
+├── tests/                   # Root-crate integration, compliance and BDD tests
+│   └── features/            # Cucumber BDD feature files
+├── Cargo.toml               # Workspace + binary crate manifest
 ├── Dockerfile               # Container image
 ├── docker-compose.yml       # Docker Compose config
 └── README.md                # Main documentation

@@ -28,8 +28,8 @@
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --verbose --all-features --locked
-python3 -m mkdocs build --strict  # if docs changed
+cargo test --verbose --all-features --locked  # or: cargo nextest run --all-features --locked (CI runner)
+python3 -m mkdocs build --strict  # if docs changed (requires pip install -r requirements-docs.txt)
 ```
 
 ---

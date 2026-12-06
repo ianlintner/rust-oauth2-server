@@ -76,9 +76,9 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 A complete OAuth2 / OIDC authorization server written in Rust, using Actix-web
 and the Actix actor model. Hosted in a Cargo workspace.
 
-- **Branch for active development:** `claude/oauth2-spec-audit-UheZ5`
+- **Branch for active development:** `main` (branch off `main` for every change)
 - **Authoritative roadmap:** `docs/oauth2-spec-audit.md`
-- **Crate version:** `0.6.2`
+- **Version:** binary crate `rust_oauth2_server` `1.1.0` (root `Cargo.toml`); library crates `0.6.2`
 
 ---
 
@@ -99,7 +99,7 @@ crates/
   oauth2-openapi/     OpenAPI spec export
   oauth2-social-login/ GitHub / Google / Microsoft social login
 
-migrations/sql/       Flyway-style versioned SQL migrations (V1__…V12__)
+migrations/sql/       Flyway-style versioned SQL migrations (V1__…V32__)
 tests/                Root-crate integration tests (see below)
 docs/                 Design docs, spec audit
 ```
@@ -121,15 +121,11 @@ TokenActor::with_events(storage, jwt_secret, issuer, event_bus) -> Self
 .with_access_tokens_opaque(bool) -> Self
 ```
 
-**Every call site must supply `issuer`.** There are currently 4 external call
-sites that must be kept in sync whenever the signature changes:
-
-| File | Notes |
-|---|---|
-| `tests/opaque_tokens.rs` | `"http://localhost"` |
-| `tests/security_http.rs` (×2) | `"http://localhost"` |
-| `tests/device_flow.rs` | `"http://localhost"` |
-| `crates/oauth2-server/src/lib.rs` | uses `issuer.clone()` from config |
+**Every call site must supply `issuer`.** Call sites are not enumerable by hand
+any more — 60+ test files construct a `TokenActor` — so after changing the
+signature run `cargo check --all-targets --all-features` and fix every
+compile error it reports. (`tests/security_http.rs` and
+`crates/oauth2-server/src/lib.rs` are the stable ones to know about.)
 
 ### `Claims::new()` — `crates/oauth2-core/src/models/token.rs`
 
@@ -137,7 +133,7 @@ sites that must be kept in sync whenever the signature changes:
 Claims::new(subject, client_id, scope, duration_seconds, issuer: &str) -> Self
 ```
 
-Fifth parameter `issuer` was added in Phase 1 (previously hardcoded
+(`issuer` is the fifth argument; it was added in Phase 1, previously hardcoded
 `"rust_oauth2_server"`).
 
 ### `Client::is_public()` — `crates/oauth2-core/src/models/client.rs`
@@ -149,8 +145,8 @@ pub fn is_public(&self) -> bool {
 ```
 
 Public clients skip secret validation and must use PKCE.  
-`token_endpoint_auth_method` defaults to `"client_secret_basic"` for all
-existing clients (migration `V12__add_token_endpoint_auth_method.sql`).
+`token_endpoint_auth_method` defaults to `"client_secret_basic"` for
+existing clients (column added in migration `V12__add_token_endpoint_auth_method.sql`).
 
 ---
 
@@ -279,7 +275,7 @@ changes. Only tests that exercise a Phase 7 flag need to add
 
 ---
 
-## Current Phase 1 Progress
+## Phase 1 progress (historical)
 
 See `docs/oauth2-spec-audit.md` §6 for the full checklist.
 
@@ -316,18 +312,20 @@ steps 3–5 in one (slower) command.
 1. **New `app_data` parameter** → add it to every test in `tests/security_http.rs`
    (15+ independent `App::new()` builders) AND `tests/rfc_compliance.rs`.
 
-2. **`TokenActor::new()` signature change** → update all 5 call sites (4 test
-   files + `crates/oauth2-server/src/lib.rs`).
+2. **`TokenActor::new()` signature change** → `cargo check --all-targets
+   --all-features` lists every call site (`crates/oauth2-server/src/lib.rs`
+   plus 60+ root-crate test files); fix all of them.
 
 3. **DB migration** → every column added to `clients` / `tokens` / `users` needs
    a new `migrations/sql/Vn__description.sql` file AND the `save_*` functions in
    `crates/oauth2-storage-sqlx/src/sqlx.rs` (both SQLite and Postgres branches)
    AND the MongoDB equivalent in `crates/oauth2-storage-mongo/`. Current
-   highest migration: **V31** (`V23`–`V31` are the Phase 7 agent/A2A
+   highest migration: **V32** (`V23`–`V31` are the Phase 7 agent/A2A
    migrations — delegation columns on `tokens`, `resources`,
    `trusted_issuers`, `allowed_actors` on `clients`, `requested_actor` on
    `authorization_codes`, `dpop_jtis`, `transaction_authorizations`, workload
-   identity columns, `cimd_managed`; see `docs/oauth2-spec-audit.md` §10.3).
+   identity columns, `cimd_managed`; `V32` adds RFC 9470 step-up to
+   `transaction_authorizations`; see `docs/oauth2-spec-audit.md` §10.3).
 
 3a. **New `Storage` trait method** → also add a delegating override in
     `ObservedStorage` (`crates/oauth2-observability/src/storage.rs`), even
