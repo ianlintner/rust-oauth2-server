@@ -4960,6 +4960,7 @@ dependencies = [
  "opentelemetry_sdk",
  "percent-encoding",
  "rand_core 0.6.4",
+ "redis",
  "reqwest 0.13.4",
  "reqwest-middleware",
  "reqwest-tracing",

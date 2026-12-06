@@ -798,7 +798,11 @@ impl Handler<ConsumeRefreshToken> for TokenActor {
         #[cfg(feature = "redis-cache")]
         let redis_conn = self.redis.clone();
         #[cfg(feature = "redis-cache")]
-        let redis_key = format!("{}{}", REDIS_TOKEN_PREFIX, normalized_access);
+        let redis_key = format!(
+            "{}{}",
+            REDIS_TOKEN_PREFIX,
+            oauth2_core::at_rest::protect_bearer(&normalized_access)
+        );
 
         let actor_span = tracing::info_span!(
             parent: &msg.span,

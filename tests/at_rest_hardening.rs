@@ -1,6 +1,9 @@
 //! Storage format v1: credentials are persisted as verifiers, not raw values.
 //! Synthetic, ephemeral records only.
 
+#[cfg(feature = "redis-cache")]
+mod fake_redis;
+
 use oauth2_core::at_rest::{self, BEARER_PREFIX, CLIENT_SECRET_PREFIX};
 use oauth2_core::{AuthorizationCode, Client, DeviceAuthorization, Token};
 use oauth2_ports::DynStorage;
@@ -579,5 +582,81 @@ async fn update_client_cache_ignores_lagging_read_replica_after_rotation() {
             !matches!(old_ok, Ok(true)),
             "old secret accepted from stale cache"
         );
+    }
+}
+
+#[cfg(feature = "redis-cache")]
+mod redis_cache_eviction {
+    use super::*;
+    use actix::Actor;
+    use oauth2_actix::actors::token_actor::{ConsumeRefreshToken, TokenActor, ValidateToken};
+    use oauth2_observability::TracedRedis;
+
+    #[actix_web::test]
+    async fn refresh_rotation_evicts_hashed_redis_entry() {
+        let (storage, _raw, _dir) = setup().await;
+        storage.save_client(&client("c-redis", "s")).await.unwrap();
+        let token = Token::new(
+            "redis-access".to_string(),
+            Some("redis-refresh".to_string()),
+            "c-redis".to_string(),
+            None,
+            "read".to_string(),
+            3600,
+            None,
+        );
+        storage.save_token(&token).await.unwrap();
+
+        let (url, store, shutdown) = crate::fake_redis::start().await;
+        let client = redis::Client::open(url.as_str()).unwrap();
+        let manager = redis::aio::ConnectionManager::new(client).await.unwrap();
+        let redis = TracedRedis::from_url(manager, &url);
+        let actor = TokenActor::new(
+            storage.clone(),
+            "synthetic-jwt-secret".into(),
+            "http://localhost".into(),
+        )
+        .with_redis(redis)
+        .start();
+
+        // Warm the Redis L2 entry the way ValidateToken does: hashed key.
+        let hashed_key = format!("oauth2:token:{}", at_rest::hash_bearer("redis-access"));
+        let mut cached = token.clone();
+        cached.revoked = false;
+        store
+            .values
+            .lock()
+            .unwrap()
+            .insert(hashed_key.clone(), serde_json::to_string(&cached).unwrap());
+
+        let consumed = actor
+            .send(ConsumeRefreshToken {
+                refresh_token: "redis-refresh".to_string(),
+                access_token: "redis-access".to_string(),
+                span: tracing::Span::none(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(consumed);
+
+        assert!(
+            store.values.lock().unwrap().get(&hashed_key).is_none(),
+            "rotation left the hashed Redis token entry in place"
+        );
+        // And no raw-bearer-keyed entry was ever written by the eviction path.
+        let raw_key = "oauth2:token:redis-access".to_string();
+        assert!(store.values.lock().unwrap().get(&raw_key).is_none());
+
+        // The SQL row is revoked, so a fresh lookup after cache miss is denied.
+        let result = actor
+            .send(ValidateToken {
+                token: "redis-access".to_string(),
+                span: tracing::Span::none(),
+            })
+            .await
+            .unwrap();
+        assert!(result.is_err(), "rotated access token still validates");
+        let _ = shutdown.send(());
     }
 }
