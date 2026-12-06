@@ -94,6 +94,24 @@ parallel/kdf/zeroize and all other feature expansions are outside scope.
 Not importable: other repositories may not enforce these restrictions.
 """
 
+[[audits.pin-project-lite]]
+who = "Ian Lintner (@ianlintner), owner approval of AI-assisted review"
+criteria = "safe-to-deploy"
+delta = "0.2.17 -> 0.2.19"
+importable = false
+notes = """
+Owner-attributed, AI-assisted delta attestation; effective only when the owner
+approves the exact PR head on GitHub. Not an independent third-party audit and
+not merge approval. Scope: crates.io pin-project-lite 0.2.17 -> 0.2.19 as locked
+by Cargo.lock (0.2.19 sha256
+f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe). The delta is
+macro parsing/safety hardening only (reject project_replace+PinnedDrop, reject
+handwritten Drop when PinnedDrop is cfg-disabled, reject PinnedDrop for a
+different type, reject unsupported trait names in #[project(!Unpin)]); no new
+unsafe, no production dependency change. Evidence and limits:
+docs/supply-chain/pin-project-lite-0.2.19-lockfile-delta-review.md.
+"""
+
 [[audits.typed-path]]
 who = "Ian Lintner (@ianlintner), owner approval of AI-assisted review"
 criteria = "safe-to-deploy"
