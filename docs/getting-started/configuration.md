@@ -22,7 +22,12 @@
 - `.env.example` - Canonical reference for all config keys
 - `application.conf.example` - HOCON example
 
-**Configuration precedence:** HOCON file (`application.conf`) is loaded first with environment variable substitution; a handful of env vars (e.g. `OAUTH2_ALLOWED_ORIGINS`) are applied as explicit overrides on top. If no HOCON file is present the server falls back to environment variables only.
+**Configuration precedence:** `crates/oauth2-config` tries `application.conf`
+(HOCON, `$PWD/application.conf`) first and falls back to environment variables
+(plus built-in defaults) only when that file is missing or fails to parse; a
+handful of env vars (e.g. `OAUTH2_ALLOWED_ORIGINS`) are applied as explicit
+overrides on top of the HOCON-derived config. (The "Runtime precedence" list
+below restates the same order.)
 
 ---
 
@@ -39,8 +44,8 @@ Check these first when docs and runtime behavior disagree:
 
 Runtime precedence is:
 
-1. environment variables
-2. `application.conf`
+1. `application.conf` (when present)
+2. environment-variable substitution / env-only fallback (when `application.conf` is absent)
 3. built-in defaults
 
 ## Minimum local config
@@ -159,8 +164,9 @@ If these are not set, id tokens fall back to HS256 using `OAUTH2_JWT_SECRET`.
 Runtime defaults:
 
 - `OAUTH2_EVENTS_ENABLED=true`
-- `OAUTH2_EVENTS_BACKEND=in_memory`
-- `OAUTH2_EVENTS_FILTER_MODE=allow_all`
+- `OAUTH2_EVENTS_BACKEND=in_memory` (also `console`, `both`, and
+  `redis`/`kafka`/`rabbit` with the matching `events-*` feature)
+- `OAUTH2_EVENTS_FILTER_MODE=allow_all` (also `include` / `exclude`)
 
 Event ingest authentication:
 

@@ -194,7 +194,9 @@ async fn authenticate_client(
         None,
         None,
         None,
-    )?;
+        None, // persistent replay check is wired at the token endpoint
+    )
+    .await?;
 
     Ok(Some(client))
 }

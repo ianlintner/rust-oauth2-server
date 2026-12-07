@@ -221,7 +221,9 @@ pub async fn transaction_authorization(
         mtls_subject_dn(&req).as_deref(),
         mtls_san_uri(&req).as_deref(),
         mtls_san_dns(&req).as_deref(),
-    )?;
+        None, // persistent replay check is wired at the token endpoint
+    )
+    .await?;
 
     // --- 2. Verify the challenge against the resource's JWKS --------------
     let verified = verify_challenge(
@@ -799,7 +801,9 @@ pub(crate) async fn handle_transaction_authorization_grant(
         mtls_subject_dn,
         mtls_san_uri,
         mtls_san_dns,
-    )?;
+        None, // persistent replay check is wired at the token endpoint
+    )
+    .await?;
 
     if !client.supports_grant_type(GRANT_TRANSACTION_AUTHORIZATION) {
         return Err(OAuth2Error::unauthorized_client(

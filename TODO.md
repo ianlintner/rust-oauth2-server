@@ -44,11 +44,10 @@ This document tracks planned enhancements for the OAuth2 server.
   - Passwordless authentication
   - Multi-device credentials
 
-- [ ] **JWT key rotation**
-  - Automatic key rotation schedule
-  - Multiple active keys support
-  - Key revocation
-  - JWKS endpoint for public keys
+- [x] ~~**JWT key rotation**~~ — shipped: `POST /admin/api/keys/rotate` with a grace
+  period (`OAUTH2_JWT_KEY_ROTATION_GRACE_HOURS`) and a JWKS endpoint
+  (`/.well-known/jwks.json`). Still open: scheduled/automatic rotation and
+  algorithm agility (see the README "Roadmap: key strength" note).
 
 ## Medium Priority
 
@@ -79,11 +78,23 @@ This document tracks planned enhancements for the OAuth2 server.
 
 ### OAuth2 Features
 
-- [ ] **OAuth2 device flow**
-  - Device authorization grant
-  - User code input UI
-  - Device polling endpoint
-  - Device registration
+- [x] ~~**OAuth2 device flow**~~ — shipped: `POST /oauth/device_authorization`,
+  device-code grant at `POST /oauth/token` and a `GET`/`POST /oauth/device/verify`
+  UI page (RFC 8628).
+
+- [x] ~~**Token exchange**~~ — shipped: RFC 8693 grant (Phase 7 agent/A2A OAuth,
+  feature-flagged); see `docs/agents/README.md`.
+
+- [x] ~~**Pushed Authorization Requests (PAR)**~~ — shipped: `POST /oauth/par`
+  (RFC 9126).
+
+- [x] ~~**JWT Secured Authorization Request (JAR)**~~ — shipped for inline
+  `request=` JWTs (RFC 9101); `request_uri=` (remote request objects) is not
+  supported.
+
+- [x] **Custom scopes and claims** — client scopes are arbitrary strings;
+  extra claims can be added to tokens by extending `Claims` (see
+  `docs/development/extending.md`). No dynamic claim registration.
 
 ### Storage & Performance
 
@@ -129,20 +140,8 @@ This document tracks planned enhancements for the OAuth2 server.
   - Scope inheritance
   - Conditional claims
 
-- [ ] **Token exchange**
-  - RFC 8693 implementation
-  - Impersonation flows
-  - Delegation scenarios
-
-- [ ] **Pushed Authorization Requests (PAR)**
-  - RFC 9126 implementation
-  - Enhanced security
-  - Large request support
-
-- [ ] **JWT Secured Authorization Request (JAR)**
-  - RFC 9101 implementation
-  - Signed request objects
-  - Encrypted request objects
+- [ ] **Encrypted request objects (JWE)** — JAR today verifies signed
+  `request=` objects only; `request_uri=` and JWE are not supported.
 
 ### Integration & Extensibility
 
@@ -196,11 +195,11 @@ This document tracks planned enhancements for the OAuth2 server.
 
 ## Completed ✅
 
-- [x] Core OAuth2 flows (Authorization Code, Client Credentials, Password, Refresh Token)
+- [x] Core OAuth2 flows (Authorization Code + PKCE, Client Credentials; refresh-token grant available but disabled by default, password grant rejected)
 - [x] PKCE support
 - [x] JWT tokens
 - [x] Token introspection and revocation
-- [x] Social login (Google, Microsoft, GitHub, Azure, Okta, Auth0)
+- [x] Social login (Google, Microsoft, GitHub, Azure; Okta/Auth0 are `503` stubs)
 - [x] OpenAPI documentation
 - [x] Admin dashboard
 - [x] Prometheus metrics
@@ -231,7 +230,10 @@ When implementing items from this TODO list:
 
 ### Versioning
 
-Track which version each feature is planned for:
+The milestone plan below is historical (it predates the workspace split and the
+current `1.1.0` binary). For what actually ships today see the README
+"Roadmap: key strength" note, `docs/oauth2-spec-audit.md`, and the
+`oauth2-parity` program plan.
 
 - v0.2.0: BDD tests, rate limiting, user consent UI
 - v0.3.0: 2FA/MFA, WebAuthn, JWT key rotation

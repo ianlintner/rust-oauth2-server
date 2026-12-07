@@ -247,7 +247,7 @@ impl From<&TokenRequest> for ClientCredentials {
 /// and `mtls_san_uri` / `mtls_san_dns` the subjectAltName values from the
 /// X-SSL-Client-SAN-URI / X-SSL-Client-SAN-DNS headers.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn authenticate_confidential_client(
+pub(crate) async fn authenticate_confidential_client(
     client: &oauth2_core::Client,
     credentials: &ClientCredentials,
     token_endpoint_url: &str,
@@ -257,6 +257,7 @@ pub(crate) fn authenticate_confidential_client(
     mtls_subject_dn: Option<&str>,
     mtls_san_uri: Option<&str>,
     mtls_san_dns: Option<&str>,
+    storage: Option<&dyn oauth2_ports::Storage>,
 ) -> Result<(), OAuth2Error> {
     match client.token_endpoint_auth_method.as_str() {
         "client_secret_basic" | "client_secret_post" => {
@@ -290,7 +291,9 @@ pub(crate) fn authenticate_confidential_client(
                 token_endpoint_url,
                 issuer,
                 resolved_jwks,
+                storage,
             )
+            .await
         }
         "tls_client_auth" => {
             // RFC 8705 §2.1: client is authenticated by TLS certificate.
@@ -1575,6 +1578,12 @@ fn jti_replay_guard() -> &'static crate::security::jti_replay::JtiReplayGuard {
     GUARD.get_or_init(crate::security::jti_replay::JtiReplayGuard::new)
 }
 
+/// Test-only: simulate a fresh process by discarding all in-memory replay state.
+#[doc(hidden)]
+pub fn reset_jti_replay_guard_for_tests() {
+    jti_replay_guard().clear();
+}
+
 /// Validate a JWT client assertion (RFC 7523 §3).
 ///
 /// Supports both `client_secret_jwt` (HMAC / HS256) and `private_key_jwt`
@@ -1584,12 +1593,13 @@ fn jti_replay_guard() -> &'static crate::security::jti_replay::JtiReplayGuard {
 /// `jti` is recorded in the process-wide replay guard (RFC 7523 §3 /
 /// RFC 9700 §2.5). A second presentation of the same `(client_id, jti)`
 /// within the assertion's validity window is rejected with `invalid_client`.
-fn validate_jwt_client_assertion(
+async fn validate_jwt_client_assertion(
     client: &oauth2_core::Client,
     assertion: &str,
     token_endpoint_url: &str,
     issuer: &str,
     resolved_jwks: Option<&serde_json::Value>,
+    storage: Option<&dyn oauth2_ports::Storage>,
 ) -> Result<(), OAuth2Error> {
     use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 
@@ -1630,7 +1640,9 @@ fn validate_jwt_client_assertion(
                     "JWT iss/sub must equal client_id",
                 ));
             }
+            validate_assertion_lifetime(&claims)?;
             enforce_jti_replay(&client.client_id, &claims)?;
+            enforce_jti_replay_persistent(&client.client_id, &claims, storage).await?;
             Ok(())
         }
         "private_key_jwt" => {
@@ -1688,12 +1700,86 @@ fn validate_jwt_client_assertion(
                     "JWT iss/sub must equal client_id",
                 ));
             }
+            validate_assertion_lifetime(&claims)?;
             enforce_jti_replay(&client.client_id, &claims)?;
+            enforce_jti_replay_persistent(&client.client_id, &claims, storage).await?;
             Ok(())
         }
         _ => Err(OAuth2Error::invalid_client(
             "Client is not configured for JWT authentication",
         )),
+    }
+}
+
+/// RFC 7523 §3 item 4 (RFC 9700 §2.5): reject assertions whose `exp` is
+/// further ahead than the replay-retention window, and assertions whose
+/// `iat` makes their lifetime unreasonably long. Without this bound the
+/// guard could forget a `jti` while the assertion is still acceptable.
+fn validate_assertion_lifetime(claims: &serde_json::Value) -> Result<(), OAuth2Error> {
+    use crate::security::jti_replay::MAX_ASSERTION_LIFETIME_SECS;
+
+    let exp = claims
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| OAuth2Error::invalid_client("client_assertion missing exp claim"))?;
+    let now = chrono::Utc::now().timestamp();
+    if exp > now + MAX_ASSERTION_LIFETIME_SECS as i64 {
+        return Err(OAuth2Error::invalid_client(
+            "client_assertion exp is too far in the future",
+        ));
+    }
+    if let Some(iat) = claims.get("iat").and_then(|v| v.as_i64()) {
+        if iat > now + 60 {
+            return Err(OAuth2Error::invalid_client(
+                "client_assertion iat is in the future",
+            ));
+        }
+        // Bound the full lifetime as well, so an old `iat` cannot smuggle in
+        // an assertion whose absolute expiry happens to be near the limit.
+        if exp.saturating_sub(iat) > MAX_ASSERTION_LIFETIME_SECS as i64 {
+            return Err(OAuth2Error::invalid_client(
+                "client_assertion lifetime is too long",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Shared-state replay check for client assertions (RFC 7523 §3 item 7).
+///
+/// Reuses the storage-backed `dpop_jtis` table with a namespaced key so that
+/// a restart or a second AS instance sees ids consumed by its peers. The
+/// in-process guard remains the fast first line; this closes the gap the
+/// in-memory map cannot cover. When no storage backend is wired (older test
+/// Apps), the in-process guard is the only check.
+async fn enforce_jti_replay_persistent(
+    client_id: &str,
+    claims: &serde_json::Value,
+    storage: Option<&dyn oauth2_ports::Storage>,
+) -> Result<(), OAuth2Error> {
+    let Some(storage) = storage else {
+        return Ok(());
+    };
+    let jti = claims.get("jti").and_then(|v| v.as_str()).ok_or_else(|| {
+        OAuth2Error::invalid_client("client_assertion missing required jti claim")
+    })?;
+    let exp = claims
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| OAuth2Error::invalid_client("client_assertion missing exp claim"))?;
+    let key = format!("assertion:{client_id}\0{jti}");
+    let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(exp, 0)
+        .ok_or_else(|| OAuth2Error::invalid_client("client_assertion exp is out of range"))?;
+    if storage.dpop_jti_check_and_insert(&key, expires_at).await? {
+        Ok(())
+    } else {
+        tracing::warn!(
+            client_id = %client_id,
+            "client_assertion jti replay detected by shared replay store"
+        );
+        Err(OAuth2Error::invalid_client(
+            "client_assertion jti has already been used",
+        ))
     }
 }
 
@@ -1723,6 +1809,9 @@ pub(crate) fn enforce_jti_replay(
     use crate::security::jti_replay::ObserveResult;
     match jti_replay_guard().observe(subject, jti, ttl) {
         ObserveResult::Fresh => Ok(()),
+        ObserveResult::CapacityExhausted => Err(OAuth2Error::invalid_client(
+            "client_assertion replay guard is at capacity; retry later",
+        )),
         ObserveResult::Replay => {
             tracing::warn!(
                 subject = %subject,
@@ -2248,7 +2337,9 @@ async fn handle_device_code_grant(
         mtls_subject_dn,
         mtls_san_uri,
         mtls_san_dns,
-    )?;
+        Some(storage.get_ref().as_ref()),
+    )
+    .await?;
 
     if !client.supports_grant_type(DEVICE_CODE_GRANT_TYPE)
         && !client.supports_grant_type("device_code")
@@ -2610,7 +2701,9 @@ async fn handle_authorization_code_grant(
             mtls_subject_dn,
             mtls_san_uri,
             mtls_san_dns,
-        )?;
+            storage.as_ref().map(|d| d.get_ref().as_ref()),
+        )
+        .await?;
     }
 
     // The authorization code was validated against this `client_id` above and
@@ -2837,7 +2930,9 @@ async fn handle_client_credentials_grant(
         mtls_subject_dn,
         mtls_san_uri,
         mtls_san_dns,
-    )?;
+        storage.as_ref().map(|d| d.get_ref().as_ref()),
+    )
+    .await?;
 
     // Client authentication succeeded; a CIMD client may now be persisted so
     // the rows issued below satisfy the foreign key on `clients(client_id)`.
@@ -2943,7 +3038,9 @@ async fn handle_refresh_token_grant(
             mtls_subject_dn,
             mtls_san_uri,
             mtls_san_dns,
-        )?;
+            storage.as_ref().map(|d| d.get_ref().as_ref()),
+        )
+        .await?;
     }
 
     // Verify the client is authorized to use the refresh_token grant type.
@@ -3215,7 +3312,9 @@ pub async fn par(
                             &token_endpoint_url,
                             &par_issuer,
                             resolved_jwks.as_ref(),
-                        )?;
+                            None, // PAR handlers are built without shared replay storage
+                        )
+                        .await?;
                     } else {
                         return Err(OAuth2Error::invalid_client(
                             "Unsupported client_assertion_type",

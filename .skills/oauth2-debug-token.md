@@ -195,7 +195,7 @@ Please perform these comprehensive debugging steps:
 
 ## Related Resources
 
-- [JWT Debugging Guide](../docs/troubleshooting/jwt-issues.md)
+- [JWT Debugging Guide](../docs/getting-started/configuration.md) (signing keys, `OAUTH2_JWT_SECRET`, `OAUTH2_ID_TOKEN_*`)
 - [RFC 9068 - JWT Access Token Profile](https://tools.ietf.org/html/rfc9068)
 - [RFC 7662 - Token Introspection](https://tools.ietf.org/html/rfc7662)
 - [RFC 7519 - JWT](https://tools.ietf.org/html/rfc7519)

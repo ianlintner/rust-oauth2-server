@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Docs
+
+- Janitorial pass: README/CLAUDE/TODO/testing/configuration/admin/deployment
+  docs now match current code (admin `/admin/api/*` route list, `include`
+  filter mode, conformance mode, audit guard, `OAUTH2_JWT_KEY_ROTATION_GRACE_HOURS`),
+  and record that `https://roauth2.cat-herding.net` runs the Python port on
+  Azure Container Apps, not this server on AKS.
+
 ### Changed
 
 - Conformance contract pin bumped to `b762092`.

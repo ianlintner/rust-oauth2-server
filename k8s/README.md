@@ -3,36 +3,43 @@
 This directory contains Kubernetes manifests for deploying the OAuth2 Server
 using Kustomize.
 
+!!! note "Not the production deployment of roauth2"
+    `https://roauth2.cat-herding.net` runs the Python port on Azure Container
+    Apps behind Azure Front Door; the former AKS deployment of this Rust
+    server is decommissioned. The `k8s/` tree is for kind e2e runs and
+    self-hosted clusters, and nothing here is auto-synced by Flux or Argo.
+
 ## Directory Structure
 
 ```text
 k8s/
 ├── base/                      # Base Kubernetes resources
-│   ├── namespace.yaml         # Example namespace definition (not applied by default)
+│   ├── namespace.yaml         # Namespace `oauth2-server` (referenced by no kustomization; apply manually for a custom namespace)
 │   ├── configmap.yaml         # Configuration settings
 │   ├── secret.yaml            # Sensitive data (JWT secret, DB credentials)
-│   ├── postgres-pvc.yaml      # PostgreSQL persistent volume claim
-│   ├── postgres-statefulset.yaml  # PostgreSQL database
-│   ├── postgres-service.yaml # PostgreSQL service
-│   ├── flyway-migration-job.yaml  # Database migration job
 │   ├── deployment.yaml        # OAuth2 server deployment
 │   ├── service.yaml           # OAuth2 server service
+│   ├── service-nodeport.yaml  # NodePort service variant
 │   ├── ingress.yaml           # Ingress configuration
 │   ├── hpa.yaml               # Horizontal Pod Autoscaler
 │   ├── rbac.yaml              # Role-Based Access Control
 │   └── kustomization.yaml     # Kustomize base configuration
 ├── components/                # Optional production building blocks
-│   ├── distributed-ha/        # PDB, topology spread, shard/caching defaults
-│   ├── pgbouncer/             # Transaction-level pooling for PostgreSQL
-│   ├── postgres-tuning/       # Production PostgreSQL tuning config
+│   ├── distributed-ha/        # PodDisruptionBudget
 │   ├── redis/                 # Redis for shared rate limiting / L2 cache
-│   └── ...
+│   ├── observability/         # Prometheus, Grafana, Jaeger, OTEL collector
+│   └── resource-server/       # Example protected resource server
 └── overlays/                  # Environment-specific overlays
     ├── dev/                   # Development environment
     ├── staging/               # Staging environment
-    ├── production/            # Base production environment
-    └── production-distributed/ # Distributed production profile
+    ├── production/            # Base production environment (CSI secret provider)
+    ├── production-distributed/ # Distributed production profile
+    └── e2e-kind*/             # KIND e2e overlays used by scripts/e2e_kind*.sh
 ```
+
+There is no bundled Postgres StatefulSet, PVC or Flyway Job in `k8s/base`; the
+only Flyway job is the one the e2e scripts deploy, and the deployment expects
+`OAUTH2_DATABASE_URL` to point at a database you provision yourself.
 
 ## Prerequisites
 
@@ -52,10 +59,7 @@ k8s/
 # See: https://kubernetes.io/docs/tasks/tools/
 
 # Install kustomize (optional, kubectl has it built-in)
-curl -s \
-  "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/"\
-"hack/install_kustomize.sh" \
-  | bash
+curl -s "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
 ```
 
 ### 2. Configure Secrets
@@ -174,42 +178,31 @@ spec:
           averageUtilization: 70
 ```
 
-## Database Setup
+## Database
 
-### PostgreSQL
-
-The deployment includes a PostgreSQL StatefulSet with persistent storage.
-
-#### Backup Database
-
-```bash
-kubectl exec -n oauth2-server postgres-0 -- pg_dump \
-  -U oauth2_user oauth2 > backup.sql
-```
-
-#### Restore Database
-
-```bash
-kubectl exec -i -n oauth2-server postgres-0 -- psql \
-  -U oauth2_user oauth2 < backup.sql
-```
-
-#### Connect to Database
-
-```bash
-kubectl exec -it -n oauth2-server postgres-0 -- psql \
-  -U oauth2_user -d oauth2
-```
+This repo does not bundle a PostgreSQL StatefulSet. Point `OAUTH2_DATABASE_URL`
+at a database you provision (managed Postgres, your own operator, or the KIND
+e2e stack).
 
 ### Migrations
 
-Database migrations are handled by Flyway automatically on deployment.
-
-To manually run migrations:
+Flyway migrations live in `migrations/sql/` (`V1`–`V32`). Apply them with
+`./scripts/migrate.sh` against `OAUTH2_DATABASE_URL` (it reads `flyway.conf`),
+or your own Flyway Job (the e2e scripts create one on the fly; `k8s/base` does
+not ship one):
 
 ```bash
-kubectl apply -f base/flyway-migration-job.yaml
+# No bundled Job: create one from flyway/flyway (or run scripts/migrate.sh)
 kubectl logs job/flyway-migration -n oauth2-server
+```
+
+The example backup/restore/psql commands below assume a pod named `postgres-0`
+in the namespace; adjust the host to your own database.
+
+```bash
+kubectl exec -n oauth2-server postgres-0 -- pg_dump -U oauth2_user oauth2 > backup.sql
+kubectl exec -i -n oauth2-server postgres-0 -- psql -U oauth2_user oauth2 < backup.sql
+kubectl exec -it -n oauth2-server postgres-0 -- psql -U oauth2_user -d oauth2
 ```
 
 ## Monitoring
@@ -284,10 +277,11 @@ kubectl apply -k overlays/production-distributed -n oauth2-server
 
 This profile adds:
 
-- `components/distributed-ha` for pod disruption budgets, topology spread, and safer rollouts
+- `components/distributed-ha` for a PodDisruptionBudget
 - `components/redis` for shared rate limiting + Redis L2 cache wiring
-- `components/pgbouncer` for pooled PostgreSQL access
-- `components/postgres-tuning` for higher sustained throughput
+
+There is no `components/pgbouncer` or `components/postgres-tuning` in this
+repo; pool and tune the database outside the cluster.
 
 Build the image with the distributed runtime feature bundle first:
 
