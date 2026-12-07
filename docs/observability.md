@@ -1,5 +1,9 @@
 # Observability Runbook
 
+> Superseded for day-to-day use by [`operations/observability.md`](operations/observability.md),
+> which is the page on the docs site. This file is kept for the deeper local
+> OTLP/Tempo walkthrough.
+
 This runbook covers the OpenTelemetry (OTEL) pipeline for `rust_oauth2_server`.
 It is written for operators deploying the server and for developers who need to
 verify traces during local or staging work. It deliberately does not discuss
@@ -247,14 +251,13 @@ integration test asserts on. When running against the repo's Docker Compose
 observability stack, replace `localhost` with the collector/Tempo service
 hostnames defined there.
 
-### Production (AKS "bigboy")
+### Production (decommissioned)
 
-The production cluster is applied via raw `kubectl` rather than Flux or Argo,
-so the production overlays in this repo are authoritative reference material
-but are not auto-synced. When changing the OTEL env block in
-`k8s/overlays/production/observability-patch.yaml`, also copy the new block
-into whatever manifest is applied against the `bigboy` context to keep the two
-in sync.
+The production issuer `https://roauth2.cat-herding.net` now runs the Python
+port on Azure Container Apps, not this server, and the former AKS "bigboy"
+deployment of the Rust server is decommissioned. This section is kept as
+reference for the OTEL wiring: the `k8s/overlays/production/observability-patch.yaml`
+block shows how the OTEL env vars are injected via the Downward API.
 
 ## 10. Anti-patterns
 

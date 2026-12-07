@@ -14,7 +14,7 @@ python3 -m mkdocs serve  # Preview at http://127.0.0.1:8000
 
 **OpenAPI specification**:
 The server exposes Swagger UI at `/swagger-ui` when running.
-OpenAPI spec defined in `crates/oauth2-openapi/src/spec.rs`.
+OpenAPI spec defined by the `#[utoipa::path]` stubs in `crates/oauth2-openapi/src/lib.rs`.
 
 **Agent instructions**:
 Located in `.github/agents/`:

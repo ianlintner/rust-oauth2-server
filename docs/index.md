@@ -89,7 +89,9 @@ To keep this site short and keep drift down, treat these files as canonical:
 - runtime config keys: `.env.example` and `application.conf.example`
 - route registration and actual behavior: `crates/oauth2-server/src/lib.rs`
 - Kubernetes topology: `k8s/`
-- performance results: `benchmarks/results/comparison-report.md`
+- performance results: produced by the weekly benchmark workflow into the
+  git-ignored `benchmarks/results/comparison-report.md` (download the
+  `benchmark-results-<run_number>` Actions artifact; the file is not committed)
 - MCP tool surface: `mcp-server/src/index.js`
 
 ## If you only read four pages

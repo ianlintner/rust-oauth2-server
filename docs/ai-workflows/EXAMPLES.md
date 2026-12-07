@@ -161,8 +161,8 @@ Use the db-migration skill to:
 ```
 
 **What the AI Does:**
-1. Determines next migration version (V13)
-2. Creates `migrations/sql/V13__add_refresh_token_rotation_to_clients.sql`
+1. Determines next migration version (currently `V33`; highest committed is `V32`)
+2. Creates `migrations/sql/V33__<description>.sql`
 3. Writes SQL with DEFAULT value for backwards compatibility
 4. Updates `crates/oauth2-storage-sqlx/src/sqlx.rs`:
    - Adds field to Client struct

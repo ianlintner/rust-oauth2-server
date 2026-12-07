@@ -66,7 +66,7 @@ Please perform these steps:
 
 3. **Create Migration File**:
    - Create file: `migrations/sql/V{version}__{description}.sql`
-   - Naming format: `V13__add_token_endpoint_auth_method.sql`
+   - Naming format: `V33__add_your_column.sql` (next free number; the current highest is `V32`)
    - Include header comment:
      ```sql
      -- Migration: V13 - Add token_endpoint_auth_method to clients table
