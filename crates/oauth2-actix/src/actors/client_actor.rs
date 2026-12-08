@@ -638,6 +638,10 @@ impl Handler<ValidateClient> for ClientActor {
 #[rtype(result = "Result<Client, OAuth2Error>")]
 pub struct UpdateClient {
     pub client: Client,
+    /// A freshly generated secret that must be persisted through the explicit
+    /// rotation path (`set_client_secret`), because `update_client_metadata`
+    /// deliberately never writes credential columns.
+    pub new_client_secret: Option<String>,
     pub span: tracing::Span,
 }
 
@@ -665,6 +669,15 @@ impl Handler<UpdateClient> for ClientActor {
                 // the write leaves `client_secret` and `enabled` out of the
                 // statement instead of copying them from an earlier read.
                 db.update_client_metadata(&msg.client).await?;
+
+                // A switch to a secret-based auth method with no existing
+                // secret needs a fresh credential. `update_client_metadata`
+                // deliberately never writes credential columns (so stale
+                // snapshots cannot undo a rotation); persist this one via the
+                // explicit rotation path, which protects it at rest.
+                if let Some(secret) = msg.new_client_secret.as_deref() {
+                    db.set_client_secret(&msg.client.client_id, secret).await?;
+                }
 
                 // Invalidate first: a lookup that read storage before this
                 // write can no longer fill a stale verifier into the cache.

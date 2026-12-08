@@ -1207,3 +1207,150 @@ async fn rfc7591_jwks_and_jwks_uri_mutually_exclusive() {
         "Error should mention mutual exclusivity"
     );
 }
+
+// ===================================================================
+// RFC 7592 regression: generated secret on auth-method switch
+// ===================================================================
+
+/// RFC 7592 §2.2 regression: when a public client switches to a
+/// secret-based token endpoint auth method, the freshly generated secret
+/// must be persisted through the explicit rotation path and must
+/// authenticate the client afterwards.
+///
+/// @rfc 7592
+/// @section 2.2
+#[actix_web::test]
+async fn rfc7592_switch_to_secret_method_persists_generated_secret() {
+    const ISSUER: &str = "https://auth.example.com";
+
+    std::env::set_var("OAUTH2_DYNAMIC_REGISTRATION_ENABLED", "true");
+    oauth2_core::at_rest::init_at_rest_key("test-at-rest-key");
+
+    let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .expect("create storage");
+    storage.init().await.expect("init storage");
+
+    let now = chrono::Utc::now();
+    let user = User {
+        id: "user_rfc7592_switch".to_string(),
+        username: "user_rfc7592_switch".to_string(),
+        password_hash: "unused".to_string(),
+        email: "user_rfc7592_switch@example.test".to_string(),
+        enabled: true,
+        role: "user".to_string(),
+        created_at: now,
+        updated_at: now,
+    };
+    storage.save_user(&user).await.expect("save user");
+
+    let jwt_secret = "rfc7592_switch_jwt_secret_at_least_32_chars".to_string();
+    let metrics = Metrics::new().expect("metrics");
+    let token_actor = oauth2_actix::actors::TokenActor::new(
+        storage.clone(),
+        jwt_secret.clone(),
+        ISSUER.to_string(),
+    )
+    .start();
+    let token_pool = TokenActorPool::new(vec![token_actor]);
+    let client_actor = oauth2_actix::actors::ClientActor::new(storage.clone()).start();
+    let auth_actor = oauth2_actix::actors::AuthActor::new(storage.clone()).start();
+    let oidc_config = OidcConfig {
+        issuer: ISSUER.to_string(),
+        jwt_secret: jwt_secret.clone(),
+        id_token_alg: "HS256".to_string(),
+        id_token_kid: None,
+        id_token_private_key_pem: None,
+    };
+    let keyset = Arc::new(RwLock::new(oauth2_core::models::key_set::KeySet::default()));
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(token_pool))
+            .app_data(web::Data::new(client_actor))
+            .app_data(web::Data::new(auth_actor))
+            .app_data(web::Data::new(jwt_secret))
+            .app_data(web::Data::new(metrics))
+            .app_data(web::Data::new(oidc_config))
+            .app_data(web::Data::new(keyset))
+            .app_data(web::Data::new(false))
+            .app_data(web::Data::new(storage.clone()))
+            .service(
+                web::scope("/connect")
+                    .route(
+                        "/register",
+                        web::post().to(oauth2_actix::handlers::client::dynamic_register),
+                    )
+                    .route(
+                        "/register/{client_id}",
+                        web::put().to(oauth2_actix::handlers::client::update_client_configuration),
+                    ),
+            ),
+    )
+    .await;
+
+    // Register a public client (no secret).
+    let body = serde_json::json!({
+        "client_name": "Switching Client",
+        "redirect_uris": ["https://app.example/callback"],
+        "grant_types": ["authorization_code"],
+        "scope": "openid",
+        "token_endpoint_auth_method": "none"
+    });
+    let req = test::TestRequest::post()
+        .uri("/connect/register")
+        .set_json(&body)
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 201);
+    let registered: ClientRegistrationResponse = test::read_body_json(resp).await;
+
+    // Sanity: the stored public client has an empty secret.
+    let stored = storage
+        .get_client(&registered.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.client_secret.is_empty());
+
+    // Switch to a secret-based method. The body carries no secret, so the
+    // handler must generate and persist one.
+    let update_body = serde_json::json!({
+        "client_name": "Switching Client",
+        "redirect_uris": ["https://app.example/callback"],
+        "grant_types": ["authorization_code"],
+        "scope": "openid",
+        "token_endpoint_auth_method": "client_secret_basic"
+    });
+    let req = test::TestRequest::put()
+        .uri(&format!("/connect/register/{}", registered.client_id))
+        .insert_header((
+            "Authorization",
+            format!("Bearer {}", registered.registration_access_token),
+        ))
+        .set_json(&update_body)
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200);
+    let updated: ClientRegistrationResponse = test::read_body_json(resp).await;
+    assert_eq!(updated.token_endpoint_auth_method, "client_secret_basic");
+
+    let returned_secret = updated
+        .client_secret
+        .clone()
+        .expect("switch to secret-based method must return a usable secret");
+    assert!(!returned_secret.is_empty());
+
+    // The returned secret must be the one persisted at rest: the stored client
+    // verifies it and rejects a different value.
+    let stored = storage
+        .get_client(&registered.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.verify_secret(&returned_secret),
+        "returned secret must authenticate the stored client"
+    );
+    assert!(!stored.verify_secret("definitely-not-the-secret"));
+}
