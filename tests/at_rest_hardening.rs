@@ -554,6 +554,7 @@ async fn update_client_cache_ignores_lagging_read_replica_after_rotation() {
     actor
         .send(UpdateClient {
             client: snapshot,
+            new_client_secret: None,
             span: tracing::Span::none(),
         })
         .await

@@ -264,6 +264,7 @@ async fn update_client_message_returns_stored_state_and_drops_cache() {
     let updated = actor
         .send(UpdateClient {
             client: edited,
+            new_client_secret: None,
             span: span(),
         })
         .await
