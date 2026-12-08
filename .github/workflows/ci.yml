@@ -138,17 +138,22 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-      # The cucumber `bdd` target is harness = false and does not speak the
-      # libtest protocol nextest requires, so it is excluded here and run via
-      # `cargo test` below (same compiled artifacts, no rebuild).
+      # nextest runs --workspace so per-crate lib unit tests actually execute.
+      # Bare nextest is scoped to the root package (non-virtual workspace), which
+      # silently omitted oauth2-actix's client-auth regressions in the past.
+      # `not binary(bdd)` stays excluded: the cucumber target is harness = false
+      # and does not speak the libtest protocol nextest requires, so it is run
+      # via `cargo test` below (same compiled artifacts, no rebuild).
       - name: Run tests (nextest)
         if: needs.changes.outputs.code == 'true'
-        run: cargo nextest run --all-features --locked -E 'not binary(bdd)'
+        run: cargo nextest run --workspace --all-features --locked -E 'not binary(bdd)'
 
-      # The root `nextest`/`clippy` steps above cover only the
-      # `rust_oauth2_server` package (this is a non-virtual workspace: the root
-      # manifest is itself a package, so bare `cargo nextest`/`clippy` do not
-      # descend into member crates). `oauth2-social-login` carries the outbound
+      # The root `clippy` step above covers only the `rust_oauth2_server`
+      # package (this is a non-virtual workspace: the root manifest is itself a
+      # package, so bare `cargo clippy` does not descend into member crates).
+      # `nextest` now uses --workspace, but the OTel propagation guard is
+      # asserted explicitly here as well so a future filter change cannot
+      # silently drop it. `oauth2-social-login` carries the outbound
       # reqwest-tracing propagation guard, which must execute alongside its
       # root-package counterpart. Scoped deliberately to that
       # one member (lint + test) so the coverage gap is closed without widening
