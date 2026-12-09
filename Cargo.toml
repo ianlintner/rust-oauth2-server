@@ -30,6 +30,12 @@ members = [
 [workspace.package]
 rust-version = "1.89"
 
+# `cfg(tarpaulin)` is injected by cargo-tarpaulin when it instruments the
+# coverage build; declare it so `unexpected_cfgs` (and clippy -D warnings)
+# accepts the timing-test guard in tests/metrics_wiring.rs.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin)'] }
+
 [dependencies]
 # Extracted reusable crates
 oauth2-actix = { path = "crates/oauth2-actix" }
