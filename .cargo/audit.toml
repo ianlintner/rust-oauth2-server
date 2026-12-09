@@ -79,4 +79,17 @@ ignore = [
   # Review date: 2026-11-26. Next review: 2027-02-26, or remove as soon as actix-web admits
   #         cookie >= 0.18.3.
   "RUSTSEC-2026-0594",
+
+  # RUSTSEC-2026-0440: reported by security CI against chrono 0.4.45 (unmaintained, no fixed release).
+  # The advisory DB also assigns this ID to astral-tokio-tar, another transitive dependency with
+  # no patched release; neither can be resolved by a lockfile update.
+  # Affected path: chrono is a direct dependency in four workspace Cargo.toml files,
+  # enabled by sqlx's chrono feature and used across ~79 source files.
+  # Status: informational unmaintained advisory — no known vulnerability and no patched
+  #         release available; a lockfile update cannot remove it.
+  # Reason: migrating to jiff or time is a separate workspace-wide API change; no chrono
+  #         migration is part of this change.
+  # Review date: 2026-12-09. Next review: 2027-01-09 (monthly), or remove once the affected
+  #         crates are replaced or an upstream fix is published.
+  "RUSTSEC-2026-0440",
 ]

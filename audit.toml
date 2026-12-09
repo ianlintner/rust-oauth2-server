@@ -54,6 +54,13 @@
 # Review date: 2026-11-09
 # Next review: 2027-02-01, or remove once a released sqlx admits libsqlite3-sys >= 0.39.0.
 
+# RUSTSEC-2026-0440: reported by security CI against chrono 0.4.45, unmaintained with no
+# fixed release available (the advisory DB also assigns this ID to transitive astral-tokio-tar).
+# Direct dependency in four workspace Cargo.toml files, enabled by sqlx's chrono feature and
+# used across ~79 .rs files. No known vulnerability; a migration to jiff or time is a separate
+# workspace-wide API change (out of scope here).
+# Review date: 2026-12-09. Next review: 2027-01-09 (monthly).
+
 ignore = [
     "RUSTSEC-2023-0071",
     "RUSTSEC-2021-0153",
@@ -61,4 +68,5 @@ ignore = [
     "RUSTSEC-2025-0134",
     "RUSTSEC-2026-0173",
     "RUSTSEC-2026-0459",
+    "RUSTSEC-2026-0440",
 ]

@@ -35,6 +35,15 @@ ignore = [
     # required dependency of oauth2 5.0.0, so it cannot be dropped by a lock update.
     # Migrating to jiff/time is a separate API change; re-evaluate monthly.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained informational advisory only; no vulnerability, no patched release, and migration off chrono (also required by oauth2 5.0.0) is a separate workspace-wide change" },
+    # RUSTSEC-2026-0440: reported by security CI against chrono 0.4.45 (unmaintained, no fixed release).
+    # The advisory DB also assigns this ID to astral-tokio-tar, another transitive dependency with
+    # no patched release; neither can be resolved by a lockfile update.
+    # chrono remains a direct dependency in four workspace Cargo.toml files, is enabled by
+    # sqlx's chrono feature, and is used throughout the codebase (~79 .rs files).
+    # Migrating to jiff or time is a separate workspace-wide API change — no chrono migration
+    # in this PR. Reviewed 2026-12-09. Re-evaluate monthly (next: 2027-01-09) and remove this
+    # ignore once the affected crates are replaced or an upstream fix is published.
+    { id = "RUSTSEC-2026-0440", reason = "unmaintained advisory with no fixed release; reported against chrono 0.4.45 (4 Cargo.toml files, sqlx chrono feature, ~79 source files; migration target jiff or time) and also assigned to transitive astral-tokio-tar; reviewed 2026-12-09, re-evaluate monthly" },
     # RUSTSEC-2026-0459 (CVE-2026-119375): libsqlite3-sys < 0.39.0 bundles SQLite < 3.54.0;
     # a locally placed crafted db plus a sibling `-wal` with a differing page size can return
     # uninitialized page-cache memory (local information disclosure, CVSS 6.8).
