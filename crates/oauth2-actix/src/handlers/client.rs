@@ -610,11 +610,17 @@ pub async fn update_client_configuration(
     client.scope = body.scope.clone();
     client.token_endpoint_auth_method = body.token_endpoint_auth_method.clone();
     // Never leave a secret-based client with an empty secret (it is returned
-    // in the response below, as for any confidential client).
-    if is_secret_auth_method(&client.token_endpoint_auth_method) && client.client_secret.is_empty()
+    // in the response below, as for any confidential client). This generated
+    // value is persisted through the actor's explicit rotation path.
+    let new_client_secret = if is_secret_auth_method(&client.token_endpoint_auth_method)
+        && client.client_secret.is_empty()
     {
-        client.client_secret = uuid::Uuid::new_v4().to_string().replace('-', "");
-    }
+        let secret = uuid::Uuid::new_v4().to_string().replace('-', "");
+        client.client_secret = secret.clone();
+        Some(secret)
+    } else {
+        None
+    };
     client.response_types = serde_json::to_string(&body.response_types).unwrap_or_default();
     client.contacts = serde_json::to_string(&body.contacts).unwrap_or_default();
     client.logo_uri = body.logo_uri.clone().unwrap_or_default();
@@ -658,12 +664,19 @@ pub async fn update_client_configuration(
     let updated = client_actor
         .send(UpdateClient {
             client,
+            new_client_secret: new_client_secret.clone(),
             span: tracing::Span::current(),
         })
         .await
         .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))??;
 
     let mut resp = ClientRegistrationResponse::from_client(&updated, &oidc_config.issuer);
+    // The stored record holds a verifier (protected at rest), not a usable
+    // secret. Echo the freshly generated raw value once, exactly as on
+    // creation/regeneration.
+    if let Some(secret) = new_client_secret {
+        resp.client_secret = Some(secret);
+    }
     resp.registration_access_token = presented_registration_token(&req);
     Ok(HttpResponse::Ok().json(resp))
 }
