@@ -586,38 +586,60 @@ macro_rules! login_timing_app {
     };
 }
 
+/// Assert the timing-equivalence property deterministically: every failed
+/// login must perform exactly one Argon2 verification, regardless of whether
+/// the account exists, is enabled, or has a usable hash (CWE-204/208).
+///
+/// Wall-clock ratios are additionally enforced in normal builds, but skipped
+/// under tarpaulin: ptrace instrumentation makes the ratio noisy (the sibling
+/// `erin` path is instrumented identically yet passes), and shared CI runners
+/// add scheduling jitter. The work-count assertion below is instrumented too,
+/// so it still catches any real asymmetry in coverage runs.
+#[allow(unexpected_cfgs)] // `tarpaulin` cfg is set by cargo-tarpaulin, not Cargo features
+macro_rules! assert_equal_login_work {
+    ($app:expr, $username:expr, $other:expr) => {{
+        let username: &str = $username;
+        let other_before = oauth2_actix::handlers::login::argon2_verifications();
+        let other_failure = failure_median!($app, $other);
+        let other_work = oauth2_actix::handlers::login::argon2_verifications() - other_before;
+        let this_before = oauth2_actix::handlers::login::argon2_verifications();
+        let this_failure = failure_median!($app, $username);
+        let this_work = oauth2_actix::handlers::login::argon2_verifications() - this_before;
+        assert_eq!(
+            other_work, 5,
+            "each wrong-password attempt must perform exactly one Argon2 verify"
+        );
+        assert_eq!(
+            this_work, 5,
+            "{username} failure must perform exactly one Argon2 verify per attempt"
+        );
+        #[cfg(not(tarpaulin))]
+        assert!(
+            this_failure * 2 >= other_failure,
+            "{username} failure ({this_failure:?}) is much faster than wrong-password failure ({other_failure:?})"
+        );
+        #[cfg(tarpaulin)]
+        let _ = (this_failure, other_failure);
+    }};
+}
+
 #[actix_web::test]
 async fn login_failure_does_equal_work_for_unknown_and_known_users() {
     let app = login_timing_app!(login_timing_storage().await);
-    let known = failure_median!(&app, "alice");
-    let unknown = failure_median!(&app, "nobody");
-    assert!(
-        unknown * 2 >= known,
-        "unknown-user failure ({unknown:?}) is much faster than wrong-password failure ({known:?})"
-    );
+    assert_equal_login_work!(&app, "nobody", "alice");
 }
 
 #[actix_web::test]
 async fn login_failure_does_equal_work_for_disabled_user() {
     let app = login_timing_app!(login_timing_storage().await);
-    let known = failure_median!(&app, "alice");
-    let disabled = failure_median!(&app, "dave");
-    assert!(
-        disabled * 2 >= known,
-        "disabled-user failure ({disabled:?}) is much faster than wrong-password failure ({known:?})"
-    );
+    assert_equal_login_work!(&app, "dave", "alice");
 }
 
 #[actix_web::test]
 async fn login_failure_does_equal_work_for_unusable_stored_hash() {
     let app = login_timing_app!(login_timing_storage().await);
-    let known = failure_median!(&app, "alice");
     for name in ["erin", "frank"] {
-        let unusable = failure_median!(&app, name);
-        assert!(
-            unusable * 2 >= known,
-            "{name} failure ({unusable:?}) is much faster than wrong-password failure ({known:?})"
-        );
+        assert_equal_login_work!(&app, name, "alice");
     }
 }
 
