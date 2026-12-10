@@ -154,6 +154,24 @@ If you are changing behavior, the main source-of-truth files are:
 - `crates/oauth2-server/src/lib.rs`
 - `mcp-server/src/index.js`
 
+## Conformance claims
+
+This server is the reference implementation for the language-neutral
+[`oauth2-conformance`](https://github.com/ianlintner/oauth2-conformance)
+runner. [`conformance.yaml`](conformance.yaml) lists the claimed profiles and
+pins the exact contract commit used by CI; both that pin and the CI checkout
+must be bumped together.
+
+Claimed profiles: `core`, `token-lifecycle`, `oidc-basic`, `extended-grants`,
+`sender-constrained`, and `operations` (contract
+`c10e6d15c9d3f5fd666d847365a3d97c7cb0c463`). CI runs every claimed profile;
+a failing stable scenario fails the conformance job. The `operations` profile
+needs the runner-side Prometheus family map in
+[`conformance/sut-config.operations.yaml`](conformance/sut-config.operations.yaml),
+passed with `--sut-config`. Draft scenarios (including the persistence
+harness, which needs a shared durable store and restart/multi-instance
+support) are reported as deferred and do not gate CI.
+
 ## Contributor gate
 
 Before considering any change done, run the same local gates CI expects:

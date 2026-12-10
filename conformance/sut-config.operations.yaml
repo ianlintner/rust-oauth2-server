@@ -1,0 +1,11 @@
+# Runner-side metric family names for the `operations` profile (contract §3.3).
+# Names and labels match the Rust reference's Prometheus exposition; a port
+# claiming `operations` must supply equivalent values via --sut-config.
+metrics:
+  requestsTotal: oauth2_server_http_requests_total
+  requestsByStatusClass: oauth2_server_http_requests_by_class_total
+  statusClassLabel: status_class
+  successStatusClass: '2xx'
+  durationBucket: oauth2_server_http_request_duration_seconds_bucket
+  durationCount: oauth2_server_http_request_duration_seconds_count
+  failedAuthentications: oauth2_server_oauth_failed_authentications
