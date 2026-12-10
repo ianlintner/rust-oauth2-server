@@ -237,7 +237,7 @@ pub async fn login_submit(
     }
     let argon2 = Argon2::default();
     let verified = match usable {
-        Some(h) => match argon2.verify_password(form.password.as_bytes(), &h) {
+        Some(h) => match verify_password_counted(&argon2, form.password.as_bytes(), &h) {
             Ok(()) => true,
             // Plain mismatch: the full Argon2 computation already ran.
             Err(argon2::password_hash::Error::PasswordInvalid) => false,
@@ -246,12 +246,17 @@ pub async fn login_submit(
             // work, so pay the cost against the dummy instead.
             Err(e) => {
                 tracing::error!("Stored password hash unusable for verification: {e}");
-                let _ = argon2.verify_password(form.password.as_bytes(), &dummy_password_hash());
+                let _ = verify_password_counted(
+                    &argon2,
+                    form.password.as_bytes(),
+                    &dummy_password_hash(),
+                );
                 false
             }
         },
         None => {
-            let _ = argon2.verify_password(form.password.as_bytes(), &dummy_password_hash());
+            let _ =
+                verify_password_counted(&argon2, form.password.as_bytes(), &dummy_password_hash());
             false
         }
     };
@@ -332,6 +337,35 @@ fn dummy_password_hash() -> PasswordHash {
         hash_password(&uuid::Uuid::new_v4().to_string()).expect("hash dummy password")
     });
     PasswordHash::new(s).expect("dummy hash is valid")
+}
+
+thread_local! {
+    /// Argon2 verifications performed by `login_submit` on this thread since
+    /// process start. Every login attempt — success or failure, known or
+    /// unknown user — must perform exactly one. Tests use this to assert the
+    /// timing-equivalence property deterministically; wall-clock ratios are
+    /// unreliable under ptrace coverage instrumentation and on shared CI
+    /// runners. Thread-local keeps concurrent tests from perturbing each
+    /// other's counts (actix-web test services poll on the calling thread).
+    static ARGON2_VERIFICATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Total Argon2 verifications performed by the login handler on this thread.
+pub fn argon2_verifications() -> u64 {
+    ARGON2_VERIFICATIONS.with(|c| c.get())
+}
+
+/// Perform one counted Argon2 verification.
+///
+/// Keeping the increment inside this helper guarantees that the count tracks
+/// real work: every code path in `login_submit` goes through it.
+fn verify_password_counted(
+    argon2: &Argon2<'_>,
+    password: &[u8],
+    hash: &PasswordHash,
+) -> Result<(), argon2::password_hash::Error> {
+    ARGON2_VERIFICATIONS.with(|c| c.set(c.get() + 1));
+    argon2.verify_password(password, hash)
 }
 
 /// Compute the dummy hash now so the first failed login does not also pay for
