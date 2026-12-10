@@ -79,4 +79,17 @@ ignore = [
   # Review date: 2026-11-26. Next review: 2027-02-26, or remove as soon as actix-web admits
   #         cookie >= 0.18.3.
   "RUSTSEC-2026-0594",
+
+  # RUSTSEC-2026-0440: astral-tokio-tar (all versions) is unmaintained; no patched release.
+  # This ID applies ONLY to astral-tokio-tar. chrono's unmaintained advisory is
+  # RUSTSEC-2026-0543, which is ignored separately in deny.toml.
+  # Affected path: astral-tokio-tar 0.6.2 <- testcontainers 0.27.3, which is a
+  #                [dev-dependencies] entry in the root Cargo.toml. It is test-only
+  #                and never reaches the production binary, so exposure is low risk.
+  # Status: informational unmaintained advisory — no known vulnerability, no patched
+  #         release available; a lockfile update cannot remove it.
+  # Removal: once testcontainers/bollard drops the crate, or a migration to the
+  #          tar-codec replacement is complete.
+  # Review date: 2026-12-09. Next review: 2027-01-09 (monthly).
+  "RUSTSEC-2026-0440",
 ]
