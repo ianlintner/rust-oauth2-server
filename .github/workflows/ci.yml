@@ -76,6 +76,7 @@ jobs:
               - 'vendor/actix-http-3.20.5/**'
               - '.github/workflows/**'
               - '.github/actions/**'
+              - 'conformance/**'
               - 'conformance.yaml'
 
       # Decide which server binaries this run needs. PRs/develop build a single
@@ -828,7 +829,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ianlintner/oauth2-conformance
-          ref: b7620924068f32c8800cb23c8d47b6c1b2b6c583 # contract main (keep in sync with conformance.yaml)
+          ref: c10e6d15c9d3f5fd666d847365a3d97c7cb0c463 # contract main (keep in sync with conformance.yaml)
           path: .conformance-contract
           persist-credentials: false
 
@@ -849,9 +850,17 @@ jobs:
 
       - name: Start server in conformance mode
         run: |
-          OAUTH2_CONFORMANCE_SEED="$PWD/.conformance-contract/examples/seed.yaml" \
-            target/debug/rust_oauth2_server > "$RUNNER_TEMP/server.log" 2>&1 &
-          echo $! > server.pid
+          # The social-login harness needs google configured and github known
+          # but unconfigured. Start from a scratch cwd with no application.conf:
+          # the HOCON provider stubs otherwise make an unconfigured github
+          # answer invalid_configuration instead of provider_not_configured.
+          mkdir -p "$RUNNER_TEMP/conformance-server"
+          cd "$RUNNER_TEMP/conformance-server"
+          OAUTH2_CONFORMANCE_SEED="$GITHUB_WORKSPACE/.conformance-contract/examples/seed.yaml" \
+          OAUTH2_GOOGLE_CLIENT_ID=conformance-dummy-client \
+          OAUTH2_GOOGLE_CLIENT_SECRET=conformance-dummy-secret \
+            "$GITHUB_WORKSPACE/target/debug/rust_oauth2_server" > "$RUNNER_TEMP/server.log" 2>&1 &
+          echo $! > "$GITHUB_WORKSPACE/server.pid"
           # Wait for readiness (/health is 200 only after the seed is applied).
           for _ in $(seq 1 60); do
             if curl -sf http://127.0.0.1:8080/health > /dev/null; then
@@ -884,6 +893,7 @@ jobs:
               --scenarios ../scenarios \
               --profile "$profile" \
               --implementation rust-oauth2-server \
+              --sut-config "$GITHUB_WORKSPACE/conformance/sut-config.operations.yaml" \
               --report "$report" || fail=1
             # The runner records a failing `reference-deviation` scenario as
             # deferred, not failed. conformance.yaml accepts no deviations, so
