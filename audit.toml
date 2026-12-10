@@ -54,11 +54,14 @@
 # Review date: 2026-11-09
 # Next review: 2027-02-01, or remove once a released sqlx admits libsqlite3-sys >= 0.39.0.
 
-# RUSTSEC-2026-0440: reported by security CI against chrono 0.4.45, unmaintained with no
-# fixed release available (the advisory DB also assigns this ID to transitive astral-tokio-tar).
-# Direct dependency in four workspace Cargo.toml files, enabled by sqlx's chrono feature and
-# used across ~79 .rs files. No known vulnerability; a migration to jiff or time is a separate
-# workspace-wide API change (out of scope here).
+# RUSTSEC-2026-0440: astral-tokio-tar (all versions) is unmaintained; no patched release.
+# This ID applies ONLY to astral-tokio-tar. chrono's unmaintained advisory is
+# RUSTSEC-2026-0543, which is ignored separately by cargo-deny.
+# Affected path: astral-tokio-tar 0.6.2 <- testcontainers 0.27.3, which is a
+# [dev-dependencies] entry in the root Cargo.toml. It is test-only and never
+# reaches the production binary, so exposure is low risk.
+# No lockfile update can remove it; removing the dev-dependency or testcontainers/
+# bollard dropping the crate, or moving to the tar-codec replacement, would.
 # Review date: 2026-12-09. Next review: 2027-01-09 (monthly).
 
 ignore = [

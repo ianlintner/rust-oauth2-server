@@ -80,16 +80,16 @@ ignore = [
   #         cookie >= 0.18.3.
   "RUSTSEC-2026-0594",
 
-  # RUSTSEC-2026-0440: reported by security CI against chrono 0.4.45 (unmaintained, no fixed release).
-  # The advisory DB also assigns this ID to astral-tokio-tar, another transitive dependency with
-  # no patched release; neither can be resolved by a lockfile update.
-  # Affected path: chrono is a direct dependency in four workspace Cargo.toml files,
-  # enabled by sqlx's chrono feature and used across ~79 source files.
-  # Status: informational unmaintained advisory — no known vulnerability and no patched
+  # RUSTSEC-2026-0440: astral-tokio-tar (all versions) is unmaintained; no patched release.
+  # This ID applies ONLY to astral-tokio-tar. chrono's unmaintained advisory is
+  # RUSTSEC-2026-0543, which is ignored separately in deny.toml.
+  # Affected path: astral-tokio-tar 0.6.2 <- testcontainers 0.27.3, which is a
+  #                [dev-dependencies] entry in the root Cargo.toml. It is test-only
+  #                and never reaches the production binary, so exposure is low risk.
+  # Status: informational unmaintained advisory — no known vulnerability, no patched
   #         release available; a lockfile update cannot remove it.
-  # Reason: migrating to jiff or time is a separate workspace-wide API change; no chrono
-  #         migration is part of this change.
-  # Review date: 2026-12-09. Next review: 2027-01-09 (monthly), or remove once the affected
-  #         crates are replaced or an upstream fix is published.
+  # Removal: once testcontainers/bollard drops the crate, or a migration to the
+  #          tar-codec replacement is complete.
+  # Review date: 2026-12-09. Next review: 2027-01-09 (monthly).
   "RUSTSEC-2026-0440",
 ]
