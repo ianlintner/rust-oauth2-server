@@ -112,6 +112,27 @@ unsafe, no production dependency change. Evidence and limits:
 docs/supply-chain/pin-project-lite-0.2.19-lockfile-delta-review.md.
 """
 
+[[audits.rustls-connector]]
+who = "Ian Lintner (@ianlintner), owner approval of AI-assisted review"
+criteria = "safe-to-deploy"
+delta = "0.23.6 -> 0.23.12"
+importable = false
+notes = """
+Owner-authorized bounded AI-assisted delta review (2026-12-10) of the crypto/
+main-runtime slice of PR #515. Reworks crypto-provider selection: installs the
+feature-selected rustls provider (aws-lc-rs) as process default via a
+crypto_provider() helper with concurrent-install tolerance, and adds native-cert
+loading gated on SSL_CERT_FILE/SSL_CERT_DIR plus a OnceLock webpki anchor cache.
+No unsafe introduced; new surface is process-global provider install and two
+well-known env vars. Scope: crates.io rustls-connector 0.23.12 resolved with
+features {futures, platform-verifier, rustls--aws_lc_rs} (checksum
+304d7aa7911485ca4c16c97575bc4ca7f515da8486e17ae5c296f6d0516e5e3c).
+rustls--ring, native-certs and webpki-root-certs combinators are outside scope.
+This is not an independent third-party or all-features audit and not merge
+approval; Ian's exact-head approval finalizes it. Evidence and residual risks:
+docs/supply-chain/pr515-crypto-runtime-bounded-review.md.
+"""
+
 [[audits.serde]]
 who = "Ian Lintner (@ianlintner), owner approval of AI-assisted review"
 criteria = "safe-to-deploy"
@@ -158,6 +179,26 @@ b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e). The only
 generated-code change is removal of #[automatically_derived] from remote derive
 impls; no unsafe, parser or dependency change. Evidence and limits:
 docs/supply-chain/serde-1.0.230-lockfile-delta-review.md.
+"""
+
+[[audits.sha2]]
+who = "Ian Lintner (@ianlintner), owner approval of AI-assisted review"
+criteria = "safe-to-deploy"
+delta = "0.11.1 -> 0.11.3"
+importable = false
+notes = """
+Owner-authorized bounded AI-assisted delta review (2026-12-10) of the crypto/
+main-runtime slice of PR #515. Bugfix release: fixes aarch64_sha2/aarch64_sha3
+backends for big-endian targets, explicit aarch64-sha2 compilation, and the
+riscv_zknh 32-bit backend (0.11.2 yanked). Reviewed delta is backend-selection
+attribute fixes, const-array renames, and a NEON load_block chunk-borrow change
+whose unsafe vld1q_u8 sequence is unchanged in substance. Scope: crates.io
+sha2 0.11.3 resolved with features {alloc, default, oid} (checksum
+820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c). x86/AVX2,
+RISC-V and other target backends are cfg-gated and outside scope. This is not
+an independent third-party or all-features audit and not merge approval; Ian's
+exact-head approval finalizes it. Evidence and residual risks:
+docs/supply-chain/pr515-crypto-runtime-bounded-review.md.
 """
 
 [[audits.typed-path]]
