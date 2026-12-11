@@ -84,17 +84,22 @@ pub async fn set_dpop_nonce(
 
 /// `POST /conformance/storage-fault` (contract §7.9). Strict body: exactly
 /// `{"enabled": <bool>}`; malformed input is 400 and changes nothing.
+///
+/// Deserialize into a typed, `deny_unknown_fields` struct rather than a raw
+/// untyped JSON value: only the single documented boolean key is accepted.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageFaultBody {
+    enabled: bool,
+}
+
 pub async fn set_storage_fault(
     controls: web::Data<ConformanceControls>,
     body: web::Bytes,
 ) -> HttpResponse {
-    let enabled = serde_json::from_slice::<serde_json::Map<String, Value>>(&body)
+    let enabled = serde_json::from_slice::<StorageFaultBody>(&body)
         .ok()
-        .and_then(|map| {
-            (map.len() == 1)
-                .then(|| map.get("enabled").and_then(Value::as_bool))
-                .flatten()
-        });
+        .map(|b| b.enabled);
     match enabled {
         Some(enabled) => {
             controls.set_storage_unhealthy(enabled);
