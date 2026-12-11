@@ -229,6 +229,12 @@ class StaticWorkflowAuditTests(unittest.TestCase):
                 self.fail(f"dynamic checkout ref must be a shell step: {line}")
         self.assertGreaterEqual(workflow.count("git checkout --detach \"$SHA\""), 3)
 
+    def test_no_shell_template_interpolation(self):
+        workflow = self._workflow()
+        for line in workflow.splitlines():
+            if "${{" in line and ("echo " in line or "git " in line or "gh " in line):
+                self.fail(f"template expression in shell command: {line}")
+
     def test_ci_tag_publish_path_untouched(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         self.assertIn("  docker-publish:\n", ci)

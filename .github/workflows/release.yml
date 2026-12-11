@@ -426,12 +426,15 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Job summary
+        env:
+          VERSION: ${{ env.IMAGE_VERSION }}
+          SHA: ${{ needs.verify.outputs.sha }}
         run: |
           {
             echo "## Images published"
             echo
-            echo "- Version: \`${{ env.IMAGE_VERSION }}\`"
-            echo "- Source SHA: \`${{ needs.verify.outputs.sha }}\`"
+            echo "- Version: \`$VERSION\`"
+            echo "- Source SHA: \`$SHA\`"
             echo "- All multi-arch manifests validated for linux/amd64 and linux/arm64."
             cat artifacts.txt
           } >> "$GITHUB_STEP_SUMMARY"
