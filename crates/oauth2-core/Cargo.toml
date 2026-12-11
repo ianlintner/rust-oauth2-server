@@ -18,7 +18,9 @@ actix = ["dep:actix-web"]
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.6", features = ["v4", "serde"] }
 jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
-rsa = { version = "0.9", features = ["pem"] }
+rsa = "0.10"
+crypto-bigint = "0.7"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 
 # Crypto / helpers used by PKCE and OIDC at_hash
 sha2 = "0.11"

@@ -22,13 +22,14 @@ use serde_json::{json, Value};
 use oauth2_actix::actors::{CreateToken, TokenActor, TokenActorPool};
 use oauth2_actix::handlers::wellknown::OidcConfig;
 use oauth2_config::{AgentConfig, Config};
+use oauth2_core::models::key_set::RsaComponentBytes;
 use oauth2_core::models::key_set::{Algorithm as KeyAlgorithm, KeySet, SigningKey};
 use oauth2_core::{Client, IdTokenClaims, ProtectedResource, Token, User};
 use oauth2_observability::Metrics;
 use oauth2_ports::DynStorage;
 use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, EncodeRsaPublicKey};
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 
 const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
@@ -806,9 +807,9 @@ async fn authorization_details_are_carried_into_the_assertion() {
 fn signer() -> &'static (String, Value) {
     static SIGNER: OnceLock<(String, Value)> = OnceLock::new();
     SIGNER.get_or_init(|| {
-        let mut rng = rand_core::OsRng;
-        let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA key");
-        let public_key = RsaPublicKey::from(&private_key);
+        let mut rng = getrandom::SysRng;
+        let private_key = PrivateKey::new(&mut rng, 2048).expect("generate RSA key");
+        let public_key = PublicKey::from(&private_key);
         let pem = private_key
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .expect("encode private key")
@@ -901,7 +902,7 @@ async fn a_configured_rs256_keyset_signs_the_assertion() {
 
     let (private_pem, _) = signer();
     let public_pem =
-        RsaPublicKey::from(&RsaPrivateKey::from_pkcs1_pem(private_pem).expect("parse private key"))
+        PublicKey::from(&PrivateKey::from_pkcs1_pem(private_pem).expect("parse private key"))
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .expect("encode public key");
     let keyset = std::sync::Arc::new(tokio::sync::RwLock::new(KeySet::from_keys(vec![

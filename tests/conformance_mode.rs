@@ -431,12 +431,13 @@ users:
 fn dpop_proof(htu: &str, jti: &str, nonce: Option<&str>) -> String {
     use base64::{engine::general_purpose, Engine as _};
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use oauth2_core::models::key_set::RsaComponentBytes;
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use rsa::traits::PublicKeyParts;
     static KEY: std::sync::OnceLock<(String, serde_json::Value)> = std::sync::OnceLock::new();
     let (pem, jwk) = KEY.get_or_init(|| {
-        let private = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048).unwrap();
-        let public = rsa::RsaPublicKey::from(&private);
+        let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
+        let public = rsa::PublicKey::from(&private);
         let pem = private
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .unwrap()

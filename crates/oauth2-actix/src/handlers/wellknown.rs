@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey as RsaPrivateKey;
 use serde_json::json;
 use tokio::sync::RwLock;
 
@@ -218,8 +218,12 @@ pub async fn jwks(
                 actix_web::error::ErrorInternalServerError("Invalid RSA private key PEM")
             })?;
         let public_key = private_key.to_public_key();
-        let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-        let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
+        let n = URL_SAFE_NO_PAD.encode(oauth2_core::models::key_set::rsa_component_bytes(
+            public_key.n().as_ref(),
+        ));
+        let e = URL_SAFE_NO_PAD.encode(oauth2_core::models::key_set::rsa_component_bytes(
+            public_key.e(),
+        ));
 
         jwk_entries.push(json!({
             "kid": &key.kid,
@@ -244,8 +248,12 @@ pub async fn jwks(
                     actix_web::error::ErrorInternalServerError("Invalid RSA private key PEM")
                 })?;
             let public_key = private_key.to_public_key();
-            let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
-            let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
+            let n = URL_SAFE_NO_PAD.encode(oauth2_core::models::key_set::rsa_component_bytes(
+                public_key.n().as_ref(),
+            ));
+            let e = URL_SAFE_NO_PAD.encode(oauth2_core::models::key_set::rsa_component_bytes(
+                public_key.e(),
+            ));
             let mut jwk = json!({
                 "kty": "RSA", "use": "sig", "alg": "RS256", "n": n, "e": e,
             });

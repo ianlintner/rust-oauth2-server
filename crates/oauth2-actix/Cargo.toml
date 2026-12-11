@@ -43,7 +43,9 @@ base64 = { version = "0.23", default-features = false, features = ["std"] }
 jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
 
 # JWKS (RS256 public key publishing)
-rsa = { version = "0.9", features = ["pem"] }
+rsa = "0.10"
+crypto-bigint = "0.7"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 
 # HTTP client for back-channel logout
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
