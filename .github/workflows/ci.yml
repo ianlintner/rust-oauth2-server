@@ -291,6 +291,12 @@ jobs:
       - name: Verify release preparation guards
         run: python3 scripts/test_release_prep.py
 
+      # Gated release verification: exact-SHA check evidence, tag/release
+      # absence, version-at-SHA and changelog extraction. Unconditional so
+      # release.yml-only edits are covered too.
+      - name: Verify gated release guards
+        run: python3 scripts/test_release_verify.py
+
       - name: Rust toolchain + cache
         if: needs.changes.outputs.code == 'true'
         uses: ./.github/actions/rust-setup

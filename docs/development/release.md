@@ -36,8 +36,44 @@ review on the exact head, and the owner's exact-head approval.
 ## Phase 2 — tag and publish (`release.yml`)
 
 After the bump PR has merged, the owner dispatches `release.yml` with the same
-version. That workflow is being rewritten in the next release ticket; until
-then, do not dispatch it as a substitute for phase 1.
+`version` and optionally the exact merged commit `sha` (default: current
+`main` HEAD). The workflow never writes to `main` and uses only `GITHUB_TOKEN`.
+
+It runs four jobs:
+
+1. **`verify`** (`contents: read`) fails closed unless the root `Cargo.toml`
+   version at that SHA equals the requested version, the tag `vX.Y.Z` and
+   GitHub Release do not exist, both required checks
+   (`Security (audit, deny, vet)` and `Checks (fmt, clippy, test)`) report
+   `success` on that exact SHA, and `CHANGELOG.md` has a `## [X.Y.Z]`
+   section. It outputs the verified `sha`, `sha_short`, `version` and `tag`.
+2. **`build-binaries`** (`contents: read`, no secrets) checks out the verified
+   SHA and compiles the amd64/arm64 variants with
+   `build_release_binaries.sh --include-mongo-variants`.
+3. **`publish`** (`packages: write`, no compilation) assembles the images from
+   the prebuilt binaries with `Dockerfile.prebuilt`, publishes GHCR (and Docker
+   Hub when `DOCKER_USERNAME`/`DOCKER_TOKEN` are configured), validates each
+   multi-arch manifest with `validate_multiarch_manifest.sh`, and captures the
+   digest of every versioned image ref.
+4. **`release`** (`contents: write`) builds release notes from the CHANGELOG
+   section plus an Artifacts table (image refs with `@sha256:` digests, source
+   SHA, workflow-run link) and calls `gh release create vX.Y.Z --target <sha>`
+   — the annotated tag is created server-side, never pushed from a job. It
+   reads back both `gh release view` and `git ls-remote --tags` into the job
+   summary.
+
+Tags created with `GITHUB_TOKEN` do not trigger the `ci.yml` tag-push
+`docker-publish` path, so there is no duplicate publish. Do not dispatch this
+workflow until phase 1's release PR has merged with green checks.
+
+### Verify a published image
+
+```sh
+docker buildx imagetools inspect ghcr.io/ianlintner/oauth2-server:1.2.0
+```
+
+The output must list both `linux/amd64` and `linux/arm64` and its manifest
+digest must match the digest in the GitHub Release's Artifacts table.
 
 ## Manual fallback
 
@@ -60,5 +96,10 @@ no manual CI dispatch is needed in that path. Never push the bump directly to
 
 `python3 scripts/test_release_prep.py` covers version validation (including
 non-advancing versions and existing tags), changelog promotion, the lock-diff
-guard, and the static `ci.yml`/`release-pr.yml` audit. It runs unconditionally
-in the `security` job of `ci.yml`.
+guard, and the static `ci.yml`/`release-pr.yml` audit.
+`python3 scripts/test_release_verify.py` covers the exact-SHA check gates
+(missing/failure/neutral/wrong-SHA/success), version-at-SHA mismatch, existing
+tag/release, missing changelog section, non-ancestor SHA, notes generation
+including the artifacts table and digest validation, and the static
+`release.yml` no-bypass audit. Both run unconditionally in the `security` job
+of `ci.yml`.
