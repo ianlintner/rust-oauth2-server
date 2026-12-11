@@ -511,7 +511,10 @@ async fn v2_capabilities_and_dpop_nonce_mode_in_conformance_mode() {
         .await
         .unwrap();
     assert_eq!(caps["interface_version"], 2);
-    assert_eq!(caps["capabilities"], serde_json::json!(["dpop-nonce-mode"]));
+    assert_eq!(
+        caps["capabilities"],
+        serde_json::json!(["dpop-nonce-mode", "storage-fault"])
+    );
     assert!(caps.get("mtls").is_none() && caps.get("instances").is_none());
 
     // Default: nonce not required.
@@ -608,4 +611,138 @@ async fn v2_endpoints_do_not_exist_outside_conformance_mode() {
         .await
         .unwrap();
     assert_eq!(toggle.status(), 404, "toggle must not exist in normal mode");
+
+    let fault = http()
+        .post(format!("{base}/conformance/storage-fault"))
+        .json(&serde_json::json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        fault.status(),
+        404,
+        "storage-fault must not exist in normal mode"
+    );
+}
+
+// ── SUT interface v2 §7.9: storage-fault + readiness 503 ─────────────────────
+
+/// POST /conformance/storage-fault makes the SUT's own /ready answer 503 with
+/// a storage-unhealthy body; clearing it restores 200 with checks.database:ok.
+/// /health stays 200 throughout (contract §7.9).
+#[tokio::test]
+async fn v2_storage_fault_flips_ready_to_503_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let seed = v2_seed_file(&dir, port);
+    let base = format!("http://127.0.0.1:{port}");
+    let mut server = Server(
+        command(
+            port,
+            &[
+                ("OAUTH2_CONFORMANCE_MODE", "1"),
+                ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
+                ("OAUTH2_ENV", "test"),
+            ],
+        )
+        .spawn()
+        .unwrap(),
+    );
+    let ready = wait_ready(&base, &mut server).await;
+    assert_eq!(ready["checks"]["database"], "ok");
+
+    let on: serde_json::Value = http()
+        .post(format!("{base}/conformance/storage-fault"))
+        .json(&serde_json::json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(on["enabled"], true);
+
+    let failing = http()
+        .get(format!("{base}/ready"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failing.status(), 503, "fault must be observed by /ready");
+    let failing_body: serde_json::Value = failing.json().await.unwrap();
+    assert_eq!(failing_body["checks"]["database"], "unavailable");
+
+    // Liveness is independent of storage health.
+    let health = http().get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(health.status(), 200, "/health must stay 200 during a fault");
+
+    let off: serde_json::Value = http()
+        .post(format!("{base}/conformance/storage-fault"))
+        .json(&serde_json::json!({"enabled": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(off["enabled"], false);
+
+    let restored = http()
+        .get(format!("{base}/ready"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), 200);
+    let restored_body: serde_json::Value = restored.json().await.unwrap();
+    assert_eq!(restored_body["status"], "ready");
+    assert_eq!(restored_body["checks"]["database"], "ok");
+}
+
+/// Malformed bodies are 400 and leave the fault state unchanged.
+#[tokio::test]
+async fn v2_storage_fault_rejects_bad_bodies_without_changing_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let seed = v2_seed_file(&dir, port);
+    let base = format!("http://127.0.0.1:{port}");
+    let mut server = Server(
+        command(
+            port,
+            &[
+                ("OAUTH2_CONFORMANCE_MODE", "1"),
+                ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
+                ("OAUTH2_ENV", "test"),
+            ],
+        )
+        .spawn()
+        .unwrap(),
+    );
+    wait_ready(&base, &mut server).await;
+
+    for body in [
+        "{}",
+        r#"{"enabled":"yes"}"#,
+        "not json",
+        r#"{"enabled":true,"extra":1}"#,
+    ] {
+        let r = http()
+            .post(format!("{base}/conformance/storage-fault"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "body {body:?}");
+    }
+    assert_eq!(
+        http()
+            .get(format!("{base}/ready"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "bad bodies must not toggle the fault"
+    );
 }
