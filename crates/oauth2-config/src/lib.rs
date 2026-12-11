@@ -276,6 +276,100 @@ pub struct SocialConfig {
     pub auth0: Option<ProviderConfig>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProviderEndpoints {
+    pub authorize_url: String,
+    pub token_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub userinfo_url: Option<String>,
+}
+
+impl ProviderEndpoints {
+    /// Validate absolute http(s) endpoints. `https` is required outside
+    /// conformance/test; plain `http` is accepted only for loopback hosts on an
+    /// explicit port (contract §7.10 runner-owned mock IdP). Credentials,
+    /// fragments and a query on the token endpoint are always refused.
+    pub fn parse(
+        authorize_url: &str,
+        token_url: &str,
+        userinfo_url: Option<&str>,
+        allow_loopback_http: bool,
+    ) -> Result<Self, String> {
+        let authorize = Self::validate(authorize_url, "authorize_url", allow_loopback_http)?;
+        let token = Self::validate(token_url, "token_url", allow_loopback_http)?;
+        if token.contains('?') {
+            return Err("token_url must not carry a query string".to_string());
+        }
+        let userinfo = match userinfo_url {
+            Some(u) => Some(Self::validate(u, "userinfo_url", allow_loopback_http)?),
+            None => None,
+        };
+        Ok(Self {
+            authorize_url: authorize,
+            token_url: token,
+            userinfo_url: userinfo,
+        })
+    }
+
+    /// Derive the three endpoints from a provider origin using the mock IdP's
+    /// canonical paths (`/authorize`, `/token`, `/userinfo`).
+    pub fn from_base(
+        origin: &str,
+        _provider: &str,
+        allow_loopback_http: bool,
+    ) -> Result<Self, String> {
+        let base = Self::validate(origin, "provider_base_url", allow_loopback_http)?;
+        let base = base.trim_end_matches('/');
+        Self::parse(
+            &format!("{base}/authorize"),
+            &format!("{base}/token"),
+            Some(&format!("{base}/userinfo")),
+            allow_loopback_http,
+        )
+    }
+
+    fn validate(raw: &str, name: &str, allow_loopback_http: bool) -> Result<String, String> {
+        // A minimal absolute URL parser: no dependencies, strict scheme/host.
+        let (scheme, rest) = raw
+            .split_once("://")
+            .ok_or_else(|| format!("{name} must be an absolute http(s) URL"))?;
+        if scheme != "https" && !(scheme == "http" && allow_loopback_http) {
+            return Err(format!(
+                "{name} must use https (loopback http only in conformance/test)"
+            ));
+        }
+        if raw.contains('#') || raw.contains('@') {
+            return Err(format!("{name} must not carry credentials or a fragment"));
+        }
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = authority
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(authority);
+        if host.is_empty() || host.contains(' ') {
+            return Err(format!("{name} has an invalid host"));
+        }
+        if scheme == "http" {
+            let loopback = host == "localhost" || host.starts_with("127.") || host == "[::1]";
+            let has_port = authority
+                .rsplit_once(':')
+                .is_some_and(|(_, p)| p.parse::<u16>().is_ok());
+            if !loopback || !has_port {
+                return Err(format!("{name} loopback http requires an explicit port"));
+            }
+        }
+        Ok(raw.to_string())
+    }
+
+    /// True when any endpoint uses plain http (only valid in conformance/test).
+    pub fn uses_insecure_http(&self) -> bool {
+        [self.authorize_url.as_str(), self.token_url.as_str()]
+            .into_iter()
+            .chain(self.userinfo_url.as_deref())
+            .any(|u| u.starts_with("http://"))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ProviderConfig {
     #[serde(default)]
@@ -290,6 +384,10 @@ pub struct ProviderConfig {
     pub tenant_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+    /// Explicit provider endpoint overrides (contract §4.1 / §7.10). When
+    /// absent, the provider's real public endpoints are used unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<ProviderEndpoints>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -970,7 +1068,43 @@ impl Config {
                 redirect_uri,
                 tenant_id,
                 domain,
+                endpoints: Self::endpoints_from_env(prefix),
             });
+        }
+    }
+
+    /// Endpoint overrides come from `OAUTH2_<PROVIDER>_{AUTH_URL,TOKEN_URL,USERINFO_URL}`
+    /// or a single `OAUTH2_<PROVIDER>_BASE_URL`. Invalid overrides are a
+    /// startup error: silently ignoring them could send a code to a live
+    /// provider during a conformance run.
+    fn endpoints_from_env(prefix: &str) -> Option<ProviderEndpoints> {
+        let conformance = std::env::var("OAUTH2_CONFORMANCE_MODE").as_deref() == Ok("1")
+            || std::env::var("OAUTH2_ENV").as_deref() == Ok("test");
+        let get = |suffix: &str| {
+            std::env::var(format!("OAUTH2_{}_{}", prefix, suffix))
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        };
+        let authorize = get("AUTH_URL");
+        let token = get("TOKEN_URL");
+        let userinfo = get("USERINFO_URL");
+        let base = get("BASE_URL");
+        if authorize.is_none() && token.is_none() && userinfo.is_none() && base.is_none() {
+            return None;
+        }
+        let endpoints = if let Some(base) = base {
+            ProviderEndpoints::from_base(&base, &prefix.to_lowercase(), conformance)
+        } else {
+            ProviderEndpoints::parse(
+                authorize.as_deref().unwrap_or(""),
+                token.as_deref().unwrap_or(""),
+                userinfo.as_deref(),
+                conformance,
+            )
+        };
+        match endpoints {
+            Ok(e) => Some(e),
+            Err(e) => panic!("invalid provider endpoint override for {prefix}: {e}"),
         }
     }
 

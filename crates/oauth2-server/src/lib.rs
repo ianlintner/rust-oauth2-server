@@ -1216,7 +1216,31 @@ pub async fn run() -> std::io::Result<()> {
     // SUT interface v2 controls: exist only in conformance mode and are shared
     // (one `Arc`) across all worker threads so a toggle is process-wide.
     let conformance_controls = conformance_applied.as_ref().map(|_| {
-        web::Data::new(oauth2_actix::handlers::conformance::ConformanceControls::default())
+        let controls =
+            web::Data::new(oauth2_actix::handlers::conformance::ConformanceControls::default());
+        // §7.10: advertise only when a social provider was pointed at a valid
+        // override while conformance mode is on. Both HOCON and env config are
+        // supported; the env path is used by the CI conformance server.
+        let has_override = [
+            social_config.google.as_ref(),
+            social_config.microsoft.as_ref(),
+            social_config.github.as_ref(),
+            social_config.azure.as_ref(),
+            social_config.okta.as_ref(),
+            social_config.auth0.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|p| p.endpoints.is_some())
+            || ["GOOGLE", "MICROSOFT", "GITHUB", "AZURE", "OKTA", "AUTH0"]
+                .iter()
+                .any(|p| {
+                    ["AUTH_URL", "TOKEN_URL", "USERINFO_URL", "BASE_URL"]
+                        .iter()
+                        .any(|k| std::env::var(format!("OAUTH2_{}_{}", p, k)).is_ok())
+                });
+        controls.set_provider_base_url_configurable(has_override);
+        controls
     });
     let dpop_nonce_issuer =
         web::Data::new(oauth2_actix::handlers::dpop_nonce::DpopNonceIssuer::from_env());

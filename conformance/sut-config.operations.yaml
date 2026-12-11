@@ -1,3 +1,9 @@
+# Ticket 3 exposes the runner-owned mock IdP on this fixed loopback origin;
+# the CI conformance server points its google provider endpoints at the same
+# origin via OAUTH2_GOOGLE_BASE_URL, so both sides agree without generating
+# config at run time.
+mockIdp:
+  origin: http://127.0.0.1:8098
 # Runner-side metric family names for the `operations` profile (contract §3.3).
 # Names and labels match the Rust reference's Prometheus exposition; a port
 # claiming `operations` must supply equivalent values via --sut-config.

@@ -66,9 +66,41 @@ impl SocialLoginConfig {
                 redirect_uri,
                 tenant_id: std::env::var(format!("OAUTH2_{}_TENANT_ID", prefix)).ok(),
                 domain: std::env::var(format!("OAUTH2_{}_DOMAIN", prefix)).ok(),
+                endpoints: Self::endpoints_from_env(prefix),
             })
         } else {
             None
+        }
+    }
+
+    fn endpoints_from_env(prefix: &str) -> Option<oauth2_config::ProviderEndpoints> {
+        let conformance = std::env::var("OAUTH2_CONFORMANCE_MODE").as_deref() == Ok("1")
+            || std::env::var("OAUTH2_ENV").as_deref() == Ok("test");
+        let get = |suffix: &str| {
+            std::env::var(format!("OAUTH2_{}_{}", prefix, suffix))
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        };
+        let authorize = get("AUTH_URL");
+        let token = get("TOKEN_URL");
+        let userinfo = get("USERINFO_URL");
+        let base = get("BASE_URL");
+        if authorize.is_none() && token.is_none() && userinfo.is_none() && base.is_none() {
+            return None;
+        }
+        let endpoints = if let Some(base) = base {
+            oauth2_config::ProviderEndpoints::from_base(&base, &prefix.to_lowercase(), conformance)
+        } else {
+            oauth2_config::ProviderEndpoints::parse(
+                authorize.as_deref().unwrap_or(""),
+                token.as_deref().unwrap_or(""),
+                userinfo.as_deref(),
+                conformance,
+            )
+        };
+        match endpoints {
+            Ok(e) => Some(e),
+            Err(e) => panic!("invalid provider endpoint override for {prefix}: {e}"),
         }
     }
 }

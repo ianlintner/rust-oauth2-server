@@ -366,7 +366,9 @@ async fn handle_google_callback(
         .map_err(|e| OAuth2Error::new("token_exchange_failed", Some(&e.to_string())))?;
 
     let access_token = token_result.access_token().secret();
-    social_svc.fetch_google_user_info(access_token).await
+    social_svc
+        .fetch_google_user_info(provider_config, access_token)
+        .await
 }
 
 async fn handle_microsoft_callback(
@@ -388,7 +390,9 @@ async fn handle_microsoft_callback(
         .map_err(|e| OAuth2Error::new("token_exchange_failed", Some(&e.to_string())))?;
 
     let access_token = token_result.access_token().secret();
-    social_svc.fetch_microsoft_user_info(access_token).await
+    social_svc
+        .fetch_microsoft_user_info(provider_config, access_token)
+        .await
 }
 
 async fn handle_azure_callback(
@@ -412,7 +416,9 @@ async fn handle_azure_callback(
         .map_err(|e| OAuth2Error::new("token_exchange_failed", Some(&e.to_string())))?;
 
     let access_token = token_result.access_token().secret();
-    social_svc.fetch_microsoft_user_info(access_token).await
+    social_svc
+        .fetch_microsoft_user_info(provider_config, access_token)
+        .await
 }
 
 async fn handle_github_callback(
@@ -434,7 +440,9 @@ async fn handle_github_callback(
         .map_err(|e| OAuth2Error::new("token_exchange_failed", Some(&e.to_string())))?;
 
     let access_token = token_result.access_token().secret();
-    social_svc.fetch_github_user_info(access_token).await
+    social_svc
+        .fetch_github_user_info(provider_config, access_token)
+        .await
 }
 
 /// Display login page
