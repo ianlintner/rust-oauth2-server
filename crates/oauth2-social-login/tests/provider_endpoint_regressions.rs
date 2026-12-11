@@ -52,6 +52,35 @@ fn github_emails_url_honours_configured_emails_endpoint() {
 }
 
 #[test]
+fn github_custom_origin_without_emails_endpoint_fails_closed() {
+    // A custom GitHub origin with no explicit emails endpoint must not silently
+    // send the bearer token to public api.github.com.
+    let cfg = ProviderConfig {
+        endpoints: Some(ProviderEndpoints {
+            authorize_url: "https://ghe.example.test/login/oauth/authorize".into(),
+            token_url: "https://ghe.example.test/login/oauth/access_token".into(),
+            userinfo_url: Some("https://ghe.example.test/api/v3/user".into()),
+            emails_url: None,
+        }),
+        ..base_config()
+    };
+    assert!(
+        SocialLoginService::github_emails_url_checked(&cfg, "https://api.github.com/user/emails")
+            .is_err(),
+        "custom GitHub origin without emails_url must fail closed"
+    );
+    // Unmodified GitHub configuration still uses the public default.
+    assert_eq!(
+        SocialLoginService::github_emails_url_checked(
+            &base_config(),
+            "https://api.github.com/user/emails"
+        )
+        .unwrap(),
+        "https://api.github.com/user/emails"
+    );
+}
+
+#[test]
 fn github_emails_url_default_is_byte_identical() {
     assert_eq!(
         SocialLoginService::github_emails_url(&base_config(), "https://api.github.com/user/emails"),

@@ -334,38 +334,39 @@ impl ProviderEndpoints {
     }
 
     fn validate_url(raw: &str, name: &str, allow_loopback_http: bool) -> Result<String, String> {
-        // A minimal absolute URL parser: no dependencies, strict scheme/host.
-        let (scheme, rest) = raw
-            .split_once("://")
-            .ok_or_else(|| format!("{name} must be an absolute http(s) URL"))?;
+        let parsed = url::Url::parse(raw)
+            .map_err(|e| format!("{name} must be an absolute http(s) URL: {e}"))?;
+        let scheme = parsed.scheme();
         if scheme != "https" && !(scheme == "http" && allow_loopback_http) {
             return Err(format!(
                 "{name} must use https (loopback http only in conformance/test)"
             ));
         }
-        if raw.contains('#') || raw.contains('@') {
-            return Err(format!("{name} must not carry credentials or a fragment"));
+        if parsed.username() != "" || parsed.password().is_some() {
+            return Err(format!("{name} must not carry credentials"));
         }
-        let authority = rest.split('/').next().unwrap_or("");
-        let host = authority
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(authority);
+        if raw.contains('#') {
+            return Err(format!("{name} must not carry a fragment"));
+        }
+        if parsed.query().is_some() && name == "token_url" {
+            return Err(format!("{name} must not carry a query string"));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| format!("{name} has an invalid host"))?;
         if host.is_empty() || host.contains(' ') {
             return Err(format!("{name} has an invalid host"));
         }
         if scheme == "http" {
             // Parse a real IP instead of a string prefix: `127.evil.example`
             // is an attacker-controlled DNS name, not loopback.
-            let is_loopback = host == "localhost"
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
                 || host
                     .trim_start_matches('[')
                     .trim_end_matches(']')
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback());
-            let has_port = authority
-                .rsplit_once(':')
-                .is_some_and(|(_, p)| p.parse::<u16>().is_ok());
+            let has_port = parsed.port().is_some();
             if !is_loopback || !has_port {
                 return Err(format!("{name} loopback http requires an explicit port"));
             }
@@ -801,7 +802,7 @@ impl Config {
         }
 
         // Handle social provider configuration from environment variables
-        config.load_social_from_env();
+        config.load_social_from_env()?;
 
         // Handle OAUTH2_ALLOWED_ORIGINS environment variable if set
         // HOCON doesn't support array substitution from env vars directly
@@ -1059,49 +1060,86 @@ impl Config {
         self.server.public_url = public_url.or_else(|| self.server.public_base_url.clone());
     }
 
-    /// Load social provider configurations from environment variables
-    fn load_social_from_env(&mut self) {
-        if let Some(ref mut social) = self.social {
-            Self::load_provider_from_env(&mut social.google, "GOOGLE");
-            Self::load_provider_from_env(&mut social.microsoft, "MICROSOFT");
-            Self::load_provider_from_env(&mut social.github, "GITHUB");
-            Self::load_provider_from_env(&mut social.azure, "AZURE");
-            Self::load_provider_from_env(&mut social.okta, "OKTA");
-            Self::load_provider_from_env(&mut social.auth0, "AUTH0");
-        }
+    /// Load social provider configurations from environment variables.
+    /// Public wrapper for startup so env overrides are merged with file config.
+    pub fn merge_social_from_env(&mut self) -> Result<(), String> {
+        self.load_social_from_env()
     }
 
-    /// Load a single provider configuration from environment variables
-    fn load_provider_from_env(provider: &mut Option<ProviderConfig>, prefix: &str) {
-        // Check if any environment variables are set for this provider
-        let client_id = std::env::var(format!("OAUTH2_{}_CLIENT_ID", prefix)).ok();
-        let client_secret = std::env::var(format!("OAUTH2_{}_CLIENT_SECRET", prefix)).ok();
-
-        // If client_id and client_secret are set, enable the provider
-        if client_id.is_some() && client_secret.is_some() {
-            // Provide default redirect_uri if not set (for backward compatibility)
-            let redirect_uri = std::env::var(format!("OAUTH2_{}_REDIRECT_URI", prefix))
-                .ok()
-                .or_else(|| {
-                    Some(format!(
-                        "http://localhost:8080/auth/callback/{}",
-                        prefix.to_lowercase()
-                    ))
-                });
-
-            let tenant_id = std::env::var(format!("OAUTH2_{}_TENANT_ID", prefix)).ok();
-            let domain = std::env::var(format!("OAUTH2_{}_DOMAIN", prefix)).ok();
-
-            *provider = Some(ProviderConfig {
-                enabled: true,
-                client_id,
-                client_secret,
-                redirect_uri,
-                tenant_id,
-                domain,
-                endpoints: Self::endpoints_from_env(prefix),
+    /// Load social provider configurations from environment variables
+    fn load_social_from_env(&mut self) -> Result<(), String> {
+        if self.social.is_none() {
+            self.social = Some(SocialConfig {
+                google: None,
+                microsoft: None,
+                github: None,
+                azure: None,
+                okta: None,
+                auth0: None,
             });
         }
+        if let Some(ref mut social) = self.social {
+            Self::load_provider_from_env(&mut social.google, "GOOGLE")?;
+            Self::load_provider_from_env(&mut social.microsoft, "MICROSOFT")?;
+            Self::load_provider_from_env(&mut social.github, "GITHUB")?;
+            Self::load_provider_from_env(&mut social.azure, "AZURE")?;
+            Self::load_provider_from_env(&mut social.okta, "OKTA")?;
+            Self::load_provider_from_env(&mut social.auth0, "AUTH0")?;
+        }
+        Ok(())
+    }
+
+    /// Load a single provider configuration from environment variables.
+    /// Env fields overlay file fields instead of replacing the provider; an
+    /// incomplete endpoint override is a hard error, never a live-provider fallback.
+    fn load_provider_from_env(
+        provider: &mut Option<ProviderConfig>,
+        prefix: &str,
+    ) -> Result<(), String> {
+        let get = |suffix: &str| {
+            std::env::var(format!("OAUTH2_{}_{}", prefix, suffix))
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        };
+        let env_client_id = get("CLIENT_ID");
+        let env_client_secret = get("CLIENT_SECRET");
+        let endpoints = Self::endpoints_from_env_checked(prefix)?;
+        let has_env = env_client_id.is_some()
+            || env_client_secret.is_some()
+            || get("REDIRECT_URI").is_some()
+            || get("TENANT_ID").is_some()
+            || get("DOMAIN").is_some()
+            || endpoints.is_some();
+        if !has_env {
+            return Ok(());
+        }
+        let base = provider.take().unwrap_or(ProviderConfig {
+            enabled: false,
+            client_id: None,
+            client_secret: None,
+            redirect_uri: None,
+            tenant_id: None,
+            domain: None,
+            endpoints: None,
+        });
+        let client_id = env_client_id.or(base.client_id);
+        let client_secret = env_client_secret.or(base.client_secret);
+        let enabled = base.enabled || (client_id.is_some() && client_secret.is_some());
+        *provider = Some(ProviderConfig {
+            enabled,
+            client_id,
+            client_secret,
+            redirect_uri: get("REDIRECT_URI").or(base.redirect_uri).or_else(|| {
+                Some(format!(
+                    "http://localhost:8080/auth/callback/{}",
+                    prefix.to_lowercase()
+                ))
+            }),
+            tenant_id: get("TENANT_ID").or(base.tenant_id),
+            domain: get("DOMAIN").or(base.domain),
+            endpoints: endpoints.or(base.endpoints),
+        });
+        Ok(())
     }
 
     /// True only in explicit conformance mode. `OAUTH2_ENV=test` alone must not
@@ -1118,7 +1156,8 @@ impl Config {
     /// or a single `OAUTH2_<P>_BASE_URL`. Invalid overrides are a hard error:
     /// silently ignoring them could send a code to a live provider mid-run.
     /// This is the single implementation used by both config crates.
-    pub fn endpoints_from_env(prefix: &str) -> Option<ProviderEndpoints> {
+    /// The complete endpoint set (including `emails_url`) is validated before return.
+    pub fn endpoints_from_env_checked(prefix: &str) -> Result<Option<ProviderEndpoints>, String> {
         let allow_http = Self::loopback_http_allowed();
         let get = |suffix: &str| {
             std::env::var(format!("OAUTH2_{}_{}", prefix, suffix))
@@ -1136,25 +1175,33 @@ impl Config {
             && emails.is_none()
             && base.is_none()
         {
-            return None;
+            return Ok(None);
         }
         let endpoints = if let Some(base) = base {
-            ProviderEndpoints::from_base(&base, &prefix.to_lowercase(), allow_http)
+            ProviderEndpoints::from_base(&base, &prefix.to_lowercase(), allow_http)?
         } else {
-            ProviderEndpoints::parse(
-                authorize.as_deref().unwrap_or(""),
-                token.as_deref().unwrap_or(""),
-                userinfo.as_deref(),
-                allow_http,
-            )
-            .map(|mut e| {
-                e.emails_url = emails;
-                e
-            })
+            // An incomplete explicit endpoint block is a hard error: never fall
+            // back to a live provider mid-run.
+            let authorize = authorize.ok_or_else(|| format!("{prefix}_AUTH_URL is required"))?;
+            let token = token.ok_or_else(|| format!("{prefix}_TOKEN_URL is required"))?;
+            let mut e =
+                ProviderEndpoints::parse(&authorize, &token, userinfo.as_deref(), allow_http)?;
+            e.emails_url = emails;
+            e
         };
-        match endpoints {
-            Ok(e) => Some(e),
-            Err(e) => panic!("invalid provider endpoint override for {prefix}: {e}"),
+        endpoints.validate(allow_http)?;
+        Ok(Some(endpoints))
+    }
+
+    /// Legacy wrapper kept for API compatibility. Invalid env overrides are
+    /// still rejected with a clear message instead of a bare panic.
+    pub fn endpoints_from_env(prefix: &str) -> Option<ProviderEndpoints> {
+        match Self::endpoints_from_env_checked(prefix) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::error!("invalid provider endpoint override for {prefix}: {e}");
+                None
+            }
         }
     }
 
@@ -1167,14 +1214,10 @@ impl Config {
     /// **Warning**: The opt-in flag bypasses ALL validation, including the minimum
     /// length check. It is intended solely for test and local development environments.
     pub fn validate_for_production(&self) -> Result<(), String> {
-        // Allow test/dev environments to skip validation via explicit opt-in.
-        if std::env::var("OAUTH2_ALLOW_INSECURE_DEFAULTS").as_deref() == Ok("1") {
-            return Ok(());
-        }
-
-        // Validate HOCON-configured provider endpoints. The env path already
-        // validates in `endpoints_from_env`; config-file overrides bypass that
-        // parser and must be revalidated here before any secret or code is sent.
+        // Endpoint overrides must be validated unconditionally: the insecure
+        // defaults opt-in bypasses JWT checks only, never URL safety.
+        // Env overrides are validated in `endpoints_from_env_checked`;
+        // config-file overrides bypass that parser and are revalidated here.
         if let Some(ref social) = self.social {
             for (name, provider) in [
                 ("google", &social.google),
@@ -1190,6 +1233,11 @@ impl Config {
                         .map_err(|e| format!("social.{name}: {e}"))?;
                 }
             }
+        }
+
+        // Allow test/dev environments to skip JWT validation via explicit opt-in.
+        if std::env::var("OAUTH2_ALLOW_INSECURE_DEFAULTS").as_deref() == Ok("1") {
+            return Ok(());
         }
 
         // Check JWT secret is not the default

@@ -1218,33 +1218,11 @@ pub async fn run() -> std::io::Result<()> {
     let conformance_controls = conformance_applied.as_ref().map(|_| {
         let controls =
             web::Data::new(oauth2_actix::handlers::conformance::ConformanceControls::default());
-        // §7.10: advertise only when a social provider was pointed at a valid
-        // override while conformance mode is on. Both HOCON and env config are
-        // supported; the env path is used by the CI conformance server.
-        let has_override = [
-            social_config.google.as_ref(),
-            social_config.microsoft.as_ref(),
-            social_config.github.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|p| p.enabled)
-        .any(|p| p.endpoints.is_some())
-            || ["GOOGLE", "MICROSOFT", "GITHUB"].iter().any(|p| {
-                [
-                    "AUTH_URL",
-                    "TOKEN_URL",
-                    "USERINFO_URL",
-                    "EMAILS_URL",
-                    "BASE_URL",
-                ]
-                .iter()
-                .any(|k| {
-                    std::env::var(format!("OAUTH2_{}_{}", p, k))
-                        .map(|v| !v.trim().is_empty())
-                        .unwrap_or(false)
-                })
-            });
+        // §7.10: advertise only when an enabled provider that actually consumes
+        // endpoints has a validated override. `SocialLoginConfig` is the single
+        // effective configuration used by the handlers, so derive from it rather
+        // than re-reading raw env vars or counting unused/dangling overrides.
+        let has_override = social_config.has_effective_endpoint_override();
         controls.set_provider_base_url_configurable(has_override);
         controls
     });

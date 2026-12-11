@@ -188,6 +188,24 @@ impl SocialLoginService {
             .unwrap_or_else(|| default.to_string())
     }
 
+    /// Production-safe variant: when a custom GitHub endpoint set is active,
+    /// an explicit emails endpoint is required. Falling back to public
+    /// api.github.com would leak the access token to a different provider.
+    pub fn github_emails_url_checked(
+        config: &ProviderConfig,
+        default: &str,
+    ) -> Result<String, OAuth2Error> {
+        if let Some(endpoints) = &config.endpoints {
+            if endpoints.emails_url.is_none() {
+                return Err(OAuth2Error::new(
+                    "invalid_configuration",
+                    Some("custom GitHub endpoints require an explicit emails_url"),
+                ));
+            }
+        }
+        Ok(Self::github_emails_url(config, default))
+    }
+
     pub fn get_google_client(config: &ProviderConfig) -> Result<ConfiguredClient, OAuth2Error> {
         let (client_id, client_secret, redirect_uri) =
             Self::validate_provider_config(config, "Google")?;
@@ -454,8 +472,10 @@ impl SocialLoginService {
         let email = if let Some(email) = user.email {
             email
         } else {
-            // Fetch primary email
-            let emails_url = Self::github_emails_url(config, "https://api.github.com/user/emails");
+            // Fetch primary email. Fail closed for custom GitHub endpoints:
+            // sending the bearer token to public api.github.com would cross providers.
+            let emails_url =
+                Self::github_emails_url_checked(config, "https://api.github.com/user/emails")?;
             let email_response = self
                 .http
                 .get(emails_url)

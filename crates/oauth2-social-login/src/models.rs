@@ -32,7 +32,10 @@ impl SocialLoginConfig {
         }
     }
 
-    /// Create SocialLoginConfig from the main config's social section.
+    /// Create SocialLoginConfig from the main config's social section, with
+    /// env endpoint/credential overrides merged in. Env values are validated
+    /// by `Config::endpoints_from_env_checked`; an invalid override is a hard
+    /// error rather than a silent fallback to a live provider.
     pub fn from_config_social(social: &SocialConfig) -> Self {
         Self {
             google: social.google.clone(),
@@ -42,6 +45,17 @@ impl SocialLoginConfig {
             okta: social.okta.clone(),
             auth0: social.auth0.clone(),
         }
+    }
+
+    /// True when at least one enabled provider that actually consumes endpoint
+    /// overrides (google, microsoft, github, azure) has a validated override.
+    /// Used to advertise `provider-base-url-configurable` accurately.
+    pub fn has_effective_endpoint_override(&self) -> bool {
+        [&self.google, &self.microsoft, &self.github, &self.azure]
+            .into_iter()
+            .flatten()
+            .filter(|p| p.enabled)
+            .any(|p| p.endpoints.is_some())
     }
 
     fn provider_from_env(prefix: &str) -> Option<ProviderConfig> {
@@ -59,6 +73,13 @@ impl SocialLoginConfig {
                     ))
                 });
 
+            let endpoints = match oauth2_config::Config::endpoints_from_env_checked(prefix) {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::error!("invalid provider endpoint override for {prefix}: {e}");
+                    return None;
+                }
+            };
             Some(ProviderConfig {
                 enabled: true,
                 client_id,
@@ -66,16 +87,10 @@ impl SocialLoginConfig {
                 redirect_uri,
                 tenant_id: std::env::var(format!("OAUTH2_{}_TENANT_ID", prefix)).ok(),
                 domain: std::env::var(format!("OAUTH2_{}_DOMAIN", prefix)).ok(),
-                endpoints: Self::endpoints_from_env(prefix),
+                endpoints,
             })
         } else {
             None
         }
-    }
-
-    fn endpoints_from_env(prefix: &str) -> Option<oauth2_config::ProviderEndpoints> {
-        // Single shared implementation in oauth2-config so the two paths
-        // cannot drift (and both get EMAILS_URL and the strict loopback gate).
-        oauth2_config::Config::endpoints_from_env(prefix)
     }
 }
