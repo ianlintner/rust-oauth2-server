@@ -89,27 +89,17 @@ pub async fn set_dpop_nonce(
 /// untyped JSON value: only the single documented boolean key is accepted.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StorageFaultBody {
+pub struct StorageFaultBody {
     enabled: bool,
 }
 
 pub async fn set_storage_fault(
     controls: web::Data<ConformanceControls>,
-    body: web::Bytes,
+    body: web::Json<StorageFaultBody>,
 ) -> HttpResponse {
-    let enabled = serde_json::from_slice::<StorageFaultBody>(&body)
-        .ok()
-        .map(|b| b.enabled);
-    match enabled {
-        Some(enabled) => {
-            controls.set_storage_unhealthy(enabled);
-            HttpResponse::Ok().json(json!({ "enabled": enabled }))
-        }
-        None => HttpResponse::BadRequest().json(json!({
-            "error": "invalid_request",
-            "error_description": "body must be {\"enabled\": true|false}"
-        })),
-    }
+    let enabled = body.enabled;
+    controls.set_storage_unhealthy(enabled);
+    HttpResponse::Ok().json(json!({ "enabled": enabled }))
 }
 
 #[cfg(test)]
@@ -145,29 +135,37 @@ mod tests {
         assert!(!storage_fault_active(Some(&c)));
     }
 
-    #[actix_web::test]
-    async fn storage_fault_body_is_strict() {
-        let controls = web::Data::new(ConformanceControls::default());
+    #[test]
+    fn storage_fault_body_is_strict() {
+        // `web::Json` uses this typed struct as its extractor: reject anything
+        // other than exactly one boolean `enabled` field before the handler.
         for body in [
             br#"{"enabled":true}"#.as_slice(),
             br#"{"enabled":false}"#.as_slice(),
         ] {
-            let resp = set_storage_fault(controls.clone(), web::Bytes::copy_from_slice(body)).await;
-            assert_eq!(resp.status(), 200);
+            assert!(serde_json::from_slice::<StorageFaultBody>(body).is_ok());
         }
-        assert!(!controls.storage_unhealthy());
         for body in [
             br#"{}"#.as_slice(),
             br#"{"enabled":"yes"}"#.as_slice(),
             br#"{"enabled":true,"extra":1}"#.as_slice(),
             b"not json".as_slice(),
         ] {
-            let resp = set_storage_fault(controls.clone(), web::Bytes::copy_from_slice(body)).await;
-            assert_eq!(resp.status(), 400, "body {:?}", body);
+            assert!(
+                serde_json::from_slice::<StorageFaultBody>(body).is_err(),
+                "body {:?} must be rejected",
+                body
+            );
         }
-        assert!(
-            !controls.storage_unhealthy(),
-            "bad bodies must not change state"
-        );
+
+        let controls = web::Data::new(ConformanceControls::default());
+        for enabled in [true, false] {
+            let resp = futures::executor::block_on(set_storage_fault(
+                controls.clone(),
+                web::Json(StorageFaultBody { enabled }),
+            ));
+            assert_eq!(resp.status(), 200);
+            assert_eq!(controls.storage_unhealthy(), enabled);
+        }
     }
 }
