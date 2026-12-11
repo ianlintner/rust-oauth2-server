@@ -28,7 +28,9 @@ SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 REVIEWED = {
     "sha2": (
         "0.11.3",
-        {"alloc", "default", "oid"},
+        # rsa 0.10.0 requires sha2 with `oid`+`zeroize`; the RSA 0.9->0.10
+        # migration (PR #524) adds `zeroize` to the unified feature set.
+        {"alloc", "default", "oid", "zeroize"},
         "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c",
     ),
     "rustls-connector": (
