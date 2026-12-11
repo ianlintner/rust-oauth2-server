@@ -10,6 +10,10 @@ on:
       - "v*.*.*-*"
   pull_request:
     branches: [main, develop]
+  # Release PRs created by GITHUB_TOKEN do not start pull_request workflows.
+  # release-pr.yml dispatches CI on the exact release branch instead; this
+  # behaves like a full PR run and never publishes or deploys.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -40,9 +44,10 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      # Tag pushes have no diff base for paths-filter, so force the full build
-      # there: a release tag must always produce binaries and images.
-      code: ${{ steps.filter.outputs.code == 'true' || startsWith(github.ref, 'refs/tags/') }}
+      # Tag pushes and manual dispatch have no diff base for paths-filter, so
+      # force the full build: a release tag must always produce binaries and
+      # images, and a dispatch must be a full PR-equivalent gate run.
+      code: ${{ steps.filter.outputs.code == 'true' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
       build_matrix: ${{ steps.build_matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -279,6 +284,12 @@ jobs:
       # Unconditional (cheap, no toolchain) so workflow-only edits are covered.
       - name: Verify docker publish guard
         run: python3 scripts/test_docker_publish_guard.py
+
+      # Release-PR guard: version validation, changelog promotion, lock-diff
+      # scope and the ci.yml workflow_dispatch audit. Unconditional like the
+      # publish guard so workflow-only edits still exercise it.
+      - name: Verify release preparation guards
+        run: python3 scripts/test_release_prep.py
 
       - name: Rust toolchain + cache
         if: needs.changes.outputs.code == 'true'
