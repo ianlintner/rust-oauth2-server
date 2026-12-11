@@ -21,15 +21,23 @@ pub struct SocialUserInfo {
 }
 
 impl SocialLoginConfig {
-    pub fn from_env() -> Self {
-        Self {
+    /// Build social login config from environment variables. Any invalid
+    /// endpoint override is a hard error, never a silent live-provider fallback.
+    pub fn from_env_checked() -> Result<Self, String> {
+        // Validate the complete endpoint set for every provider before building
+        // configs. Errors here abort startup in `oauth2-server::run()`.
+        for prefix in ["GOOGLE", "MICROSOFT", "GITHUB", "AZURE", "OKTA", "AUTH0"] {
+            oauth2_config::Config::endpoints_from_env_checked(prefix)
+                .map_err(|e| format!("social provider {prefix} env endpoints invalid: {e}"))?;
+        }
+        Ok(Self {
             google: Self::provider_from_env("GOOGLE"),
             microsoft: Self::provider_from_env("MICROSOFT"),
             github: Self::provider_from_env("GITHUB"),
             azure: Self::provider_from_env("AZURE"),
             okta: Self::provider_from_env("OKTA"),
             auth0: Self::provider_from_env("AUTH0"),
-        }
+        })
     }
 
     /// Create SocialLoginConfig from the main config's social section, with

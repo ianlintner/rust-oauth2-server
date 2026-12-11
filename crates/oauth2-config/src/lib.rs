@@ -767,6 +767,26 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Load configuration for server startup, with fail-closed semantics for
+    /// provider endpoint overrides.
+    ///
+    /// Unlike `Config::default()` (which logs and swallows HOCON errors for
+    /// backwards compatibility), this path propagates a parse error whenever
+    /// `application.conf` exists, and always merges/validates social endpoint
+    /// env overrides before returning. Silently falling back to the live
+    /// provider URLs after a bad override is never acceptable at startup.
+    pub fn load_for_startup() -> Result<Self, String> {
+        let mut config = match Self::from_hocon() {
+            Ok(config) => config,
+            Err(e) if Path::new("application.conf").exists() => {
+                return Err(format!("invalid application.conf: {e}"));
+            }
+            Err(_) => Self::from_env_fallback(),
+        };
+        config.merge_social_from_env()?;
+        Ok(config)
+    }
+
     /// Load configuration from HOCON file with environment variable substitution
     pub fn from_hocon() -> Result<Self, String> {
         Self::from_hocon_path("application.conf")

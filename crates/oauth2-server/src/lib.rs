@@ -364,8 +364,15 @@ fn conformance_seed_from_env(
 
 pub async fn run() -> std::io::Result<()> {
     // Load configuration first so telemetry can honor the configured service
-    // name / endpoint. Falls back to env vars and legacy HOCON when unset.
-    let mut config = oauth2_config::Config::default();
+    // name / endpoint. Fail closed on invalid config files or provider
+    // endpoint overrides: never fall back to live provider URLs at startup.
+    let mut config = oauth2_config::Config::load_for_startup().map_err(|e| {
+        tracing::error!("FATAL: configuration load failed: {e}");
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Configuration: {e}"),
+        )
+    })?;
 
     // Initialize telemetry and tracing. `TelemetryConfig.service_name` wins
     // when set, otherwise fall back to the historical literal. Sampler + batch
@@ -427,13 +434,23 @@ pub async fn run() -> std::io::Result<()> {
         );
     }
 
-    // Load social login configuration from HOCON config or environment
+    // Load social login configuration from the already-merged HOCON+env
+    // startup config. Env-only fallback must also be checked so a bad override
+    // aborts startup rather than silently redirecting to a live provider.
     let social_config = if let Some(ref social) = config.social {
         Arc::new(oauth2_social_login::SocialLoginConfig::from_config_social(
             social,
         ))
     } else {
-        Arc::new(oauth2_social_login::SocialLoginConfig::from_env())
+        Arc::new(
+            oauth2_social_login::SocialLoginConfig::from_env_checked().map_err(|e| {
+                tracing::error!("FATAL: invalid social login configuration: {e}");
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Social config: {e}"),
+                )
+            })?,
+        )
     };
     tracing::info!("Social login configuration loaded");
 
