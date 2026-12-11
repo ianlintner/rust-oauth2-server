@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 pub struct ConformanceControls {
     dpop_nonce_required: AtomicBool,
     storage_unhealthy: AtomicBool,
+    provider_base_url_configurable: AtomicBool,
 }
 
 impl ConformanceControls {
@@ -37,6 +38,13 @@ impl ConformanceControls {
     pub fn set_storage_unhealthy(&self, enabled: bool) {
         self.storage_unhealthy.store(enabled, Ordering::SeqCst);
     }
+
+    /// §7.10: the server has a valid, conformance-mode provider endpoint
+    /// override (runner-owned mock IdP) and can complete a code exchange.
+    pub fn set_provider_base_url_configurable(&self, enabled: bool) {
+        self.provider_base_url_configurable
+            .store(enabled, Ordering::SeqCst);
+    }
 }
 
 /// True when the conformance DPoP-nonce toggle forces nonce enforcement.
@@ -51,16 +59,26 @@ pub fn storage_fault_active(controls: Option<&web::Data<ConformanceControls>>) -
     controls.is_some_and(|c| c.storage_unhealthy())
 }
 
+/// §7.10: advertise the capability only inside conformance mode and only when
+/// a valid provider endpoint override was configured at startup.
+pub fn provider_base_url_configurable(controls: Option<&web::Data<ConformanceControls>>) -> bool {
+    controls.is_some_and(|c| c.provider_base_url_configurable.load(Ordering::SeqCst))
+}
+
 /// Capabilities this server implements. Keep in sync with the routes below;
 /// `test-clock`, `restart`, `multi-instance` and `mtls` are not implemented
 /// yet and therefore not advertised.
 const CAPABILITIES: &[&str] = &["dpop-nonce-mode", "storage-fault"];
 
 /// `GET /conformance/capabilities`
-pub async fn capabilities() -> HttpResponse {
+pub async fn capabilities(controls: web::Data<ConformanceControls>) -> HttpResponse {
+    let mut list: Vec<&str> = CAPABILITIES.to_vec();
+    if provider_base_url_configurable(Some(&controls)) {
+        list.push("provider-base-url-configurable");
+    }
     HttpResponse::Ok().json(json!({
         "interface_version": 2,
-        "capabilities": CAPABILITIES,
+        "capabilities": list,
     }))
 }
 
@@ -121,6 +139,30 @@ mod tests {
         assert!(!dpop_nonce_forced(Some(&on)));
         on.set_dpop_nonce_required(true);
         assert!(dpop_nonce_forced(Some(&on)));
+    }
+
+    #[test]
+    fn capabilities_body_lists_provider_override_only_when_set() {
+        let controls = web::Data::new(ConformanceControls::default());
+        let base = futures::executor::block_on(capabilities(controls.clone()));
+        let body =
+            futures::executor::block_on(actix_web::body::to_bytes(base.into_body())).unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("provider-base-url-configurable"));
+        controls.set_provider_base_url_configurable(true);
+        let with = futures::executor::block_on(capabilities(controls));
+        let body =
+            futures::executor::block_on(actix_web::body::to_bytes(with.into_body())).unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("provider-base-url-configurable"));
+    }
+
+    #[test]
+    fn provider_base_url_capability_is_opt_in() {
+        let controls = web::Data::new(ConformanceControls::default());
+        assert!(!provider_base_url_configurable(Some(&controls)));
+        controls.set_provider_base_url_configurable(true);
+        assert!(provider_base_url_configurable(Some(&controls)));
+        // Advertise only in conformance mode.
+        assert!(!provider_base_url_configurable(None));
     }
 
     #[test]

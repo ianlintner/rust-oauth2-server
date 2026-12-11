@@ -21,18 +21,29 @@ pub struct SocialUserInfo {
 }
 
 impl SocialLoginConfig {
-    pub fn from_env() -> Self {
-        Self {
+    /// Build social login config from environment variables. Any invalid
+    /// endpoint override is a hard error, never a silent live-provider fallback.
+    pub fn from_env_checked() -> Result<Self, String> {
+        // Validate the complete endpoint set for every provider before building
+        // configs. Errors here abort startup in `oauth2-server::run()`.
+        for prefix in ["GOOGLE", "MICROSOFT", "GITHUB", "AZURE", "OKTA", "AUTH0"] {
+            oauth2_config::Config::endpoints_from_env_checked(prefix)
+                .map_err(|e| format!("social provider {prefix} env endpoints invalid: {e}"))?;
+        }
+        Ok(Self {
             google: Self::provider_from_env("GOOGLE"),
             microsoft: Self::provider_from_env("MICROSOFT"),
             github: Self::provider_from_env("GITHUB"),
             azure: Self::provider_from_env("AZURE"),
             okta: Self::provider_from_env("OKTA"),
             auth0: Self::provider_from_env("AUTH0"),
-        }
+        })
     }
 
-    /// Create SocialLoginConfig from the main config's social section.
+    /// Create SocialLoginConfig from the main config's social section, with
+    /// env endpoint/credential overrides merged in. Env values are validated
+    /// by `Config::endpoints_from_env_checked`; an invalid override is a hard
+    /// error rather than a silent fallback to a live provider.
     pub fn from_config_social(social: &SocialConfig) -> Self {
         Self {
             google: social.google.clone(),
@@ -42,6 +53,17 @@ impl SocialLoginConfig {
             okta: social.okta.clone(),
             auth0: social.auth0.clone(),
         }
+    }
+
+    /// True when at least one enabled provider that actually consumes endpoint
+    /// overrides (google, microsoft, github, azure) has a validated override.
+    /// Used to advertise `provider-base-url-configurable` accurately.
+    pub fn has_effective_endpoint_override(&self) -> bool {
+        [&self.google, &self.microsoft, &self.github, &self.azure]
+            .into_iter()
+            .flatten()
+            .filter(|p| p.enabled)
+            .any(|p| p.endpoints.is_some())
     }
 
     fn provider_from_env(prefix: &str) -> Option<ProviderConfig> {
@@ -59,6 +81,13 @@ impl SocialLoginConfig {
                     ))
                 });
 
+            let endpoints = match oauth2_config::Config::endpoints_from_env_checked(prefix) {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::error!("invalid provider endpoint override for {prefix}: {e}");
+                    return None;
+                }
+            };
             Some(ProviderConfig {
                 enabled: true,
                 client_id,
@@ -66,6 +95,7 @@ impl SocialLoginConfig {
                 redirect_uri,
                 tenant_id: std::env::var(format!("OAUTH2_{}_TENANT_ID", prefix)).ok(),
                 domain: std::env::var(format!("OAUTH2_{}_DOMAIN", prefix)).ok(),
+                endpoints,
             })
         } else {
             None

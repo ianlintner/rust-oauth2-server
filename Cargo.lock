@@ -3746,8 +3746,10 @@ dependencies = [
  "config",
  "hocon",
  "serde",
+ "serde_json",
  "tempfile",
  "tracing",
+ "url",
 ]
 
 [[package]]

@@ -884,6 +884,7 @@ jobs:
           OAUTH2_CONFORMANCE_SEED="$GITHUB_WORKSPACE/.conformance-contract/examples/seed.yaml" \
           OAUTH2_GOOGLE_CLIENT_ID=conformance-dummy-client \
           OAUTH2_GOOGLE_CLIENT_SECRET=conformance-dummy-secret \
+          OAUTH2_GOOGLE_BASE_URL=http://127.0.0.1:8098 \
             "$GITHUB_WORKSPACE/target/debug/rust_oauth2_server" > "$RUNNER_TEMP/server.log" 2>&1 &
           echo $! > "$GITHUB_WORKSPACE/server.pid"
           # Wait for readiness (/health is 200 only after the seed is applied).

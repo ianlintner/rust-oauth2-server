@@ -364,8 +364,15 @@ fn conformance_seed_from_env(
 
 pub async fn run() -> std::io::Result<()> {
     // Load configuration first so telemetry can honor the configured service
-    // name / endpoint. Falls back to env vars and legacy HOCON when unset.
-    let mut config = oauth2_config::Config::default();
+    // name / endpoint. Fail closed on invalid config files or provider
+    // endpoint overrides: never fall back to live provider URLs at startup.
+    let mut config = oauth2_config::Config::load_for_startup().map_err(|e| {
+        tracing::error!("FATAL: configuration load failed: {e}");
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Configuration: {e}"),
+        )
+    })?;
 
     // Initialize telemetry and tracing. `TelemetryConfig.service_name` wins
     // when set, otherwise fall back to the historical literal. Sampler + batch
@@ -427,13 +434,23 @@ pub async fn run() -> std::io::Result<()> {
         );
     }
 
-    // Load social login configuration from HOCON config or environment
+    // Load social login configuration from the already-merged HOCON+env
+    // startup config. Env-only fallback must also be checked so a bad override
+    // aborts startup rather than silently redirecting to a live provider.
     let social_config = if let Some(ref social) = config.social {
         Arc::new(oauth2_social_login::SocialLoginConfig::from_config_social(
             social,
         ))
     } else {
-        Arc::new(oauth2_social_login::SocialLoginConfig::from_env())
+        Arc::new(
+            oauth2_social_login::SocialLoginConfig::from_env_checked().map_err(|e| {
+                tracing::error!("FATAL: invalid social login configuration: {e}");
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Social config: {e}"),
+                )
+            })?,
+        )
     };
     tracing::info!("Social login configuration loaded");
 
@@ -1216,7 +1233,15 @@ pub async fn run() -> std::io::Result<()> {
     // SUT interface v2 controls: exist only in conformance mode and are shared
     // (one `Arc`) across all worker threads so a toggle is process-wide.
     let conformance_controls = conformance_applied.as_ref().map(|_| {
-        web::Data::new(oauth2_actix::handlers::conformance::ConformanceControls::default())
+        let controls =
+            web::Data::new(oauth2_actix::handlers::conformance::ConformanceControls::default());
+        // §7.10: advertise only when an enabled provider that actually consumes
+        // endpoints has a validated override. `SocialLoginConfig` is the single
+        // effective configuration used by the handlers, so derive from it rather
+        // than re-reading raw env vars or counting unused/dangling overrides.
+        let has_override = social_config.has_effective_endpoint_override();
+        controls.set_provider_base_url_configurable(has_override);
+        controls
     });
     let dpop_nonce_issuer =
         web::Data::new(oauth2_actix::handlers::dpop_nonce::DpopNonceIssuer::from_env());

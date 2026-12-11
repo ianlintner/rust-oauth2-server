@@ -147,6 +147,65 @@ impl SocialLoginService {
         Ok((client_id, client_secret, redirect_uri))
     }
 
+    /// Resolve the configured authorize URL, falling back to the provider's
+    /// real public endpoint. Defaults stay byte-identical when unconfigured.
+    pub fn authorize_url(config: &ProviderConfig, default: &str) -> String {
+        config
+            .endpoints
+            .as_ref()
+            .map(|e| e.authorize_url.clone())
+            .unwrap_or_else(|| default.to_string())
+    }
+
+    /// Resolve the configured token URL, falling back to the provider's real
+    /// public endpoint.
+    pub fn token_url(config: &ProviderConfig, default: &str) -> String {
+        config
+            .endpoints
+            .as_ref()
+            .map(|e| e.token_url.clone())
+            .unwrap_or_else(|| default.to_string())
+    }
+
+    /// Resolve the configured userinfo URL, falling back to the provider's
+    /// real public endpoint.
+    pub fn userinfo_url(config: &ProviderConfig, default: &str) -> String {
+        config
+            .endpoints
+            .as_ref()
+            .and_then(|e| e.userinfo_url.clone())
+            .unwrap_or_else(|| default.to_string())
+    }
+
+    /// Resolve the GitHub emails endpoint without rewriting the userinfo URL.
+    /// An explicit `emails_url` override is used verbatim; `from_base` derives
+    /// it next to `/userinfo`, and unconfigured installs keep GitHub's real URL.
+    pub fn github_emails_url(config: &ProviderConfig, default: &str) -> String {
+        config
+            .endpoints
+            .as_ref()
+            .and_then(|e| e.emails_url.clone())
+            .unwrap_or_else(|| default.to_string())
+    }
+
+    /// Production-safe variant: when a custom GitHub endpoint set is active,
+    /// an explicit emails endpoint is required. Falling back to public
+    /// api.github.com would leak the access token to a different provider.
+    pub fn github_emails_url_checked(
+        config: &ProviderConfig,
+        default: &str,
+    ) -> Result<String, OAuth2Error> {
+        if let Some(endpoints) = &config.endpoints {
+            if endpoints.emails_url.is_none() {
+                return Err(OAuth2Error::new(
+                    "invalid_configuration",
+                    Some("custom GitHub endpoints require an explicit emails_url"),
+                ));
+            }
+        }
+        Ok(Self::github_emails_url(config, default))
+    }
+
     pub fn get_google_client(config: &ProviderConfig) -> Result<ConfiguredClient, OAuth2Error> {
         let (client_id, client_secret, redirect_uri) =
             Self::validate_provider_config(config, "Google")?;
@@ -154,12 +213,18 @@ impl SocialLoginService {
         Ok(BasicClient::new(ClientId::new(client_id))
             .set_client_secret(ClientSecret::new(client_secret))
             .set_auth_uri(
-                AuthUrl::new("https://accounts.google.com/o/oauth2/v2/auth".to_string())
-                    .map_err(|e| OAuth2Error::new("invalid_configuration", Some(&e.to_string())))?,
+                AuthUrl::new(Self::authorize_url(
+                    config,
+                    "https://accounts.google.com/o/oauth2/v2/auth",
+                ))
+                .map_err(|e| OAuth2Error::new("invalid_configuration", Some(&e.to_string())))?,
             )
             .set_token_uri(
-                TokenUrl::new("https://oauth2.googleapis.com/token".to_string())
-                    .map_err(|e| OAuth2Error::new("invalid_configuration", Some(&e.to_string())))?,
+                TokenUrl::new(Self::token_url(
+                    config,
+                    "https://oauth2.googleapis.com/token",
+                ))
+                .map_err(|e| OAuth2Error::new("invalid_configuration", Some(&e.to_string())))?,
             )
             .set_redirect_uri(
                 RedirectUrl::new(redirect_uri)
@@ -175,16 +240,16 @@ impl SocialLoginService {
         Ok(BasicClient::new(ClientId::new(client_id))
             .set_client_secret(ClientSecret::new(client_secret))
             .set_auth_uri(
-                AuthUrl::new(format!(
-                    "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
-                    tenant
+                AuthUrl::new(Self::authorize_url(
+                    config,
+                    &format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"),
                 ))
                 .map_err(|e| OAuth2Error::new("invalid_configuration", Some(&e.to_string())))?,
             )
             .set_token_uri(
-                TokenUrl::new(format!(
-                    "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
-                    tenant
+                TokenUrl::new(Self::token_url(
+                    config,
+                    &format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"),
                 ))
                 .map_err(|e| OAuth2Error::new("invalid_configuration", Some(&e.to_string())))?,
             )
@@ -201,12 +266,18 @@ impl SocialLoginService {
         Ok(BasicClient::new(ClientId::new(client_id))
             .set_client_secret(ClientSecret::new(client_secret))
             .set_auth_uri(
-                AuthUrl::new("https://github.com/login/oauth/authorize".to_string())
-                    .map_err(|e| OAuth2Error::new("invalid_configuration", Some(&e.to_string())))?,
+                AuthUrl::new(Self::authorize_url(
+                    config,
+                    "https://github.com/login/oauth/authorize",
+                ))
+                .map_err(|e| OAuth2Error::new("invalid_configuration", Some(&e.to_string())))?,
             )
             .set_token_uri(
-                TokenUrl::new("https://github.com/login/oauth/access_token".to_string())
-                    .map_err(|e| OAuth2Error::new("invalid_configuration", Some(&e.to_string())))?,
+                TokenUrl::new(Self::token_url(
+                    config,
+                    "https://github.com/login/oauth/access_token",
+                ))
+                .map_err(|e| OAuth2Error::new("invalid_configuration", Some(&e.to_string())))?,
             )
             .set_redirect_uri(
                 RedirectUrl::new(redirect_uri)
@@ -223,6 +294,7 @@ impl SocialLoginService {
     )]
     pub async fn fetch_google_user_info(
         &self,
+        config: &ProviderConfig,
         access_token: &str,
     ) -> Result<SocialUserInfo, OAuth2Error> {
         if !self.cb_google.allow_request() {
@@ -232,7 +304,7 @@ impl SocialLoginService {
             ));
         }
 
-        let result = self.do_fetch_google(access_token).await;
+        let result = self.do_fetch_google(config, access_token).await;
         match &result {
             Ok(_) => self.cb_google.on_success(),
             Err(_) => self.cb_google.on_failure(),
@@ -240,10 +312,15 @@ impl SocialLoginService {
         result
     }
 
-    async fn do_fetch_google(&self, access_token: &str) -> Result<SocialUserInfo, OAuth2Error> {
+    async fn do_fetch_google(
+        &self,
+        config: &ProviderConfig,
+        access_token: &str,
+    ) -> Result<SocialUserInfo, OAuth2Error> {
+        let url = Self::userinfo_url(config, "https://www.googleapis.com/oauth2/v2/userinfo");
         let response = self
             .http
-            .get("https://www.googleapis.com/oauth2/v2/userinfo")
+            .get(url)
             .bearer_auth(access_token)
             .send()
             .await
@@ -251,6 +328,7 @@ impl SocialLoginService {
 
         #[derive(Deserialize)]
         struct GoogleUser {
+            #[serde(alias = "sub")]
             id: String,
             email: String,
             name: Option<String>,
@@ -280,6 +358,7 @@ impl SocialLoginService {
     )]
     pub async fn fetch_microsoft_user_info(
         &self,
+        config: &ProviderConfig,
         access_token: &str,
     ) -> Result<SocialUserInfo, OAuth2Error> {
         if !self.cb_microsoft.allow_request() {
@@ -289,7 +368,7 @@ impl SocialLoginService {
             ));
         }
 
-        let result = self.do_fetch_microsoft(access_token).await;
+        let result = self.do_fetch_microsoft(config, access_token).await;
         match &result {
             Ok(_) => self.cb_microsoft.on_success(),
             Err(_) => self.cb_microsoft.on_failure(),
@@ -297,10 +376,15 @@ impl SocialLoginService {
         result
     }
 
-    async fn do_fetch_microsoft(&self, access_token: &str) -> Result<SocialUserInfo, OAuth2Error> {
+    async fn do_fetch_microsoft(
+        &self,
+        config: &ProviderConfig,
+        access_token: &str,
+    ) -> Result<SocialUserInfo, OAuth2Error> {
+        let url = Self::userinfo_url(config, "https://graph.microsoft.com/v1.0/me");
         let response = self
             .http
-            .get("https://graph.microsoft.com/v1.0/me")
+            .get(url)
             .bearer_auth(access_token)
             .send()
             .await
@@ -338,6 +422,7 @@ impl SocialLoginService {
     )]
     pub async fn fetch_github_user_info(
         &self,
+        config: &ProviderConfig,
         access_token: &str,
     ) -> Result<SocialUserInfo, OAuth2Error> {
         if !self.cb_github.allow_request() {
@@ -347,7 +432,7 @@ impl SocialLoginService {
             ));
         }
 
-        let result = self.do_fetch_github(access_token).await;
+        let result = self.do_fetch_github(config, access_token).await;
         match &result {
             Ok(_) => self.cb_github.on_success(),
             Err(_) => self.cb_github.on_failure(),
@@ -355,10 +440,15 @@ impl SocialLoginService {
         result
     }
 
-    async fn do_fetch_github(&self, access_token: &str) -> Result<SocialUserInfo, OAuth2Error> {
+    async fn do_fetch_github(
+        &self,
+        config: &ProviderConfig,
+        access_token: &str,
+    ) -> Result<SocialUserInfo, OAuth2Error> {
+        let url = Self::userinfo_url(config, "https://api.github.com/user");
         let response = self
             .http
-            .get("https://api.github.com/user")
+            .get(url)
             .bearer_auth(access_token)
             .header("User-Agent", "rust_oauth2_server")
             .send()
@@ -382,10 +472,13 @@ impl SocialLoginService {
         let email = if let Some(email) = user.email {
             email
         } else {
-            // Fetch primary email
+            // Fetch primary email. Fail closed for custom GitHub endpoints:
+            // sending the bearer token to public api.github.com would cross providers.
+            let emails_url =
+                Self::github_emails_url_checked(config, "https://api.github.com/user/emails")?;
             let email_response = self
                 .http
-                .get("https://api.github.com/user/emails")
+                .get(emails_url)
                 .bearer_auth(access_token)
                 .header("User-Agent", "rust_oauth2_server")
                 .send()

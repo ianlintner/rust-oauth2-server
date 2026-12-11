@@ -10,6 +10,8 @@ serde = { version = "1.0", features = ["derive"] }
 hocon = { version = "0.9", default-features = false, features = ["serde-support"] }
 config = "0.15"
 tracing = "0.1"
+url = "2.5"
 
 [dev-dependencies]
 tempfile = "3"
+serde_json = "1.0"
