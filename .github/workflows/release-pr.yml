@@ -88,9 +88,9 @@ jobs:
             echo
             echo "No branch, PR, tag or workflow was created."
             echo
-            '```diff'
+            echo '```diff'
             echo "$DIFF"
-            '```'
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Refresh workspace lock entries
@@ -105,7 +105,7 @@ jobs:
         shell: bash
         run: python3 scripts/prepare_release.py check-lock --repo "$GITHUB_WORKSPACE" --version "$VERSION"
 
-      - name: Validate lock delta
+      - name: Verify release-preparation guards
         if: ${{ !inputs.dry_run }}
         shell: bash
         run: python3 scripts/test_release_prep.py

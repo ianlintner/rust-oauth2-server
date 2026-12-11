@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from prepare_release import (  # noqa: E402
     InvalidRelease,
+    _version_key,
     check_lock_diff,
     local_lock_bump,
     normalize_version,
@@ -47,6 +48,7 @@ version = "1.0.0"
 """
 
 CHANGELOG = "## [Unreleased]\n\n### Fixed\n\n- A fix\n"
+CHANGELOG_WITH_HEADER = "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- A fix\n"
 
 
 def write(path: Path, text: str) -> Path:
@@ -109,6 +111,23 @@ class VersionValidationTests(unittest.TestCase):
             "1.2.0-rc.1",
         )
 
+    def test_prerelease_numeric_identifiers_use_semver_order(self):
+        self.assertGreater(
+            _version_key("1.2.0-rc.10"), _version_key("1.2.0-rc.2")
+        )
+        self.assertEqual(
+            validate_version(
+                "1.2.0-rc.10", current="1.2.0-rc.2", tag_exists=lambda _: False
+            ),
+            "1.2.0-rc.10",
+        )
+
+    def test_release_sorts_after_its_own_prereleases(self):
+        with self.assertRaises(InvalidRelease):
+            validate_version(
+                "1.2.0-rc.1", current="1.2.0", tag_exists=lambda _: False
+            )
+
 
 class ChangelogTests(unittest.TestCase):
     def test_promotes_unreleased_and_leaves_fresh_section(self):
@@ -122,6 +141,13 @@ class ChangelogTests(unittest.TestCase):
     def test_rejects_missing_unreleased(self):
         with self.assertRaises(InvalidRelease):
             promote_changelog("# Changelog\n", "1.2.0", "2026-12-10")
+
+    def test_preserves_header_above_unreleased(self):
+        result = promote_changelog(CHANGELOG_WITH_HEADER, "1.2.0", "2026-12-10")
+        self.assertTrue(result.startswith("# Changelog\n\n## [Unreleased]\n\n"))
+        self.assertIn("## [1.2.0] — 2026-12-10\n", result)
+        self.assertIn("- A fix\n", result.split("## [1.2.0]")[1])
+        self.assertNotIn("\n\n\n", result)
 
 
 class LockDiffTests(unittest.TestCase):
@@ -371,6 +397,46 @@ class CiDispatchAuditTests(unittest.TestCase):
         for line in workflow.splitlines():
             if "${{" in line and ("run:" in line or line.strip().startswith(("url=", "git ", "echo"))):
                 self.fail(f"template expression in shell command: {line}")
+
+    def test_dry_run_summary_fences_are_echoed(self):
+        workflow = (ROOT / ".github" / "workflows" / "release-pr.yml").read_text()
+        match = re.search(
+            r"^      - name: Dry run summary\n(.*?)(?=^      - name:|\Z)",
+            workflow,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(match, "missing Dry run summary step")
+        assert match is not None
+        body = match.group(1)
+        self.assertIn("echo '```diff'", body)
+        self.assertIn("echo '```'", body)
+        self.assertNotRegex(body, r"^\s+'```(?:diff)?'\s*$", re.M)
+
+    def test_dry_run_summary_step_body_runs_under_bash_errexit(self):
+        workflow = (ROOT / ".github" / "workflows" / "release-pr.yml").read_text()
+        match = re.search(
+            r"^      - name: Dry run summary\n(?:.*?\n)*?\s+run: \|\n((?:\s{10}.*\n)+)",
+            workflow,
+            re.M,
+        )
+        self.assertIsNotNone(match, "missing Dry run summary run block")
+        assert match is not None
+        script = "\n".join(
+            line[10:] if line.startswith(" " * 10) else line
+            for line in match.group(1).splitlines()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            result = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                env={"DIFF": "diff --git a/x b/x\n", "GITHUB_STEP_SUMMARY": str(summary)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = summary.read_text()
+            self.assertIn("```diff\n", text)
+            self.assertTrue(text.rstrip().endswith("```"))
 
 
 if __name__ == "__main__":

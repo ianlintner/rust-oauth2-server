@@ -82,12 +82,42 @@ impl SigningKey {
             .map_err(|e| format!("RSA key material is not UTF-8 PEM: {e}"))?;
         // `key_material` is a private PEM (PKCS#1 "BEGIN RSA PRIVATE KEY" or
         // PKCS#8 "BEGIN PRIVATE KEY"). Try PKCS#1 first, then PKCS#8.
-        let private: rsa::RsaPrivateKey = rsa::pkcs1::DecodeRsaPrivateKey::from_pkcs1_pem(pem)
+        let private: rsa::PrivateKey = rsa::pkcs1::DecodeRsaPrivateKey::from_pkcs1_pem(pem)
             .or_else(|_| rsa::pkcs8::DecodePrivateKey::from_pkcs8_pem(pem))
             .map_err(|e| format!("failed to parse RSA private PEM: {e}"))?;
-        let n = URL_SAFE_NO_PAD.encode(private.n().to_bytes_be());
-        let e = URL_SAFE_NO_PAD.encode(private.e().to_bytes_be());
+        let n = URL_SAFE_NO_PAD.encode(rsa_component_bytes(private.n().as_ref()));
+        let e = URL_SAFE_NO_PAD.encode(rsa_component_bytes(private.e()));
         Ok((n, e))
+    }
+}
+
+/// Big-endian, minimally-sized encoding of an RSA public component.
+/// rsa 0.10 uses fixed-width `BoxedUint`; JWK components require no leading zeros.
+pub fn rsa_component_bytes(value: &rsa::BoxedUint) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    let bytes = bytes.as_ref();
+    let first = bytes
+        .iter()
+        .position(|b| *b != 0)
+        .unwrap_or(bytes.len().saturating_sub(1));
+    bytes[first..].to_vec()
+}
+
+/// Drop-in replacement for rsa 0.9's `num_bigint_dig::BigUint::to_bytes_be`,
+/// for call sites that only need JWK base64url components.
+pub trait RsaComponentBytes {
+    fn to_bytes_be(&self) -> Vec<u8>;
+}
+
+impl RsaComponentBytes for rsa::BoxedUint {
+    fn to_bytes_be(&self) -> Vec<u8> {
+        rsa_component_bytes(self)
+    }
+}
+
+impl RsaComponentBytes for crypto_bigint::NonZero<rsa::BoxedUint> {
+    fn to_bytes_be(&self) -> Vec<u8> {
+        rsa_component_bytes(self.as_ref())
     }
 }
 
@@ -279,6 +309,43 @@ mod tests {
             created_at: Utc::now(),
             expires_at: None,
         }
+    }
+
+    #[test]
+    fn rsa_component_bytes_strips_fixed_width_padding() {
+        let value = rsa::BoxedUint::from(65537u64);
+        assert_eq!(rsa_component_bytes(&value), vec![1, 0, 1]);
+    }
+
+    #[test]
+    fn generated_rsa_key_components_round_trip() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use rsa::pkcs1::EncodeRsaPrivateKey;
+        use rsa::traits::PublicKeyParts;
+
+        let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
+        let key = SigningKey {
+            kid: "rsa-1".into(),
+            algorithm: Algorithm::RS256,
+            key_material: private
+                .to_pkcs1_pem(rsa::pkcs8::LineEnding::LF)
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+            is_current: true,
+            created_at: Utc::now(),
+            expires_at: None,
+        };
+        let (n, e) = key.rsa_public_components().unwrap();
+        let public = private.to_public_key();
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(n).unwrap(),
+            rsa_component_bytes(public.n().as_ref())
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(e).unwrap(),
+            rsa_component_bytes(public.e())
+        );
     }
 
     #[test]

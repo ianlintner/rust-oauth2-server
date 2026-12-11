@@ -28,9 +28,10 @@ fn key() -> &'static (String, String) {
     static KEY: OnceLock<(String, String)> = OnceLock::new();
     KEY.get_or_init(|| {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use oauth2_core::models::key_set::RsaComponentBytes;
         use rsa::pkcs8::EncodePrivateKey;
         use rsa::traits::PublicKeyParts;
-        let private = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048).expect("rsa key");
+        let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("rsa key");
         let public = private.to_public_key();
         let jwks = json!({
             "keys": [{

@@ -52,6 +52,10 @@ criteria = "safe-to-deploy"
 version = "0.7.4"
 criteria = "safe-to-deploy"
 
+[[exemptions.actix-files]]
+version = "0.7.5"
+criteria = "safe-to-deploy"
+
 [[exemptions.actix-http]]
 version = "3.19.0"
 criteria = "safe-to-deploy"
@@ -70,6 +74,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.actix-rt]]
 version = "2.15.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.actix-rt]]
+version = "2.16.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.actix-server]]
@@ -284,6 +292,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.base16ct]]
 version = "0.2.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.base16ct]]
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.base64]]
@@ -505,8 +517,16 @@ criteria = "safe-to-deploy"
 version = "0.5.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.crypto-bigint]]
+version = "0.7.12"
+criteria = "safe-to-deploy"
+
 [[exemptions.crypto-common]]
 version = "0.2.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.crypto-primes]]
+version = "0.7.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.ctr]]
@@ -520,6 +540,10 @@ suggest = false
 
 [[exemptions.ctutils]]
 version = "0.4.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.ctutils]]
+version = "0.4.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.cucumber]]
@@ -572,6 +596,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.defmt-parser]]
 version = "1.0.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.der]]
+version = "0.8.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.der-parser]]
@@ -1133,6 +1161,10 @@ criteria = "safe-to-deploy"
 version = "0.19.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.lru]]
+version = "0.19.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.lru-slab]]
 version = "0.1.2"
 criteria = "safe-to-deploy"
@@ -1357,6 +1389,10 @@ criteria = "safe-to-run"
 version = "3.0.6"
 criteria = "safe-to-deploy"
 
+[[exemptions.pem-rfc7468]]
+version = "1.0.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.pin-project]]
 version = "1.1.13"
 criteria = "safe-to-deploy"
@@ -1373,6 +1409,10 @@ criteria = "safe-to-deploy"
 version = "0.7.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.pkcs1]]
+version = "0.8.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.pkcs12]]
 version = "0.1.0"
 criteria = "safe-to-deploy"
@@ -1383,6 +1423,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.pkcs8]]
 version = "0.10.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.pkcs8]]
+version = "0.11.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.pkg-config]]
@@ -1562,6 +1606,10 @@ criteria = "safe-to-deploy"
 version = "0.9.10"
 criteria = "safe-to-deploy"
 
+[[exemptions.rsa]]
+version = "0.10.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.rust-embed]]
 version = "8.11.0"
 criteria = "safe-to-deploy"
@@ -1714,6 +1762,10 @@ criteria = "safe-to-deploy"
 version = "3.21.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.serdect]]
+version = "0.4.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.sha1]]
 version = "0.11.0"
 criteria = "safe-to-deploy"
@@ -1724,6 +1776,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.signal-hook-registry]]
 version = "1.4.8"
+criteria = "safe-to-deploy"
+
+[[exemptions.signature]]
+version = "3.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.simd-adler32]]
@@ -1760,6 +1816,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.spki]]
 version = "0.7.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.spki]]
+version = "0.8.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.sqlx]]
@@ -2063,6 +2123,10 @@ criteria = "safe-to-deploy"
 version = "1.29.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.uuid]]
+version = "1.29.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.v_escape-base]]
 version = "0.1.0"
 criteria = "safe-to-deploy"
@@ -2281,6 +2345,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.yaml-rust2]]
 version = "0.13.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.yaml-rust2]]
+version = "0.13.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.yoke]]

@@ -347,6 +347,20 @@ jobs:
           python3 scripts/test_utoipa_stack_scope.py
           python3 scripts/check_utoipa_stack_scope.py
 
+      # Exact-scope gate for the owner-authorized PR #515 crypto/main-runtime
+      # bounded review (sha2 0.11.3, rustls-connector 0.23.12, uuid 1.29.3,
+      # lru 0.19.2, yaml-rust2 0.13.2, actix-rt 2.16.0, actix-files 0.7.5).
+      # cargo-vet cannot enforce feature scope, registry source or checksum
+      # pinning, so fail closed here *before* vet on any drift. Older versions
+      # coexisting in the tree (e.g. sha2 0.10.9) are accepted; any version
+      # newer than reviewed is rejected. See
+      # docs/supply-chain/pr515-crypto-runtime-bounded-review.md.
+      - name: Verify PR #515 runtime attestation scope
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          python3 scripts/test_pr515_runtime_scope.py
+          python3 scripts/check_pr515_runtime_scope.py
+
       # Supply-chain trust gate: every dependency must be audited (by us or a
       # trusted import) or explicitly exempted. New/updated crates that are not
       # vouched for fail the build. --locked pins the imported audit sets.

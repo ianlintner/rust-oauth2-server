@@ -27,11 +27,19 @@ def normalize_version(value: str) -> str:
     return version
 
 
-def _version_key(version: str) -> tuple[int, int, int, int, str]:
+def _prerelease_key(pre: str) -> tuple:
+    """SemVer precedence: numeric identifiers sort numerically, below text."""
+    return tuple(
+        (0, int(part), "") if part.isdigit() else (1, 0, part)
+        for part in pre.split(".")
+    )
+
+
+def _version_key(version: str) -> tuple[int, int, int, int, tuple]:
     """Comparable key: a release sorts after its own prereleases."""
     core, _, pre = version.partition("-")
     a, b, c = (int(part) for part in core.split("."))
-    return a, b, c, 0 if pre else 1, pre
+    return a, b, c, 0 if pre else 1, _prerelease_key(pre) if pre else ()
 
 
 def validate_version(value: str, current: str, tag_exists) -> str:
@@ -52,8 +60,9 @@ def promote_changelog(text: str, version: str, date: str) -> str:
     if text.count(marker) != 1:
         raise InvalidRelease("CHANGELOG.md must contain exactly one [Unreleased]")
     released = f"## [{version}] — {date}"
-    rest = text[len(marker) :].lstrip("\n")
-    return f"{marker}\n\n{released}\n\n{rest}"
+    prefix = text[: text.index(marker)]
+    rest = text[text.index(marker) + len(marker) :].lstrip("\n")
+    return f"{prefix}{marker}\n\n{released}\n\n{rest}"
 
 
 def check_lock_diff(before: str, after: str, version: str) -> None:
