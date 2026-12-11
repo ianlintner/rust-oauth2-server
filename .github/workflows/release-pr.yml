@@ -1,0 +1,166 @@
+name: Release PR (bump version, no bypass)
+
+# Phase 1 of the release flow: open a release/vX.Y.Z PR with the version bump.
+# It NEVER writes to main, tags, releases or images. Phase 2 (release.yml) is a
+# separate owner-dispatched workflow after the PR has merged.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (e.g. 1.2.0 or v1.2.0-rc.1)"
+        required: true
+        type: string
+      dry_run:
+        description: "Prepare locally and print the diff without pushing/opening a PR"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Open release bump PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Check tag availability on origin
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.event.inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${VERSION}"
+          version="${version#v}"
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version: ${VERSION}" >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v${version}" >/dev/null; then
+            echo "::error::Tag v${version} already exists" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "branch=release/v${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Bump version and changelog
+        id: bump
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare_release.py prepare \
+            --repo "$GITHUB_WORKSPACE" --version "$VERSION" \
+            --date "$(date -u +%F)" --local > release-pr.diff
+          {
+            echo 'diff<<EOF'
+            cat release-pr.diff
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Dry run summary
+        if: ${{ inputs.dry_run }}
+        env:
+          DIFF: ${{ steps.bump.outputs.diff }}
+        shell: bash
+        run: |
+          {
+            echo "## Release PR dry run"
+            echo
+            echo "No branch, PR, tag or workflow was created."
+            echo
+            echo '```diff'
+            echo "$DIFF"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Refresh workspace lock entries
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        run: cargo update --workspace
+
+      - name: Verify lock delta
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        shell: bash
+        run: python3 scripts/prepare_release.py check-lock --repo "$GITHUB_WORKSPACE" --version "$VERSION"
+
+      - name: Verify release-preparation guards
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        run: python3 scripts/test_release_prep.py
+
+      - name: Commit and push release branch only
+        if: ${{ !inputs.dry_run }}
+        env:
+          BRANCH: ${{ steps.tag.outputs.branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git commit -m "chore(release): bump version to ${BRANCH#release/v}"
+          git push origin "HEAD:refs/heads/$BRANCH"
+
+      - name: Open pull request
+        if: ${{ !inputs.dry_run }}
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.tag.outputs.branch }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="$(gh pr create -R "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" \
+            --head "$BRANCH" --title "chore(release): bump version to $VERSION" \
+            --body "Automated version bump for v${VERSION}. CI will be dispatched on the exact head by this workflow.")"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      # GITHUB_TOKEN-created PRs do not trigger pull_request workflows, so the
+      # required checks must be started explicitly on the exact release head.
+      - name: Dispatch CI on release head
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.tag.outputs.branch }}
+        shell: bash
+        run: gh workflow run ci.yml -R "$GITHUB_REPOSITORY" --ref "$BRANCH"
+
+      - name: Summary
+        if: ${{ !inputs.dry_run }}
+        env:
+          PR_URL: ${{ steps.pr.outputs.url }}
+          BRANCH: ${{ steps.tag.outputs.branch }}
+        shell: bash
+        run: |
+          {
+            echo "## Release PR opened"
+            echo
+            echo "- Branch: \`$BRANCH\` (main was never written)"
+            echo "- PR: $PR_URL"
+            echo "- CI dispatched on the release head"
+          } >> "$GITHUB_STEP_SUMMARY"
