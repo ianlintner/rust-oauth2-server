@@ -222,6 +222,13 @@ class StaticWorkflowAuditTests(unittest.TestCase):
         self.assertIn("release_verify_cli.py", workflow)
         self.assertIn("build_release_notes.py", workflow)
 
+    def test_no_dynamic_checkout_action_in_cached_jobs(self):
+        workflow = self._workflow()
+        for line in workflow.splitlines():
+            if line.strip().startswith("ref: ${{ needs.verify.outputs.sha }}"):
+                self.fail(f"dynamic checkout ref must be a shell step: {line}")
+        self.assertGreaterEqual(workflow.count("git checkout --detach \"$SHA\""), 3)
+
     def test_ci_tag_publish_path_untouched(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         self.assertIn("  docker-publish:\n", ci)

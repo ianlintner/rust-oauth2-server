@@ -160,10 +160,11 @@ jobs:
       contents: read
 
     steps:
-      - name: Checkout verified SHA
+      - name: Checkout default branch (trusted cache source)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.sha }}
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Rust toolchain + cache
@@ -177,6 +178,15 @@ jobs:
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cross
+
+      # The verify job proved this SHA is an ancestor of origin/main with both
+      # required checks green. Check it out only AFTER cache setup so the
+      # cache is seeded from the trusted default branch, not from the target.
+      - name: Check out verified release SHA
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+        shell: bash
+        run: git checkout --detach "$SHA"
 
       - name: Build release binaries (amd64 + arm64; all variants)
         shell: bash
@@ -207,10 +217,11 @@ jobs:
       SHA_SHORT: ${{ needs.verify.outputs.sha_short }}
 
     steps:
-      - name: Checkout verified SHA
+      - name: Checkout default branch (trusted cache source)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.sha }}
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Download release binaries
@@ -224,6 +235,14 @@ jobs:
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      # Check out the verified source only after cache-backed actions have
+      # initialised, so no untrusted tree is used to seed a shared cache.
+      - name: Check out verified release SHA
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+        shell: bash
+        run: git checkout --detach "$SHA"
 
       - name: Decide publishing targets
         id: targets
@@ -426,12 +445,18 @@ jobs:
       contents: write
 
     steps:
-      - name: Checkout verified SHA
+      - name: Checkout default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check out verified release SHA
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+        shell: bash
+        run: git checkout --detach "$SHA"
 
       - name: Build release notes
         env:
