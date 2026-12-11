@@ -1873,6 +1873,11 @@ pub async fn run() -> std::io::Result<()> {
                                 "/dpop-nonce",
                                 web::post()
                                     .to(oauth2_actix::handlers::conformance::set_dpop_nonce),
+                            )
+                            .route(
+                                "/storage-fault",
+                                web::post()
+                                    .to(oauth2_actix::handlers::conformance::set_storage_fault),
                             ),
                     );
                 }

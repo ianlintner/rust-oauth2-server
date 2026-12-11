@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 #[derive(Debug, Default)]
 pub struct ConformanceControls {
     dpop_nonce_required: AtomicBool,
+    storage_unhealthy: AtomicBool,
 }
 
 impl ConformanceControls {
@@ -27,6 +28,15 @@ impl ConformanceControls {
     pub fn set_dpop_nonce_required(&self, required: bool) {
         self.dpop_nonce_required.store(required, Ordering::SeqCst);
     }
+
+    /// §7.9: true while the injected storage fault is enabled.
+    pub fn storage_unhealthy(&self) -> bool {
+        self.storage_unhealthy.load(Ordering::SeqCst)
+    }
+
+    pub fn set_storage_unhealthy(&self, enabled: bool) {
+        self.storage_unhealthy.store(enabled, Ordering::SeqCst);
+    }
 }
 
 /// True when the conformance DPoP-nonce toggle forces nonce enforcement.
@@ -35,10 +45,16 @@ pub fn dpop_nonce_forced(controls: Option<&web::Data<ConformanceControls>>) -> b
     controls.is_some_and(|c| c.dpop_nonce_required())
 }
 
+/// True when the conformance storage fault is active. Always `false` outside
+/// conformance mode, so production readiness is never affected.
+pub fn storage_fault_active(controls: Option<&web::Data<ConformanceControls>>) -> bool {
+    controls.is_some_and(|c| c.storage_unhealthy())
+}
+
 /// Capabilities this server implements. Keep in sync with the routes below;
 /// `test-clock`, `restart`, `multi-instance` and `mtls` are not implemented
 /// yet and therefore not advertised.
-const CAPABILITIES: &[&str] = &["dpop-nonce-mode"];
+const CAPABILITIES: &[&str] = &["dpop-nonce-mode", "storage-fault"];
 
 /// `GET /conformance/capabilities`
 pub async fn capabilities() -> HttpResponse {
@@ -66,6 +82,31 @@ pub async fn set_dpop_nonce(
     }
 }
 
+/// `POST /conformance/storage-fault` (contract §7.9). Strict body: exactly
+/// `{"enabled": <bool>}`; malformed input is 400 and changes nothing.
+pub async fn set_storage_fault(
+    controls: web::Data<ConformanceControls>,
+    body: web::Bytes,
+) -> HttpResponse {
+    let enabled = serde_json::from_slice::<serde_json::Map<String, Value>>(&body)
+        .ok()
+        .and_then(|map| {
+            (map.len() == 1)
+                .then(|| map.get("enabled").and_then(Value::as_bool))
+                .flatten()
+        });
+    match enabled {
+        Some(enabled) => {
+            controls.set_storage_unhealthy(enabled);
+            HttpResponse::Ok().json(json!({ "enabled": enabled }))
+        }
+        None => HttpResponse::BadRequest().json(json!({
+            "error": "invalid_request",
+            "error_description": "body must be {\"enabled\": true|false}"
+        })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +126,43 @@ mod tests {
         assert!(!dpop_nonce_forced(Some(&on)));
         on.set_dpop_nonce_required(true);
         assert!(dpop_nonce_forced(Some(&on)));
+    }
+
+    #[test]
+    fn storage_fault_defaults_off_and_is_process_local() {
+        assert!(!storage_fault_active(None));
+        let c = web::Data::new(ConformanceControls::default());
+        assert!(!c.storage_unhealthy());
+        assert!(!storage_fault_active(Some(&c)));
+        c.set_storage_unhealthy(true);
+        assert!(storage_fault_active(Some(&c)));
+        c.set_storage_unhealthy(false);
+        assert!(!storage_fault_active(Some(&c)));
+    }
+
+    #[actix_web::test]
+    async fn storage_fault_body_is_strict() {
+        let controls = web::Data::new(ConformanceControls::default());
+        for body in [
+            br#"{"enabled":true}"#.as_slice(),
+            br#"{"enabled":false}"#.as_slice(),
+        ] {
+            let resp = set_storage_fault(controls.clone(), web::Bytes::copy_from_slice(body)).await;
+            assert_eq!(resp.status(), 200);
+        }
+        assert!(!controls.storage_unhealthy());
+        for body in [
+            br#"{}"#.as_slice(),
+            br#"{"enabled":"yes"}"#.as_slice(),
+            br#"{"enabled":true,"extra":1}"#.as_slice(),
+            b"not json".as_slice(),
+        ] {
+            let resp = set_storage_fault(controls.clone(), web::Bytes::copy_from_slice(body)).await;
+            assert_eq!(resp.status(), 400, "body {:?}", body);
+        }
+        assert!(
+            !controls.storage_unhealthy(),
+            "bad bodies must not change state"
+        );
     }
 }

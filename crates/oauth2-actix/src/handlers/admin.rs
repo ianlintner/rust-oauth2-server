@@ -486,7 +486,21 @@ pub struct ConformanceReadiness {
 pub async fn readiness(
     db: web::Data<DynStorage>,
     conformance: Option<web::Data<ConformanceReadiness>>,
+    controls: Option<web::Data<crate::handlers::conformance::ConformanceControls>>,
 ) -> Result<HttpResponse> {
+    // §7.9: the injected conformance fault is observed by the SUT's own
+    // readiness probe. Liveness (/health) stays independent of storage.
+    if crate::handlers::conformance::storage_fault_active(controls.as_ref()) {
+        let mut failing = serde_json::json!({
+            "status": "not_ready",
+            "checks": { "database": "unavailable" }
+        });
+        if let Some(conformance) = conformance {
+            failing["conformance"] = serde_json::json!(conformance.get_ref());
+        }
+        return Ok(HttpResponse::ServiceUnavailable().json(failing));
+    }
+
     db.healthcheck()
         .await
         .map_err(actix_web::error::ErrorServiceUnavailable)?;
