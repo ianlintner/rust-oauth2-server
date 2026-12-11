@@ -177,6 +177,17 @@ impl SocialLoginService {
             .unwrap_or_else(|| default.to_string())
     }
 
+    /// Resolve the GitHub emails endpoint without rewriting the userinfo URL.
+    /// An explicit `emails_url` override is used verbatim; `from_base` derives
+    /// it next to `/userinfo`, and unconfigured installs keep GitHub's real URL.
+    pub fn github_emails_url(config: &ProviderConfig, default: &str) -> String {
+        config
+            .endpoints
+            .as_ref()
+            .and_then(|e| e.emails_url.clone())
+            .unwrap_or_else(|| default.to_string())
+    }
+
     pub fn get_google_client(config: &ProviderConfig) -> Result<ConfiguredClient, OAuth2Error> {
         let (client_id, client_secret, redirect_uri) =
             Self::validate_provider_config(config, "Google")?;
@@ -444,8 +455,7 @@ impl SocialLoginService {
             email
         } else {
             // Fetch primary email
-            let emails_url = Self::userinfo_url(config, "https://api.github.com/user/emails")
-                .replace("/userinfo", "/user/emails");
+            let emails_url = Self::github_emails_url(config, "https://api.github.com/user/emails");
             let email_response = self
                 .http
                 .get(emails_url)

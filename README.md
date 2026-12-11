@@ -171,10 +171,11 @@ origin in
 [`conformance/sut-config.operations.yaml`](conformance/sut-config.operations.yaml),
 passed with `--sut-config`. Conformance-mode social-provider endpoints can be
 pointed at that mock IdP with `OAUTH2_<PROVIDER>_BASE_URL` (or the explicit
-`AUTH_URL` / `TOKEN_URL` / `USERINFO_URL` overrides); plain `http` is accepted
-only for a loopback origin in conformance/test, and the override must be
-validated at startup. `/conformance/capabilities` advertises
-`provider-base-url-configurable` only when such an override is active.
+`AUTH_URL` / `TOKEN_URL` / `USERINFO_URL` / `EMAILS_URL` overrides); plain `http`
+is accepted only for a verified loopback origin while `OAUTH2_CONFORMANCE_MODE`
+is explicitly enabled, and the override must be validated at startup.
+`/conformance/capabilities` advertises `provider-base-url-configurable` only
+when such an override is active.
 Draft scenarios (including the persistence
 harness, which needs a shared durable store and restart/multi-instance
 support) are reported as deferred and do not gate CI.

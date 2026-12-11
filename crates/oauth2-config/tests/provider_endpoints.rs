@@ -118,3 +118,94 @@ fn base_url_override_joins_provider_paths() {
         Some("http://127.0.0.1:8098/userinfo")
     );
 }
+
+#[test]
+fn spoofed_127_host_is_rejected_even_in_conformance() {
+    // Regression for the independent review finding: `host.starts_with("127.")`
+    // accepted attacker-controlled DNS names such as 127.evil.example.
+    let e = ProviderEndpoints::parse(
+        "http://127.evil.example:8098/authorize",
+        "http://127.evil.example:8098/token",
+        None,
+        true,
+    );
+    assert!(
+        e.is_err(),
+        "a DNS name starting with 127. is not loopback; got {e:?}"
+    );
+    // Genuine IPv4 loopback with an explicit port remains valid.
+    assert!(ProviderEndpoints::parse(
+        "http://127.0.0.1:8098/authorize",
+        "http://127.0.0.1:8098/token",
+        None,
+        true,
+    )
+    .is_ok());
+    // IPv6 loopback bracket syntax also remains valid.
+    assert!(ProviderEndpoints::parse(
+        "http://[::1]:8098/authorize",
+        "http://[::1]:8098/token",
+        None,
+        true,
+    )
+    .is_ok());
+}
+
+#[test]
+fn revalidating_an_override_detects_insecure_config_file_endpoints() {
+    // Regression for the independent review finding: endpoints set in HOCON
+    // bypassed `parse`/`from_base`, so plain http reached production untouched.
+    // `validate` must be callable on a deserialized `ProviderEndpoints`.
+    let bad = ProviderEndpoints {
+        authorize_url: "http://idp.example.test/authorize".into(),
+        token_url: "http://idp.example.test/token".into(),
+        userinfo_url: Some("https://idp.example.test/userinfo".into()),
+        emails_url: None,
+    };
+    assert!(
+        bad.validate(false).is_err(),
+        "revalidating a plain-http override outside conformance must fail"
+    );
+    assert!(
+        bad.validate(true).is_err(),
+        "plain http on a non-loopback host must fail even in conformance"
+    );
+    let good = ProviderEndpoints {
+        authorize_url: "http://127.0.0.1:8098/authorize".into(),
+        token_url: "http://127.0.0.1:8098/token".into(),
+        userinfo_url: None,
+        emails_url: None,
+    };
+    assert!(good.validate(true).is_ok());
+    assert!(good.validate(false).is_err());
+}
+
+#[test]
+fn config_file_endpoint_validation_is_applied_at_startup() {
+    // A HOCON-style config (serde_json here, same deserializer) with an
+    // insecure override must be rejected by `Config::validate_for_production`.
+    use oauth2_config::Config;
+    let mut config = Config::default();
+    config.jwt.secret = "x".repeat(48);
+    config.social = Some(oauth2_config::SocialConfig {
+        google: Some(base_config()),
+        microsoft: None,
+        github: None,
+        azure: None,
+        okta: None,
+        auth0: None,
+    });
+    if let Some(ref mut social) = config.social {
+        social.google.as_mut().unwrap().endpoints = Some(ProviderEndpoints {
+            authorize_url: "http://idp.example.test/authorize".into(),
+            token_url: "http://idp.example.test/token".into(),
+            userinfo_url: None,
+            emails_url: None,
+        });
+    }
+    std::env::remove_var("OAUTH2_ALLOW_INSECURE_DEFAULTS");
+    assert!(
+        config.validate_for_production().is_err(),
+        "insecure config-file endpoints must fail startup validation"
+    );
+}

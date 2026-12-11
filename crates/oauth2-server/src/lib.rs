@@ -1225,20 +1225,26 @@ pub async fn run() -> std::io::Result<()> {
             social_config.google.as_ref(),
             social_config.microsoft.as_ref(),
             social_config.github.as_ref(),
-            social_config.azure.as_ref(),
-            social_config.okta.as_ref(),
-            social_config.auth0.as_ref(),
         ]
         .into_iter()
         .flatten()
+        .filter(|p| p.enabled)
         .any(|p| p.endpoints.is_some())
-            || ["GOOGLE", "MICROSOFT", "GITHUB", "AZURE", "OKTA", "AUTH0"]
+            || ["GOOGLE", "MICROSOFT", "GITHUB"].iter().any(|p| {
+                [
+                    "AUTH_URL",
+                    "TOKEN_URL",
+                    "USERINFO_URL",
+                    "EMAILS_URL",
+                    "BASE_URL",
+                ]
                 .iter()
-                .any(|p| {
-                    ["AUTH_URL", "TOKEN_URL", "USERINFO_URL", "BASE_URL"]
-                        .iter()
-                        .any(|k| std::env::var(format!("OAUTH2_{}_{}", p, k)).is_ok())
-                });
+                .any(|k| {
+                    std::env::var(format!("OAUTH2_{}_{}", p, k))
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false)
+                })
+            });
         controls.set_provider_base_url_configurable(has_override);
         controls
     });

@@ -282,6 +282,8 @@ pub struct ProviderEndpoints {
     pub token_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub userinfo_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emails_url: Option<String>,
 }
 
 impl ProviderEndpoints {
@@ -295,40 +297,43 @@ impl ProviderEndpoints {
         userinfo_url: Option<&str>,
         allow_loopback_http: bool,
     ) -> Result<Self, String> {
-        let authorize = Self::validate(authorize_url, "authorize_url", allow_loopback_http)?;
-        let token = Self::validate(token_url, "token_url", allow_loopback_http)?;
+        let authorize = Self::validate_url(authorize_url, "authorize_url", allow_loopback_http)?;
+        let token = Self::validate_url(token_url, "token_url", allow_loopback_http)?;
         if token.contains('?') {
             return Err("token_url must not carry a query string".to_string());
         }
         let userinfo = match userinfo_url {
-            Some(u) => Some(Self::validate(u, "userinfo_url", allow_loopback_http)?),
+            Some(u) => Some(Self::validate_url(u, "userinfo_url", allow_loopback_http)?),
             None => None,
         };
         Ok(Self {
             authorize_url: authorize,
             token_url: token,
             userinfo_url: userinfo,
+            emails_url: None,
         })
     }
 
-    /// Derive the three endpoints from a provider origin using the mock IdP's
-    /// canonical paths (`/authorize`, `/token`, `/userinfo`).
+    /// Derive the endpoints from a provider origin using the mock IdP's
+    /// canonical paths (`/authorize`, `/token`, `/userinfo`, `/user/emails`).
     pub fn from_base(
         origin: &str,
         _provider: &str,
         allow_loopback_http: bool,
     ) -> Result<Self, String> {
-        let base = Self::validate(origin, "provider_base_url", allow_loopback_http)?;
+        let base = Self::validate_url(origin, "provider_base_url", allow_loopback_http)?;
         let base = base.trim_end_matches('/');
-        Self::parse(
+        let mut endpoints = Self::parse(
             &format!("{base}/authorize"),
             &format!("{base}/token"),
             Some(&format!("{base}/userinfo")),
             allow_loopback_http,
-        )
+        )?;
+        endpoints.emails_url = Some(format!("{base}/user/emails"));
+        Ok(endpoints)
     }
 
-    fn validate(raw: &str, name: &str, allow_loopback_http: bool) -> Result<String, String> {
+    fn validate_url(raw: &str, name: &str, allow_loopback_http: bool) -> Result<String, String> {
         // A minimal absolute URL parser: no dependencies, strict scheme/host.
         let (scheme, rest) = raw
             .split_once("://")
@@ -350,15 +355,40 @@ impl ProviderEndpoints {
             return Err(format!("{name} has an invalid host"));
         }
         if scheme == "http" {
-            let loopback = host == "localhost" || host.starts_with("127.") || host == "[::1]";
+            // Parse a real IP instead of a string prefix: `127.evil.example`
+            // is an attacker-controlled DNS name, not loopback.
+            let is_loopback = host == "localhost"
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
             let has_port = authority
                 .rsplit_once(':')
                 .is_some_and(|(_, p)| p.parse::<u16>().is_ok());
-            if !loopback || !has_port {
+            if !is_loopback || !has_port {
                 return Err(format!("{name} loopback http requires an explicit port"));
             }
         }
         Ok(raw.to_string())
+    }
+
+    /// Revalidate an already-deserialised endpoint set. Config-file overrides
+    /// bypass `parse`/`from_base`, so startup validation must call this before
+    /// any client secret, code or token is sent to the configured URLs.
+    pub fn validate(&self, allow_loopback_http: bool) -> Result<(), String> {
+        Self::validate_url(&self.authorize_url, "authorize_url", allow_loopback_http)?;
+        Self::validate_url(&self.token_url, "token_url", allow_loopback_http)?;
+        if self.token_url.contains('?') {
+            return Err("token_url must not carry a query string".to_string());
+        }
+        if let Some(userinfo) = &self.userinfo_url {
+            Self::validate_url(userinfo, "userinfo_url", allow_loopback_http)?;
+        }
+        if let Some(emails) = &self.emails_url {
+            Self::validate_url(emails, "emails_url", allow_loopback_http)?;
+        }
+        Ok(())
     }
 
     /// True when any endpoint uses plain http (only valid in conformance/test).
@@ -366,6 +396,7 @@ impl ProviderEndpoints {
         [self.authorize_url.as_str(), self.token_url.as_str()]
             .into_iter()
             .chain(self.userinfo_url.as_deref())
+            .chain(self.emails_url.as_deref())
             .any(|u| u.starts_with("http://"))
     }
 }
@@ -1073,13 +1104,22 @@ impl Config {
         }
     }
 
-    /// Endpoint overrides come from `OAUTH2_<PROVIDER>_{AUTH_URL,TOKEN_URL,USERINFO_URL}`
-    /// or a single `OAUTH2_<PROVIDER>_BASE_URL`. Invalid overrides are a
-    /// startup error: silently ignoring them could send a code to a live
-    /// provider during a conformance run.
-    fn endpoints_from_env(prefix: &str) -> Option<ProviderEndpoints> {
-        let conformance = std::env::var("OAUTH2_CONFORMANCE_MODE").as_deref() == Ok("1")
-            || std::env::var("OAUTH2_ENV").as_deref() == Ok("test");
+    /// True only in explicit conformance mode. `OAUTH2_ENV=test` alone must not
+    /// enable plain http: that would silently relax production-like test runs.
+    /// Both the "1" and "true" spellings are accepted, matching conformance.rs.
+    pub fn loopback_http_allowed() -> bool {
+        matches!(
+            std::env::var("OAUTH2_CONFORMANCE_MODE").as_deref(),
+            Ok("1" | "true")
+        )
+    }
+
+    /// Read provider endpoint overrides from `OAUTH2_<P>_{AUTH,TOKEN,USERINFO,EMAILS}_URL`
+    /// or a single `OAUTH2_<P>_BASE_URL`. Invalid overrides are a hard error:
+    /// silently ignoring them could send a code to a live provider mid-run.
+    /// This is the single implementation used by both config crates.
+    pub fn endpoints_from_env(prefix: &str) -> Option<ProviderEndpoints> {
+        let allow_http = Self::loopback_http_allowed();
         let get = |suffix: &str| {
             std::env::var(format!("OAUTH2_{}_{}", prefix, suffix))
                 .ok()
@@ -1088,19 +1128,29 @@ impl Config {
         let authorize = get("AUTH_URL");
         let token = get("TOKEN_URL");
         let userinfo = get("USERINFO_URL");
+        let emails = get("EMAILS_URL");
         let base = get("BASE_URL");
-        if authorize.is_none() && token.is_none() && userinfo.is_none() && base.is_none() {
+        if authorize.is_none()
+            && token.is_none()
+            && userinfo.is_none()
+            && emails.is_none()
+            && base.is_none()
+        {
             return None;
         }
         let endpoints = if let Some(base) = base {
-            ProviderEndpoints::from_base(&base, &prefix.to_lowercase(), conformance)
+            ProviderEndpoints::from_base(&base, &prefix.to_lowercase(), allow_http)
         } else {
             ProviderEndpoints::parse(
                 authorize.as_deref().unwrap_or(""),
                 token.as_deref().unwrap_or(""),
                 userinfo.as_deref(),
-                conformance,
+                allow_http,
             )
+            .map(|mut e| {
+                e.emails_url = emails;
+                e
+            })
         };
         match endpoints {
             Ok(e) => Some(e),
@@ -1120,6 +1170,26 @@ impl Config {
         // Allow test/dev environments to skip validation via explicit opt-in.
         if std::env::var("OAUTH2_ALLOW_INSECURE_DEFAULTS").as_deref() == Ok("1") {
             return Ok(());
+        }
+
+        // Validate HOCON-configured provider endpoints. The env path already
+        // validates in `endpoints_from_env`; config-file overrides bypass that
+        // parser and must be revalidated here before any secret or code is sent.
+        if let Some(ref social) = self.social {
+            for (name, provider) in [
+                ("google", &social.google),
+                ("microsoft", &social.microsoft),
+                ("github", &social.github),
+                ("azure", &social.azure),
+                ("okta", &social.okta),
+                ("auth0", &social.auth0),
+            ] {
+                if let Some(endpoints) = provider.as_ref().and_then(|p| p.endpoints.as_ref()) {
+                    endpoints
+                        .validate(Self::loopback_http_allowed())
+                        .map_err(|e| format!("social.{name}: {e}"))?;
+                }
+            }
         }
 
         // Check JWT secret is not the default
