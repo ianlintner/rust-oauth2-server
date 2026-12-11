@@ -1,23 +1,27 @@
-name: Release (bump version + tag)
+name: Release (verify + tag + publish)
 
+# Phase 2 of the release flow. It NEVER writes to main: the version bump
+# already merged through the PR gate in release-pr.yml (phase 1). This
+# workflow verifies that evidence on the exact SHA, then creates the tag
+# server-side via `gh release create`, publishes images built from that SHA
+# and writes a GitHub Release containing the image digests.
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release (e.g., 0.1.2 or v0.1.2)"
+        description: "Version to release (e.g. 1.2.0 or v1.2.0)"
         required: true
+        type: string
+      sha:
+        description: "Optional exact merged commit SHA (default: main HEAD)"
+        required: false
         type: string
 
 # Least privilege by default. Each job widens only what it needs:
-#   - prepare:        contents:write  (commit the bump + push the tag) — NO build
-#   - build-binaries: contents:read   (compiles deps; holds NO registry secrets)
-#   - publish:        packages:write  (pushes images; runs NO cargo build)
-#
-# This is the supply-chain split: dependency build scripts execute ONLY in
-# build-binaries, which has a read-only token and no registry credentials, so a
-# compromised crate's build.rs/proc-macro cannot exfiltrate the Docker token or
-# tamper with the repo. The credentialed publish job only assembles images from
-# already-built binaries via Dockerfile.prebuilt (no compilation).
+#   - verify:         contents:read (inspect merged main + CI evidence)
+#   - build-binaries: contents:read (compiles deps; holds NO registry secrets)
+#   - publish:        packages:write (pushes images; runs NO cargo build)
+#   - release:        contents:write (creates the tag + GitHub Release only)
 permissions:
   contents: read
 
@@ -26,146 +30,129 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    name: Bump version + tag
+  verify:
+    name: Verify merged release evidence
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
     outputs:
-      version: ${{ steps.ver.outputs.version }}
-      tag: ${{ steps.ver.outputs.tag }}
-      sha: ${{ steps.commit.outputs.sha }}
-      sha_short: ${{ steps.commit.outputs.sha_short }}
+      version: ${{ steps.verify.outputs.version }}
+      tag: ${{ steps.verify.outputs.tag }}
+      sha: ${{ steps.verify.outputs.sha }}
+      sha_short: ${{ steps.verify.outputs.sha_short }}
 
     steps:
-      # main is protected by a ruleset requiring the CI checks. The default
-      # GITHUB_TOKEN (GitHub Actions bot) cannot bypass it on a personal repo,
-      # so the bump commit + tag are pushed with an admin-owned fine-grained PAT
-      # (RELEASE_TOKEN, contents: write) which bypasses via the admin role.
-      - name: Require RELEASE_TOKEN
-        shell: bash
-        env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${RELEASE_TOKEN}" ]; then
-            echo "::error::RELEASE_TOKEN secret is required to push to the protected main branch. Create a fine-grained PAT with 'Contents: write' on this repo and add it as the RELEASE_TOKEN secret." >&2
-            exit 1
-          fi
-
-      - name: Checkout default branch
+      - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
-          # Use the PAT so the version-bump push + tag bypass branch protection.
-          token: ${{ secrets.RELEASE_TOKEN }}
-          persist-credentials: true
+          persist-credentials: false
 
-      - name: Rust toolchain + cache
-        uses: ./.github/actions/rust-setup
-        with:
-          toolchain: stable
-          cache-key: release-prepare
-          install-system-deps: "true"
-
-      - name: Normalize + validate version
-        id: ver
-        shell: bash
+      - name: Resolve release SHA
+        id: target
         env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          input="$INPUT_VERSION"
-          version="${input#v}"
-
-          # Semver-ish: 1.2.3, optionally with -rc.1 or +build.7 etc.
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid version: '$input' (normalized: '$version')" >&2
-            exit 1
-          fi
-
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
-
-      - name: Fail if tag already exists
+          INPUT_SHA: ${{ inputs.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          tag='${{ steps.ver.outputs.tag }}'
-          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-            echo "Tag already exists: ${tag}" >&2
-            exit 1
-          fi
-
-      - name: Bump root Cargo.toml version
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 .github/scripts/bump_cargo_version.py --file Cargo.toml --version '${{ steps.ver.outputs.version }}'
-
-      - name: Update Cargo.lock
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Resolve-only (no compilation, no build scripts): keeps dependency
-          # versions pinned while reflecting the new workspace package version.
-          cargo generate-lockfile
-
-      - name: Commit version bump to default branch
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if git diff --quiet; then
-            echo "No changes detected after bump; refusing to tag." >&2
-            exit 1
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add Cargo.toml Cargo.lock
-          git commit -m "chore(release): bump version to ${{ steps.ver.outputs.version }}"
-
-          # Retry the push to tolerate concurrent activity on the default
-          # branch (e.g. Flux ImageUpdateAutomation pushes a kustomization
-          # bump every ~5 min).
-          branch="${{ github.event.repository.default_branch }}"
-          for attempt in 1 2 3; do
-            if git push origin "$branch"; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "Failed to push release commit after 3 attempts." >&2
+          if [[ -n "$INPUT_SHA" ]]; then
+            if [[ ! "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::sha must be a 40-char lowercase hex commit SHA" >&2
               exit 1
             fi
-            echo "Push rejected; rebasing onto origin/$branch and retrying (attempt $((attempt + 1))/3)..." >&2
-            git fetch origin "$branch"
-            git rebase "origin/$branch"
-          done
+            if ! git merge-base --is-ancestor "$INPUT_SHA" origin/main; then
+              echo "::error::sha $INPUT_SHA is not an ancestor of origin/main" >&2
+              exit 1
+            fi
+            sha="$INPUT_SHA"
+          else
+            sha="$(git rev-parse origin/main)"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-      - name: Capture release commit SHA
-        id: commit
+      - name: Collect Cargo.toml and CHANGELOG at SHA
+        id: manifest
+        env:
+          SHA: ${{ steps.target.outputs.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "sha_short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+          git show "${SHA}:Cargo.toml" > cargo-at-sha.toml
+          git show "${SHA}:CHANGELOG.md" > changelog-at-sha.md
 
-      - name: Create and push tag
+      - name: Check tag availability
+        id: tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          tag='${{ steps.ver.outputs.tag }}'
-          git tag -a "$tag" -m "$tag"
-          git push origin "$tag"
+          version="${VERSION#v}"
+          git fetch --tags --force origin >/dev/null
+          git tag --list "v${version}" > tag-refs.txt
+          if gh release view "v${version}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Collect check-runs on exact SHA (paginated)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.target.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" \
+            --jq '.check_runs[]' \
+            | jq -s '{check_runs: .}' > check-runs.json
+          jq -e '.check_runs | length > 0' check-runs.json >/dev/null
+
+      - name: Verify release gates
+        id: verify
+        env:
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ steps.target.outputs.sha }}
+          RELEASE_EXISTS: ${{ steps.tags.outputs.exists }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release_verify_cli.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --version "$VERSION" \
+            --sha "$SHA" \
+            --cargo-file cargo-at-sha.toml \
+            --changelog-file changelog-at-sha.md \
+            --tag-refs-file tag-refs.txt \
+            --release-exists "$RELEASE_EXISTS" \
+            --check-runs check-runs.json \
+            --output release-outputs.txt
+          while IFS='=' read -r key value; do
+            echo "${key}=${value}" >> "$GITHUB_OUTPUT"
+          done < release-outputs.txt
+
+      - name: Job summary
+        env:
+          SHA: ${{ steps.verify.outputs.sha }}
+          TAG: ${{ steps.verify.outputs.tag }}
+        shell: bash
+        run: |
+          {
+            echo "## Release verified"
+            echo
+            echo "- Source SHA: \`$SHA\`"
+            echo "- Tag: \`$TAG\` (not created yet)"
+            echo "- Required checks succeeded on that exact SHA; no tag or release exists."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build-binaries:
     name: Build release binaries (no secrets)
     runs-on: ubuntu-latest
-    needs: [prepare]
+    needs: [verify]
     timeout-minutes: 90
     # Intentionally read-only and secret-free: this is the only job that
     # compiles dependencies (and therefore runs their build scripts/proc-macros).
@@ -173,10 +160,10 @@ jobs:
       contents: read
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout verified SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false
 
       - name: Rust toolchain + cache
@@ -208,19 +195,22 @@ jobs:
   publish:
     name: Publish images (no compilation)
     runs-on: ubuntu-latest
-    needs: [prepare, build-binaries]
+    needs: [verify, build-binaries]
     timeout-minutes: 60
     permissions:
       contents: read
       packages: write
+    outputs:
+      artifacts: ${{ steps.digests.outputs.artifacts }}
     env:
-      IMAGE_VERSION: ${{ needs.prepare.outputs.version }}
+      IMAGE_VERSION: ${{ needs.verify.outputs.version }}
+      SHA_SHORT: ${{ needs.verify.outputs.sha_short }}
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout verified SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false
 
       - name: Download release binaries
@@ -268,7 +258,7 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/oauth2-server
           tags: |
             type=raw,value=latest
-            type=raw,value=sha-${{ needs.prepare.outputs.sha_short }}
+            type=raw,value=sha-${{ needs.verify.outputs.sha_short }}
             type=raw,value=${{ env.IMAGE_VERSION }}
 
       - name: Extract metadata (GHCR, mongo)
@@ -279,7 +269,7 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/oauth2-server
           tags: |
             type=raw,value=latest-mongo
-            type=raw,value=sha-${{ needs.prepare.outputs.sha_short }}-mongo
+            type=raw,value=sha-${{ needs.verify.outputs.sha_short }}-mongo
             type=raw,value=${{ env.IMAGE_VERSION }}-mongo
 
       - name: Extract metadata (GHCR, mongo-only)
@@ -290,7 +280,7 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/oauth2-server
           tags: |
             type=raw,value=latest-mongo-only
-            type=raw,value=sha-${{ needs.prepare.outputs.sha_short }}-mongo-only
+            type=raw,value=sha-${{ needs.verify.outputs.sha_short }}-mongo-only
             type=raw,value=${{ env.IMAGE_VERSION }}-mongo-only
 
       - name: Extract metadata (Docker Hub)
@@ -302,7 +292,7 @@ jobs:
             docker.io/${{ secrets.DOCKER_USERNAME }}/oauth2-server
           tags: |
             type=raw,value=latest
-            type=raw,value=sha-${{ needs.prepare.outputs.sha_short }}
+            type=raw,value=sha-${{ needs.verify.outputs.sha_short }}
             type=raw,value=${{ env.IMAGE_VERSION }}
 
       - name: Extract metadata (Docker Hub, mongo)
@@ -314,7 +304,7 @@ jobs:
             docker.io/${{ secrets.DOCKER_USERNAME }}/oauth2-server
           tags: |
             type=raw,value=latest-mongo
-            type=raw,value=sha-${{ needs.prepare.outputs.sha_short }}-mongo
+            type=raw,value=sha-${{ needs.verify.outputs.sha_short }}-mongo
             type=raw,value=${{ env.IMAGE_VERSION }}-mongo
 
       - name: Extract metadata (Docker Hub, mongo-only)
@@ -326,10 +316,11 @@ jobs:
             docker.io/${{ secrets.DOCKER_USERNAME }}/oauth2-server
           tags: |
             type=raw,value=latest-mongo-only
-            type=raw,value=sha-${{ needs.prepare.outputs.sha_short }}-mongo-only
+            type=raw,value=sha-${{ needs.verify.outputs.sha_short }}-mongo-only
             type=raw,value=${{ env.IMAGE_VERSION }}-mongo-only
 
       - name: Build and Push (base image)
+        id: push_base
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -344,6 +335,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Build and Push (mongo image)
+        id: push_mongo
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -360,6 +352,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Build and Push (mongo-only image; no SQLx)
+        id: push_mongo_only
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -375,16 +368,115 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Validate manifests and capture digests
+        id: digests
+        env:
+          VERSION: ${{ env.IMAGE_VERSION }}
+          OWNER: ${{ github.repository_owner }}
+          DOCKER_USER: ${{ secrets.DOCKER_USERNAME }}
+          DOCKERHUB: ${{ steps.targets.outputs.dockerhub }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : > artifacts.txt
+          refs=(
+            "ghcr.io/${OWNER}/oauth2-server:${VERSION}"
+            "ghcr.io/${OWNER}/oauth2-server:${VERSION}-mongo"
+            "ghcr.io/${OWNER}/oauth2-server:${VERSION}-mongo-only"
+          )
+          if [[ "$DOCKERHUB" == 'true' ]]; then
+            refs+=(
+              "docker.io/${DOCKER_USER}/oauth2-server:${VERSION}"
+              "docker.io/${DOCKER_USER}/oauth2-server:${VERSION}-mongo"
+              "docker.io/${DOCKER_USER}/oauth2-server:${VERSION}-mongo-only"
+            )
+          fi
+          for ref in "${refs[@]}"; do
+            bash .github/scripts/validate_multiarch_manifest.sh "$ref" "manifest-$(echo "$ref" | tr '/:' '__').txt"
+            digest="$(docker buildx imagetools inspect "$ref" --format '{{json .}}' | jq -r '.manifest.digest')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::invalid digest for $ref: $digest" >&2
+              exit 1
+            fi
+            echo "$ref|$digest" >> artifacts.txt
+          done
+          {
+            echo 'artifacts<<EOF'
+            cat artifacts.txt
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Job summary
         run: |
           {
+            echo "## Images published"
+            echo
+            echo "- Version: \`${{ env.IMAGE_VERSION }}\`"
+            echo "- Source SHA: \`${{ needs.verify.outputs.sha }}\`"
+            echo "- All multi-arch manifests validated for linux/amd64 and linux/arm64."
+            cat artifacts.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Create GitHub Release and tag
+    runs-on: ubuntu-latest
+    needs: [verify, publish]
+    timeout-minutes: 20
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout verified SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build release notes
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHA: ${{ needs.verify.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ARTIFACTS: ${{ needs.publish.outputs.artifacts }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$ARTIFACTS" | python3 scripts/artifacts_to_json.py > artifacts.json
+          python3 scripts/build_release_notes.py \
+            --changelog CHANGELOG.md \
+            --version "$VERSION" \
+            --sha "$SHA" \
+            --run-url "$RUN_URL" \
+            --artifacts artifacts.json \
+            --output release-notes.md
+
+      - name: Create release (server-side tag)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        shell: bash
+        run: gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --notes-file release-notes.md
+
+      - name: Read back tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json tagName,targetCommitish > release-view.json
+          git ls-remote --tags origin "refs/tags/${TAG}" > tag-ref.txt
+          {
             echo "## Release created"
             echo
-            echo "- Version: \`${{ needs.prepare.outputs.version }}\`"
-            echo "- Tag: \`${{ needs.prepare.outputs.tag }}\`"
-            echo "- Cargo.toml + Cargo.lock updated + committed to main, then tag pushed."
-            echo "- Docker images published:"
-            echo "  - GHCR: \`ghcr.io/${{ github.repository_owner }}/oauth2-server:${{ needs.prepare.outputs.version }}\`"
-            echo "  - GHCR: \`ghcr.io/${{ github.repository_owner }}/oauth2-server:sha-${{ needs.prepare.outputs.sha_short }}\`"
-            echo "  - GHCR: \`ghcr.io/${{ github.repository_owner }}/oauth2-server:latest\`"
+            echo '- `gh release view`:'
+            echo '```json'
+            cat release-view.json
+            echo '```'
+            echo '- `git ls-remote --tags`:'
+            echo '```'
+            cat tag-ref.txt
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
