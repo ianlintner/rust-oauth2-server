@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use oauth2_actix::actors::{CreateToken, TokenActor, TokenActorPool};
 use oauth2_actix::handlers::wellknown::OidcConfig;
 use oauth2_config::{AgentConfig, Config};
+use oauth2_core::models::key_set::RsaComponentBytes;
 use oauth2_core::{Client, ProtectedResource, Token, User};
 use oauth2_observability::Metrics;
 use oauth2_ports::DynStorage;
@@ -54,7 +55,7 @@ fn client_key() -> &'static (String, String) {
     KEY.get_or_init(|| {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
         let private_key =
-            rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048).expect("generate RSA key");
+            rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("generate RSA key");
         let public_key = private_key.to_public_key();
         let jwks = json!({
             "keys": [{

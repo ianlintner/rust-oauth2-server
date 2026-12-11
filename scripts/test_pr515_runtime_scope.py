@@ -15,7 +15,8 @@ import unittest
 SCRIPT = pathlib.Path(__file__).with_name("check_pr515_runtime_scope.py")
 
 REVIEWED = {
-    "sha2": ("0.11.3", ["alloc", "default", "oid"]),
+    # sha2 feature set includes `zeroize` from rsa 0.10.0 (PR #524).
+    "sha2": ("0.11.3", ["alloc", "default", "oid", "zeroize"]),
     "rustls-connector": ("0.23.12", ["futures", "platform-verifier", "rustls--aws_lc_rs"]),
     "uuid": ("1.29.3", ["default", "js", "rng", "serde", "std", "v4"]),
     "lru": ("0.19.2", ["default", "hashbrown"]),

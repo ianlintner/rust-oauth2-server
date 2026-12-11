@@ -8,15 +8,9 @@
 # Ignore advisories with no upstream fix yet.
 
 # RUSTSEC-2023-0071: Marvin Attack — RSA PKCS#1 v1.5 timing side-channel
-# Affected crate: rsa 0.9.x
-# Affected code paths:
-#   - jsonwebtoken (JWT RS256 signing/verification)
-#   - oauth2-actix admin_keys handler (RSA key generation for JWKS)
-# Status: No fix available upstream (rsa crate). Tracked for migration to
-#         ES256 (P-256) or EdDSA which eliminates RSA entirely.
-# Severity: Medium (CVSS 5.9) — requires network access to exploit timing.
-# Review date: 2025-04-13
-# Next review: Remove this suppression once rsa >= 0.10 ships a fix.
+# Residual rsa 0.9.10 comes only from sqlx-mysql 0.8.6's disabled optional
+# driver. First-party code was migrated to rsa 0.10.0. The active ignore with
+# the bounded 2027-06-30 review date lives in .cargo/audit.toml and deny.toml.
 
 # RUSTSEC-2021-0153: `encoding` crate is unmaintained
 # Affected path: encoding 0.2.33 ← java-properties ← hocon ← oauth2-config

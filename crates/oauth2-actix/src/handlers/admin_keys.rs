@@ -62,14 +62,11 @@ pub async fn rotate_key(
         }
         Algorithm::RS256 => {
             use rsa::pkcs8::EncodePrivateKey;
-            use rsa::RsaPrivateKey;
-            // Use OsRng from rsa's rand_core 0.6 (not rand 0.9's rand_core 0.9)
-            // to satisfy the CryptoRngCore trait bound on RsaPrivateKey::new.
-            let private_key =
-                RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).map_err(|e| {
-                    tracing::error!(error = %e, "RSA key generation failed");
-                    actix_web::error::ErrorInternalServerError("Key generation failed")
-                })?;
+            use rsa::PrivateKey;
+            let private_key = PrivateKey::new(&mut getrandom::SysRng, 2048).map_err(|e| {
+                tracing::error!(error = %e, "RSA key generation failed");
+                actix_web::error::ErrorInternalServerError("Key generation failed")
+            })?;
             let pem = private_key
                 .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
                 .map_err(|e| {

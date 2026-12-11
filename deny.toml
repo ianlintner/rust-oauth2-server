@@ -17,12 +17,11 @@ yanked = "deny"
 
 # Specific advisories to ignore (must have an expiry and justification).
 ignore = [
-    # RUSTSEC-2023-0071: Marvin Attack (RSA timing side-channel)
-    # Affected path: rsa 0.9.x → used by jsonwebtoken (JWT RS256 signing)
-    #                and oauth2-actix (JWKS RSA key generation)
-    # No fix available upstream yet. Tracked for migration to ES256/EdDSA.
-    # Re-evaluate monthly — remove this ignore once rsa ≥ 0.10 ships a fix.
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 is required by jsonwebtoken and JWKS signing; no upstream fix; tracked for ES256/EdDSA migration" },
+    # RUSTSEC-2023-0071: residual rsa 0.9.10 from sqlx-mysql 0.8.6's *disabled*
+    # optional MySQL driver, still recorded in Cargo.lock. First-party code and
+    # all enabled features use rsa 0.10.0. Re-evaluate 2027-06-30 or when sqlx
+    # 0.9 (sqlx-mysql uses rsa 0.10) can be adopted.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 only in disabled optional sqlx-mysql 0.8.6; first-party rsa is 0.10.0; bounded re-evaluation 2027-06-30" },
     # RUSTSEC-2026-0258: h2 0.3.27 <- actix-http 3.13.6 (latest); h2 0.4.x copy already patched.
     # Remove once actix-http moves to h2 >= 0.4.16. Reviewed 2026-09-21.
     { id = "RUSTSEC-2026-0258", reason = "transitive h2 0.3 via latest actix-http 3.13; no fixed upstream release is available" },

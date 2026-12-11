@@ -822,14 +822,14 @@ async fn rfc7523_client_secret_jwt_wrong_secret_fails() {
 #[actix_web::test]
 async fn rfc7523_private_key_jwt_authentication() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use oauth2_core::models::key_set::RsaComponentBytes;
     use rsa::pkcs8::EncodePrivateKey;
     use rsa::traits::PublicKeyParts;
 
     const ISSUER: &str = "https://auth.example.com";
 
     // Generate an RSA key pair for the client.
-    let private_key =
-        rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048).expect("generate RSA key");
+    let private_key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("generate RSA key");
     let public_key = private_key.to_public_key();
     let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
     let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
