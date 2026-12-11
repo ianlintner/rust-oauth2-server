@@ -200,6 +200,70 @@ class ReleaseNotesTests(unittest.TestCase):
             )
 
 
+class ReleaseTagAssertionTests(unittest.TestCase):
+    """Static checks for the tag-SHA guards in the release job."""
+
+    def _workflow(self):
+        return (ROOT / ".github" / "workflows" / "release.yml").read_text()
+
+    def test_precreate_guard_uses_ls_remote_exit_code(self):
+        workflow = self._workflow()
+        self.assertIn(
+            'git ls-remote --exit-code --tags origin "refs/tags/${TAG}"',
+            workflow,
+        )
+        # The guard must come before the creation step, not after it.
+        guard = workflow.index("Re-check tag availability before create")
+        create = workflow.index("Create release (server-side tag)")
+        assertion = workflow.index("Assert tag and release resolve to verified SHA")
+        self.assertLess(guard, create)
+        self.assertLess(create, assertion)
+
+    def test_precreate_guard_also_checks_release_view(self):
+        workflow = self._workflow()
+        guard_body = workflow.split("Re-check tag availability before create", 1)[1].split(
+            "Create release (server-side tag)", 1
+        )[0]
+        self.assertIn('gh release view "$TAG"', guard_body)
+        self.assertIn("exit 1", guard_body)
+
+    def test_postcreate_asserts_release_target_matches_sha(self):
+        workflow = self._workflow()
+        body = workflow.split("Assert tag and release resolve to verified SHA", 1)[1].split(
+            "Read back tag and release", 1
+        )[0]
+        self.assertIn(
+            'gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish',
+            body,
+        )
+        self.assertIn('"$release_sha" != "$SHA"', body)
+
+    def test_postcreate_asserts_tag_resolves_to_sha(self):
+        workflow = self._workflow()
+        body = workflow.split("Assert tag and release resolve to verified SHA", 1)[1].split(
+            "Read back tag and release", 1
+        )[0]
+        self.assertIn('git ls-remote --tags origin "refs/tags/${TAG}"', body)
+        self.assertIn('"$tag_sha" != "$SHA"', body)
+        # Annotated tags peel to ^{} — the peeled commit, not the tag object,
+        # is the SHA that must match.
+        self.assertIn("ref \"^{}\"", body)
+
+    def test_tag_peel_prefers_annotated_commit(self):
+        # Behavioural check for the parsing rule the workflow relies on: given
+        # an annotated tag's ls-remote output, the peeled commit is selected.
+        sha = "a" * 40
+        tag_object = "b" * 40
+        ls_remote = (
+            f"{tag_object}\trefs/tags/v1.2.0\n"
+            f"{sha}\trefs/tags/v1.2.0^{{}}\n"
+        )
+        lines = [line.split("\t") for line in ls_remote.strip().splitlines()]
+        peeled = [obj for obj, ref in lines if ref == "refs/tags/v1.2.0^{}"]
+        self.assertEqual(peeled, [sha])
+        self.assertNotEqual(peeled[0], tag_object)
+
+
 class StaticWorkflowAuditTests(unittest.TestCase):
     def _workflow(self):
         return (ROOT / ".github" / "workflows" / "release.yml").read_text()

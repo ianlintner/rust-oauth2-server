@@ -62,6 +62,15 @@ It runs four jobs:
    reads back both `gh release view` and `git ls-remote --tags` into the job
    summary.
 
+Because the build jobs take roughly an hour, the `release` job re-checks the
+tag immediately before creation: a `git ls-remote --exit-code --tags` lookup
+and a `gh release view` both fail the job if someone created `vX.Y.Z` by hand
+during the build window (in that case `gh release create --target` silently
+attaches to the existing tag and ignores `--target`). After creation, the job
+fails closed unless `gh release view --json targetCommitish` and the peeled
+commit from `git ls-remote` (the `^{}` entry of an annotated tag) both equal
+the verified SHA. The read-back summary retains both outputs for audit.
+
 Tags created with `GITHUB_TOKEN` do not trigger the `ci.yml` tag-push
 `docker-publish` path, so there is no duplicate publish. Do not dispatch this
 workflow until phase 1's release PR has merged with green checks.
@@ -100,6 +109,8 @@ guard, and the static `ci.yml`/`release-pr.yml` audit.
 `python3 scripts/test_release_verify.py` covers the exact-SHA check gates
 (missing/failure/neutral/wrong-SHA/success), version-at-SHA mismatch, existing
 tag/release, missing changelog section, non-ancestor SHA, notes generation
-including the artifacts table and digest validation, and the static
-`release.yml` no-bypass audit. Both run unconditionally in the `security` job
+including the artifacts table and digest validation, the static
+`release.yml` no-bypass audit, and the static `release.yml` tag-SHA guard
+audit (pre-create re-check, post-create `targetCommitish`/peeled-commit
+assertion). Both run unconditionally in the `security` job
 of `ci.yml`.
