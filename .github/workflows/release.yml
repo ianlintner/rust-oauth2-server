@@ -479,6 +479,25 @@ jobs:
             --artifacts artifacts.json \
             --output release-notes.md
 
+      - name: Re-check tag availability before create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The build jobs take ~1h. A tag created by hand during that window
+          # makes `gh release create --target <sha>` attach to the existing tag
+          # and silently ignore --target. Fail closed if one now exists.
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::tag ${TAG} now exists on origin; refusing to create a release against a pre-existing tag" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release ${TAG} now exists; refusing to overwrite" >&2
+            exit 1
+          fi
+
       - name: Create release (server-side tag)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -486,6 +505,29 @@ jobs:
           SHA: ${{ needs.verify.outputs.sha }}
         shell: bash
         run: gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --notes-file release-notes.md
+
+      - name: Assert tag and release resolve to verified SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_sha="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)"
+          if [[ "$release_sha" != "$SHA" ]]; then
+            echo "::error::release ${TAG} targetCommitish ${release_sha} != verified SHA ${SHA}" >&2
+            exit 1
+          fi
+          tag_ref="$(git ls-remote --tags origin "refs/tags/${TAG}")"
+          # Annotated tags resolve in two lines: the tag object and the peeled
+          # commit. Prefer the peeled commit, fall back to the exact ref.
+          tag_sha="$(printf '%s\n' "$tag_ref" | awk -v ref="refs/tags/${TAG}" '$2 == ref "^{}" {print $1; found=1} END {exit found ? 0 : 1}')" \
+            || tag_sha="$(printf '%s\n' "$tag_ref" | awk -v ref="refs/tags/${TAG}" '$2 == ref {print $1}')"
+          if [[ "$tag_sha" != "$SHA" ]]; then
+            echo "::error::tag ${TAG} resolves to ${tag_sha:-<none>} != verified SHA ${SHA}" >&2
+            exit 1
+          fi
 
       - name: Read back tag and release
         env:
