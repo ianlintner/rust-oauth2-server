@@ -22,12 +22,13 @@ use oauth2_actix::actors::{AuthActor, ClientActor, TokenActor, TokenActorPool};
 use oauth2_actix::handlers::cimd::CimdFetcher;
 use oauth2_actix::handlers::wellknown::OidcConfig;
 use oauth2_config::AgentConfig;
+use oauth2_core::models::key_set::RsaComponentBytes;
 use oauth2_core::{Client, User};
 use oauth2_observability::Metrics;
 use oauth2_ports::DynStorage;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 
 const ISSUER: &str = "http://localhost";
 const TOKEN_ENDPOINT: &str = "http://localhost/oauth/token";
@@ -47,9 +48,9 @@ const TEST_KID: &str = "cimd-kid-1";
 fn signer() -> &'static (String, Value) {
     static SIGNER: OnceLock<(String, Value)> = OnceLock::new();
     SIGNER.get_or_init(|| {
-        let mut rng = rand_core::OsRng;
-        let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA key");
-        let public_key = RsaPublicKey::from(&private_key);
+        let mut rng = getrandom::SysRng;
+        let private_key = PrivateKey::new(&mut rng, 2048).expect("generate RSA key");
+        let public_key = PublicKey::from(&private_key);
         let pem = private_key
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .expect("encode private key")

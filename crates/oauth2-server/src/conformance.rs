@@ -547,14 +547,13 @@ fn generate_signing_key(key: &SeedSigningKey) -> Result<SigningKey, String> {
     let algorithm: KeyAlgorithm = key.alg.parse()?;
     let key_material = match algorithm {
         KeyAlgorithm::HS256 => {
-            use rsa::rand_core::RngCore;
             let mut secret = vec![0u8; 48];
-            rsa::rand_core::OsRng.fill_bytes(&mut secret);
+            getrandom::fill(&mut secret).map_err(|e| format!("entropy failure: {e}"))?;
             secret
         }
         KeyAlgorithm::RS256 => {
             use rsa::pkcs1::EncodeRsaPrivateKey;
-            let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+            let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048)
                 .map_err(|e| format!("RSA key generation failed for {:?}: {e}", key.kid))?;
             // `oauth2-core` decodes/signs RS256 keys with jsonwebtoken's
             // `(En|De)codingKey::from_rsa_pem`, which expects PKCS#1 ("BEGIN

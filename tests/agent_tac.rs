@@ -14,9 +14,10 @@ use actix_session::{storage::CookieSessionStore, Session, SessionMiddleware};
 use actix_web::{cookie::Key, test, web, App, HttpResponse, HttpServer};
 use base64::{engine::general_purpose, Engine as _};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header as JwtHeader};
+use oauth2_core::models::key_set::RsaComponentBytes;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use serde_json::{json, Value};
 
 use oauth2_actix::actors::TokenActorPool;
@@ -44,9 +45,9 @@ const USER_ID: &str = "user_123";
 fn signer() -> &'static (String, Value) {
     static SIGNER: OnceLock<(String, Value)> = OnceLock::new();
     SIGNER.get_or_init(|| {
-        let mut rng = rand_core::OsRng;
-        let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA key");
-        let public_key = RsaPublicKey::from(&private_key);
+        let mut rng = getrandom::SysRng;
+        let private_key = PrivateKey::new(&mut rng, 2048).expect("generate RSA key");
+        let public_key = PublicKey::from(&private_key);
         let pem = private_key
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .expect("encode private key")
@@ -68,8 +69,8 @@ fn signer() -> &'static (String, Value) {
 fn wrong_signer() -> &'static String {
     static WRONG: OnceLock<String> = OnceLock::new();
     WRONG.get_or_init(|| {
-        let mut rng = rand_core::OsRng;
-        let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA key");
+        let mut rng = getrandom::SysRng;
+        let private_key = PrivateKey::new(&mut rng, 2048).expect("generate RSA key");
         private_key
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .expect("encode private key")

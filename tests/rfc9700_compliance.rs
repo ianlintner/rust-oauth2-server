@@ -1845,15 +1845,16 @@ async fn test_vector_r_jar_private_key_jwt_jwks_cache() {
     use oauth2_actix::handlers::jwks_cache::JwksCache;
     use oauth2_actix::handlers::oauth;
     use oauth2_core::models::key_set::KeySet;
+    use oauth2_core::models::key_set::RsaComponentBytes;
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use rsa::traits::PublicKeyParts;
-    use rsa::{RsaPrivateKey, RsaPublicKey};
+    use rsa::{PrivateKey, PublicKey};
     use serde_json::json;
 
     // Generate an RSA key pair for signing the JAR.
-    let mut rng = rand_core::OsRng;
-    let private_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-    let public_key = RsaPublicKey::from(&private_key);
+    let mut rng = getrandom::SysRng;
+    let private_key = PrivateKey::new(&mut rng, 2048).unwrap();
+    let public_key = PublicKey::from(&private_key);
 
     // Build a JWKS document with the public key.
     let n_bytes = public_key.n().to_bytes_be();

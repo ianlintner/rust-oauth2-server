@@ -14,10 +14,10 @@ ignore = [
   # Review date: 2026-09-21. Remove once actix-http moves off h2 0.3.
   "RUSTSEC-2026-0258",
 
-  # RUSTSEC-2023-0071: RSA timing attack vulnerability
-  # Status: No fix available
-  # Reason: Transitive dependency via sqlx-mysql. This project does not enable MySQL support.
-  #         (sqlx-mysql is pulled in by sqlx macros internals.)
+  # RUSTSEC-2023-0071: residual rsa 0.9.10 from sqlx-mysql 0.8.6's *disabled*
+  # optional MySQL driver, still recorded in Cargo.lock. First-party code and
+  # all enabled features use rsa 0.10.0. Re-evaluate 2027-06-30 or when sqlx
+  # 0.9 (sqlx-mysql uses rsa 0.10) can be adopted.
   "RUSTSEC-2023-0071",
 
   # RUSTSEC-2024-0421: `idna` accepts Punycode labels that do not produce any non-ASCII when decoded
