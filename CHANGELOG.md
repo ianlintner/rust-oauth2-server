@@ -14,6 +14,14 @@
 
 ### Fixed
 
+- Redirect URIs at client creation/update (admin, RFC 7591/7592 and CIMD)
+  are now strictly validated: C0 controls, DEL and whitespace anywhere are
+  rejected, the value must parse as an absolute URI, dangerous schemes
+  (`javascript`, `data`, `vbscript`, `file`, `blob`, `about`) are denied, and
+  only `https`, loopback `http` (RFC 8252 §7.3) and reverse-DNS private-use
+  schemes (RFC 8252 §7.1) are accepted. Non-loopback `http` redirect URIs are
+  no longer accepted by these registration paths. `form_post` response
+  escaping is unchanged.
 - Introspection and revocation now authenticate clients with the method
   registered in `token_endpoint_auth_method`, sharing the token endpoint's
   authentication implementation. A `private_key_jwt` or `client_secret_jwt`

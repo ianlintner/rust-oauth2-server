@@ -580,6 +580,40 @@ async fn create_client_confidential_returns_secret_once() {
 }
 
 #[actix_web::test]
+async fn create_client_rejects_dangerous_redirect_uri() {
+    let storage = setup_storage().await;
+    let app = test::init_service(
+        App::new()
+            .wrap(SessionMiddleware::new(
+                CookieSessionStore::default(),
+                session_key(),
+            ))
+            .app_data(web::Data::new(storage))
+            .app_data(web::Data::new(RecentEventsStore::new(16)))
+            .route("/test/login", web::get().to(seed_session))
+            .route(
+                "/admin/api/clients",
+                web::post().to(admin_extra::create_client),
+            ),
+    )
+    .await;
+    let cookie = admin_cookie!(app);
+
+    let req = test::TestRequest::post()
+        .uri("/admin/api/clients")
+        .insert_header(("Cookie", cookie))
+        .set_json(json!({
+            "name": "Attacker",
+            "redirect_uris": ["java\tscript:alert(1)"]
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 400);
+    let body: Value = test::read_body_json(resp).await;
+    assert_eq!(body["error"], "invalid_request");
+}
+
+#[actix_web::test]
 async fn create_public_client_has_no_secret() {
     let storage = setup_storage().await;
     let app = test::init_service(
@@ -689,6 +723,51 @@ async fn update_client_mutates_metadata() {
     assert_eq!(reloaded.name, "Updated Acme");
     assert_eq!(reloaded.scope, "openid profile email");
     assert!(!reloaded.enabled);
+}
+
+#[actix_web::test]
+async fn update_client_rejects_dangerous_redirect_uri() {
+    let storage = setup_storage().await;
+    let client = make_client_row("badredir");
+    storage.save_client(&client).await.unwrap();
+
+    let app = test::init_service(
+        App::new()
+            .wrap(SessionMiddleware::new(
+                CookieSessionStore::default(),
+                session_key(),
+            ))
+            .app_data(web::Data::new(storage.clone()))
+            .app_data(web::Data::new(RecentEventsStore::new(16)))
+            .app_data(web::Data::new(ClientActor::new(storage.clone()).start()))
+            .route("/test/login", web::get().to(seed_session))
+            .route(
+                "/admin/api/clients/{id}",
+                web::put().to(admin_extra::update_client),
+            ),
+    )
+    .await;
+    let cookie = admin_cookie!(app);
+
+    let req = test::TestRequest::put()
+        .uri(&format!("/admin/api/clients/{}", client.id))
+        .insert_header(("Cookie", cookie))
+        .set_json(json!({
+            "redirect_uris": ["javascript:alert(1)"]
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 400);
+    let body: Value = test::read_body_json(resp).await;
+    assert_eq!(body["error"], "invalid_request");
+
+    // The stored redirect_uris must be untouched by the rejected update.
+    let reloaded = storage
+        .get_client(&client.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.redirect_uris, client.redirect_uris);
 }
 
 #[actix_web::test]
@@ -1774,5 +1853,65 @@ async fn rfc7592_update_does_not_restore_rotated_secret() {
     assert!(
         stored.verify_secret("rotated-secret"),
         "RFC 7592 update must not restore the pre-rotation secret"
+    );
+}
+
+#[actix_web::test]
+async fn dynamic_register_validates_redirect_uri_scheme() {
+    use oauth2_actix::handlers::client::dynamic_register;
+    use oauth2_actix::handlers::wellknown::OidcConfig;
+
+    std::env::set_var("OAUTH2_DYNAMIC_REGISTRATION_ENABLED", "true");
+    let storage = setup_storage().await;
+    let actor = ClientActor::new(storage.clone()).start();
+    let oidc_config = OidcConfig {
+        issuer: "https://auth.example.com".to_string(),
+        jwt_secret: "rfc7592_test_jwt_secret_at_least_32_chars".to_string(),
+        id_token_alg: "HS256".to_string(),
+        id_token_kid: None,
+        id_token_private_key_pem: None,
+    };
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(storage))
+            .app_data(web::Data::new(actor))
+            .app_data(web::Data::new(oidc_config))
+            .route("/connect/register", web::post().to(dynamic_register)),
+    )
+    .await;
+
+    for uri in ["javascript:alert(1)", "http://evil.example/cb"] {
+        let req = test::TestRequest::post()
+            .uri("/connect/register")
+            .set_json(json!({
+                "client_name": "Bad Redirect",
+                "redirect_uris": [uri],
+                "grant_types": ["authorization_code"],
+                "scope": "openid"
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 400, "redirect_uri {uri:?} must be rejected");
+        let body: Value = test::read_body_json(resp).await;
+        assert_eq!(body["error"], "invalid_request");
+    }
+
+    // RFC 8252 §7.1 private-use schemes must stay registrable: the compliance
+    // suite registers `com.example.app://oauth/callback`.
+    let req = test::TestRequest::post()
+        .uri("/connect/register")
+        .set_json(json!({
+            "client_name": "Native App",
+            "redirect_uris": ["com.example.app://oauth/callback"],
+            "grant_types": ["authorization_code"],
+            "scope": "openid"
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(
+        resp.status(),
+        201,
+        "private-use redirect_uri must be accepted"
     );
 }
