@@ -159,6 +159,12 @@ async fn send_backchannel_logout_tokens(
         if client.backchannel_logout_uri.is_empty() {
             continue;
         }
+        // Legacy rows may predate registration validation: never POST a
+        // logout token to a non-web scheme target.
+        let target = match Url::parse(&client.backchannel_logout_uri) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+            _ => continue,
+        };
         let eff_sid = if client.backchannel_logout_session_required {
             sid
         } else {
@@ -171,12 +177,21 @@ async fn send_backchannel_logout_tokens(
 
         // POST the logout_token as application/x-www-form-urlencoded.
         let _ = http_client
-            .post(&client.backchannel_logout_uri)
+            .post(target.as_str())
             .header("Content-Type", "application/x-www-form-urlencoded")
             .body(format!("logout_token={}", token))
             .send()
             .await;
     }
+}
+
+/// Escape a value for use inside a double-quoted HTML attribute.
+fn escape_html_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Build an HTML page containing iframes for front-channel logout.
@@ -195,6 +210,12 @@ fn build_frontchannel_logout_page(
             Ok(u) => u,
             Err(_) => continue,
         };
+        // Legacy rows may predate registration-time validation: never render
+        // a non-web scheme into an iframe (javascript:/data: execute in the
+        // AS origin with allow-scripts allow-same-origin).
+        if !matches!(uri.scheme(), "http" | "https") {
+            continue;
+        }
         // OIDC Front-Channel Logout §3: iss and sid parameters.
         uri.query_pairs_mut().append_pair("iss", issuer);
         if client.frontchannel_logout_session_required {
@@ -202,9 +223,12 @@ fn build_frontchannel_logout_page(
                 uri.query_pairs_mut().append_pair("sid", sid);
             }
         }
+        // `Url` percent-encodes most dangerous characters, but escape the
+        // serialized value as an HTML attribute as defence in depth for legacy
+        // rows and future serializer changes.
+        let safe_src = escape_html_attr(uri.as_str());
         iframes.push_str(&format!(
-            r#"<iframe src="{}" style="display:none;" sandbox="allow-scripts allow-same-origin"></iframe>"#,
-            uri
+            r#"<iframe src="{safe_src}" style="display:none;" sandbox="allow-scripts allow-same-origin"></iframe>"#
         ));
         iframes.push('\n');
     }
@@ -453,6 +477,56 @@ mod tests {
         assert_eq!(html.matches("</script>").count(), 1);
         // The injected opening tag must not appear raw either.
         assert!(!html.contains("<script>alert(1)"));
+    }
+
+    #[test]
+    fn html_attribute_escaping_neutralizes_breakout_chars() {
+        let escaped = escape_html_attr(r#"https://rp.example/x?a="<b>&"#);
+        assert_eq!(escaped, "https://rp.example/x?a=&quot;&lt;b&gt;&amp;");
+        assert!(!escaped.contains('"'));
+        assert!(!escaped.contains('<'));
+    }
+
+    #[test]
+    fn rejects_javascript_frontchannel_uri() {
+        let clients = vec![client_with_frontchannel(
+            "javascript:alert(document.domain)//",
+        )];
+        let html = build_frontchannel_logout_page(&clients, "https://issuer.example", None, None);
+        assert!(
+            !html.contains("<iframe"),
+            "javascript: logout URI must not become an iframe: {html}"
+        );
+    }
+
+    #[test]
+    fn frontchannel_uri_cannot_break_out_of_src_attribute() {
+        // A legacy stored row may contain quotes/angle brackets. url::Url
+        // percent-encodes them, but the rendered attribute must still be safe.
+        let uri = "https://rp.example/fc?x=\"><script>alert(1)</script>";
+        let clients = vec![client_with_frontchannel(uri)];
+        let html = build_frontchannel_logout_page(&clients, "https://issuer.example", None, None);
+        // The payload must be percent-encoded by Url, so no raw tag or raw
+        // quote can terminate the src attribute.
+        assert!(
+            !html.contains("<script>alert(1)"),
+            "raw XSS payload in page: {html}"
+        );
+        let src = html
+            .split_once("src=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(value, _)| value)
+            .expect("iframe src attribute");
+        assert!(!src.contains('"'), "raw quote in src: {src}");
+        assert!(!src.contains('<'), "raw tag in src: {src}");
+        assert!(
+            src.contains("%3Cscript%3Ealert(1)%3C"),
+            "encoded payload: {src}"
+        );
+        assert!(
+            html.contains("<iframe"),
+            "the legitimate iframe must remain"
+        );
     }
 
     #[test]
