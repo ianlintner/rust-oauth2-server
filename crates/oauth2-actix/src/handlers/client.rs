@@ -98,6 +98,46 @@ pub(crate) fn validate_redirect_uri(uri: &str) -> Result<(), OAuth2Error> {
     }
 }
 
+/// Validate both OIDC logout URIs on a registration request.
+fn validate_logout_uris(reg: &ClientRegistration) -> Result<(), OAuth2Error> {
+    if let Some(uri) = reg.frontchannel_logout_uri.as_deref() {
+        if !uri.is_empty() {
+            validate_logout_uri(uri)?;
+        }
+    }
+    if let Some(uri) = reg.backchannel_logout_uri.as_deref() {
+        if !uri.is_empty() {
+            validate_logout_uri(uri)?;
+        }
+    }
+    Ok(())
+}
+
+/// OIDC Front-Channel Logout §2 / Back-Channel Logout §2.2: logout URIs must
+/// be absolute HTTPS URLs (HTTP only for loopback), with no fragment. Reuse the
+/// strict `redirect_uri` validator so the scheme/control-character policy stays
+/// in one place; logout URIs are fetched/rendered as web URLs, so the
+/// private-use native-app schemes that redirect_uri permits are not applicable.
+pub(crate) fn validate_logout_uri(uri: &str) -> Result<(), OAuth2Error> {
+    validate_redirect_uri(uri)?;
+    // `Url::parse` percent-encodes quotes/angle brackets, so the raw value
+    // would otherwise be stored verbatim and could surprise consumers that
+    // do not serialise through `Url` (e.g. JSON-driven admin UIs).
+    if uri.contains(['<', '>', '"', '\'']) {
+        return Err(OAuth2Error::invalid_request(
+            "logout_uri contains invalid characters",
+        ));
+    }
+    let parsed = url::Url::parse(uri)
+        .map_err(|_| OAuth2Error::invalid_request("logout_uri must be an absolute URI"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(OAuth2Error::invalid_request(
+            "logout_uri must use http or https",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_grant_types(grant_types: &[String]) -> Result<(), OAuth2Error> {
     // Keep registration honest: only allow grant types that the server actually supports.
     // (prevents clients from registering for unsupported grants like implicit).
@@ -237,6 +277,7 @@ fn validate_registration(reg: &ClientRegistration) -> Result<(), OAuth2Error> {
     for uri in &reg.redirect_uris {
         validate_redirect_uri(uri)?;
     }
+    validate_logout_uris(reg)?;
 
     // private_key_jwt requires a JWKS or JWKS URI
     if reg.token_endpoint_auth_method == "private_key_jwt"
@@ -487,6 +528,7 @@ pub async fn register_client(
     for uri in &reg.redirect_uris {
         validate_redirect_uri(uri)?;
     }
+    validate_logout_uris(reg)?;
 
     if reg.scope.trim().is_empty() {
         return Err(OAuth2Error::invalid_request("scope must not be empty"));
@@ -784,7 +826,7 @@ mod registration_security_tests {
 
 #[cfg(test)]
 mod redirect_uri_validation_tests {
-    use super::validate_redirect_uri;
+    use super::{validate_logout_uri, validate_redirect_uri};
 
     fn rejected(uri: &str) {
         assert!(
@@ -905,5 +947,62 @@ mod redirect_uri_validation_tests {
         ] {
             accepted(uri);
         }
+    }
+
+    fn reg_with_logout_uris(
+        front: Option<&str>,
+        back: Option<&str>,
+    ) -> oauth2_core::ClientRegistration {
+        let mut value = serde_json::json!({
+            "client_name": "rp",
+            "redirect_uris": ["https://rp.example/cb"],
+            "grant_types": ["authorization_code"],
+            "scope": "openid",
+            "token_endpoint_auth_method": "client_secret_basic",
+        });
+        if let Some(front) = front {
+            value["frontchannel_logout_uri"] = serde_json::json!(front);
+        }
+        if let Some(back) = back {
+            value["backchannel_logout_uri"] = serde_json::json!(back);
+        }
+        serde_json::from_value(value).expect("valid registration fixture")
+    }
+
+    #[test]
+    fn registration_rejects_unsafe_logout_uris() {
+        for bad in [
+            "javascript:alert(document.domain)//",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "http://evil.example/logout",
+            "https://rp.example/logout#frag",
+            "https://rp.example/logout\"><script>alert(1)</script>",
+            "https:rp.example/logout",
+        ] {
+            assert!(
+                super::validate_registration(&reg_with_logout_uris(Some(bad), None)).is_err(),
+                "frontchannel_logout_uri must be rejected: {bad:?}"
+            );
+            assert!(
+                super::validate_registration(&reg_with_logout_uris(None, Some(bad))).is_err(),
+                "backchannel_logout_uri must be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn registration_accepts_valid_logout_uris() {
+        for good in [
+            "https://rp.example/frontchannel",
+            "http://localhost:3000/frontchannel",
+            "http://127.0.0.1:8080/backchannel",
+        ] {
+            assert!(
+                validate_logout_uri(good).is_ok(),
+                "logout URI must be accepted: {good:?}"
+            );
+        }
+        assert!(super::validate_registration(&reg_with_logout_uris(None, None)).is_ok());
     }
 }
