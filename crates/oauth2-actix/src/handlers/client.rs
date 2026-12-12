@@ -44,6 +44,21 @@ pub(crate) fn validate_redirect_uri(uri: &str) -> Result<(), OAuth2Error> {
 
     let parsed = url::Url::parse(uri)
         .map_err(|_| OAuth2Error::invalid_request("redirect_uri must be an absolute URI"))?;
+    // url::Url silently normalises lax forms such as `https:app.example/cb`
+    // or `https:\\host\cb`. Reject those specifically: the raw string is what
+    // gets stored and later exact-matched, so normalising at parse time but
+    // storing the raw value would be misleading. Ordinary canonicalisation
+    // (expanded IPv6, default port removal) is fine and must stay accepted.
+    // Only hierarchical web schemes have a `//` requirement; private-use
+    // custom schemes (RFC 8252 §7.1) are free-form after the colon.
+    if matches!(parsed.scheme(), "http" | "https") {
+        let rest = uri.split_once(':').map(|(_, r)| r).unwrap_or("");
+        if !rest.starts_with("//") || rest.contains('\\') {
+            return Err(OAuth2Error::invalid_request(
+                "redirect_uri must use a canonical //-form after the scheme",
+            ));
+        }
+    }
     let scheme = parsed.scheme().to_ascii_lowercase();
     if DANGEROUS_SCHEMES.contains(&scheme.as_str()) {
         return Err(OAuth2Error::invalid_request(
@@ -70,9 +85,13 @@ pub(crate) fn validate_redirect_uri(uri: &str) -> Result<(), OAuth2Error> {
                 ))
             }
         }
-        // RFC 8252 §7.1 custom schemes are deliberately not enabled: no
-        // tests, conformance seeds or BDD features in this repository rely on
-        // one, so allowing them would widen the attack surface for no need.
+        // RFC 8252 §7.1 private-use schemes are reverse-domain names (a
+        // scheme containing a dot, e.g. `com.example.app`), claimed by native
+        // apps via OS registration. The repo's RFC compliance suite registers
+        // `com.example.app://oauth/callback`, so these must remain usable.
+        // They are not hierarchical URLs, so no host-based checks apply; the
+        // dangerous schemes stay excluded above.
+        _ if scheme.contains('.') => Ok(()),
         _ => Err(OAuth2Error::invalid_request(
             "redirect_uri uses a disallowed URI scheme",
         )),
@@ -829,6 +848,15 @@ mod redirect_uri_validation_tests {
     }
 
     #[test]
+    fn rejects_non_canonical_uris() {
+        // url::Url normalises these, but the raw string is stored and later
+        // matched exactly, so accepting them would be misleading.
+        for uri in ["https:app.example/cb", "https:\\\\app.example\\cb"] {
+            rejected(uri);
+        }
+    }
+
+    #[test]
     fn rejects_non_absolute_or_fragmented_uris() {
         for uri in [
             "/callback",
@@ -850,6 +878,18 @@ mod redirect_uri_validation_tests {
             "http://user@localhost.example/cb",
         ] {
             rejected(uri);
+        }
+    }
+
+    #[test]
+    fn accepts_private_use_reverse_dns_schemes() {
+        // RFC 8252 §7.1: native apps claim reverse-domain custom schemes.
+        // The repo's compliance suite registers `com.example.app://…`.
+        for uri in [
+            "com.example.app://oauth/callback",
+            "io.example.app:/callback",
+        ] {
+            accepted(uri);
         }
     }
 

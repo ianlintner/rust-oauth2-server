@@ -578,12 +578,12 @@ pub async fn update_client(
     }
     if let Some(uris) = &body.redirect_uris {
         for uri in uris {
-            validate_redirect_uri(uri).map_err(|e| {
-                actix_web::error::ErrorBadRequest(serde_json::json!({
+            if let Err(e) = validate_redirect_uri(uri) {
+                return Ok(HttpResponse::BadRequest().json(serde_json::json!({
                     "error": "invalid_request",
                     "error_description": e.error_description
-                }))
-            })?;
+                })));
+            }
         }
         client.redirect_uris = serde_json::to_string(uris).unwrap_or_else(|_| "[]".to_string());
     }
