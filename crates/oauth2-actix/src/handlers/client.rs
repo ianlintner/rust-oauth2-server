@@ -12,41 +12,71 @@ use crate::handlers::jwt_bearer::{select_key, ALLOWED_ALGS};
 use crate::handlers::wellknown::OidcConfig;
 
 pub(crate) fn validate_redirect_uri(uri: &str) -> Result<(), OAuth2Error> {
-    let uri = uri.trim();
     if uri.is_empty() {
         return Err(OAuth2Error::invalid_request(
             "redirect_uri must not be empty",
         ));
     }
 
-    // OAuth 2.0 requires redirection URIs to be absolute and MUST NOT include fragments.
-    // Keep this validation intentionally simple and conservative.
-    if uri.contains('#') {
-        return Err(OAuth2Error::invalid_request(
-            "redirect_uri must not contain a fragment",
-        ));
-    }
-    if uri.contains('\r') || uri.contains('\n') {
+    // No trimming: a leading/trailing space or an embedded control can be
+    // used to smuggle a dangerous scheme past a case/prefix check. Reject C0
+    // controls, DEL and every whitespace character (including TAB, NBSP and
+    // line separators) anywhere in the value.
+    if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(OAuth2Error::invalid_request(
             "redirect_uri contains invalid characters",
         ));
     }
 
-    let lower = uri.to_ascii_lowercase();
-    if lower.starts_with("javascript:") || lower.starts_with("data:") {
+    // OAuth 2.0 requires redirection URIs to be absolute and MUST NOT include
+    // fragments (RFC 6749 §3.1.2).
+    if uri.contains('#') {
+        return Err(OAuth2Error::invalid_request(
+            "redirect_uri must not contain a fragment",
+        ));
+    }
+
+    // Explicit denylist in addition to the scheme allow-list below: these
+    // schemes are never valid redirect targets even if the allow-list is
+    // widened later.
+    const DANGEROUS_SCHEMES: [&str; 6] =
+        ["javascript", "data", "vbscript", "file", "blob", "about"];
+
+    let parsed = url::Url::parse(uri)
+        .map_err(|_| OAuth2Error::invalid_request("redirect_uri must be an absolute URI"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if DANGEROUS_SCHEMES.contains(&scheme.as_str()) {
         return Err(OAuth2Error::invalid_request(
             "redirect_uri uses a disallowed URI scheme",
         ));
     }
 
-    // Minimal absolute-URI check.
-    if !uri.contains("://") {
-        return Err(OAuth2Error::invalid_request(
-            "redirect_uri must be an absolute URI",
-        ));
+    match scheme.as_str() {
+        "https" => Ok(()),
+        // RFC 8252 §7.3 / RFC 9700 §4.1: plain HTTP is only safe for a
+        // loopback redirect, where the secret never crosses the network.
+        "http" => {
+            let loopback = match parsed.host() {
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.octets()[0] == 127,
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if loopback {
+                Ok(())
+            } else {
+                Err(OAuth2Error::invalid_request(
+                    "http redirect_uri is only allowed for loopback hosts",
+                ))
+            }
+        }
+        // RFC 8252 §7.1 custom schemes are deliberately not enabled: no
+        // tests, conformance seeds or BDD features in this repository rely on
+        // one, so allowing them would widen the attack surface for no need.
+        _ => Err(OAuth2Error::invalid_request(
+            "redirect_uri uses a disallowed URI scheme",
+        )),
     }
-
-    Ok(())
 }
 
 pub(crate) fn validate_grant_types(grant_types: &[String]) -> Result<(), OAuth2Error> {
@@ -730,5 +760,110 @@ mod registration_security_tests {
         assert!(!scope_contains_privileged("openid profile email read"));
         assert!(!scope_contains_privileged("")); // empty handled elsewhere
         assert!(!scope_contains_privileged("administrator")); // not an exact token match
+    }
+}
+
+#[cfg(test)]
+mod redirect_uri_validation_tests {
+    use super::validate_redirect_uri;
+
+    fn rejected(uri: &str) {
+        assert!(
+            validate_redirect_uri(uri).is_err(),
+            "expected redirect_uri to be rejected: {uri:?}"
+        );
+    }
+
+    fn accepted(uri: &str) {
+        assert!(
+            validate_redirect_uri(uri).is_ok(),
+            "expected redirect_uri to be accepted: {uri:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_dangerous_schemes() {
+        for uri in [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "blob:https://app.example/uuid",
+            "about:blank",
+            "javascript://app.example/%0aalert(1)",
+        ] {
+            rejected(uri);
+        }
+    }
+
+    #[test]
+    fn rejects_obfuscated_schemes_with_controls_or_whitespace() {
+        for uri in [
+            "java\tscript:alert(1)",
+            " javascript:alert(1)",
+            "java\nscript:alert(1)",
+            "java\rscript:alert(1)",
+            "javascript\u{0000}:alert(1)",
+            "javascript:\u{007f}alert(1)",
+            "java script:alert(1)",
+        ] {
+            rejected(uri);
+        }
+    }
+
+    #[test]
+    fn rejects_controls_and_whitespace_anywhere() {
+        for uri in [
+            "https://app.example/cb\t",
+            "https://app.example/cb ",
+            "https://app.example/cb\u{0000}",
+            "https://app.example/cb\u{007f}",
+            "https://app.example/\tcb",
+            "https://app.example/c b",
+            "https://app.example/cb\nextra",
+            "https://app.example/cb\rextra",
+        ] {
+            rejected(uri);
+        }
+    }
+
+    #[test]
+    fn rejects_non_absolute_or_fragmented_uris() {
+        for uri in [
+            "/callback",
+            "app.example/cb",
+            "not a uri",
+            "https://app.example/cb#frag",
+            "",
+        ] {
+            rejected(uri);
+        }
+    }
+
+    #[test]
+    fn rejects_non_loopback_http() {
+        for uri in [
+            "http://evil.example/cb",
+            "http://192.168.1.10/cb",
+            "http://[::2]/cb",
+            "http://user@localhost.example/cb",
+        ] {
+            rejected(uri);
+        }
+    }
+
+    #[test]
+    fn accepts_https_and_loopback_http() {
+        for uri in [
+            "https://app.example/cb",
+            "http://localhost:3000/callback",
+            "http://127.0.0.1/cb",
+            "http://127.42.1.5/cb",
+            "http://[::1]:8080/cb",
+            "http://[0:0:0:0:0:0:0:1]/cb",
+        ] {
+            accepted(uri);
+        }
     }
 }

@@ -580,6 +580,40 @@ async fn create_client_confidential_returns_secret_once() {
 }
 
 #[actix_web::test]
+async fn create_client_rejects_dangerous_redirect_uri() {
+    let storage = setup_storage().await;
+    let app = test::init_service(
+        App::new()
+            .wrap(SessionMiddleware::new(
+                CookieSessionStore::default(),
+                session_key(),
+            ))
+            .app_data(web::Data::new(storage))
+            .app_data(web::Data::new(RecentEventsStore::new(16)))
+            .route("/test/login", web::get().to(seed_session))
+            .route(
+                "/admin/api/clients",
+                web::post().to(admin_extra::create_client),
+            ),
+    )
+    .await;
+    let cookie = admin_cookie!(app);
+
+    let req = test::TestRequest::post()
+        .uri("/admin/api/clients")
+        .insert_header(("Cookie", cookie))
+        .set_json(json!({
+            "name": "Attacker",
+            "redirect_uris": ["java\tscript:alert(1)"]
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 400);
+    let body: Value = test::read_body_json(resp).await;
+    assert_eq!(body["error"], "invalid_request");
+}
+
+#[actix_web::test]
 async fn create_public_client_has_no_secret() {
     let storage = setup_storage().await;
     let app = test::init_service(
@@ -689,6 +723,51 @@ async fn update_client_mutates_metadata() {
     assert_eq!(reloaded.name, "Updated Acme");
     assert_eq!(reloaded.scope, "openid profile email");
     assert!(!reloaded.enabled);
+}
+
+#[actix_web::test]
+async fn update_client_rejects_dangerous_redirect_uri() {
+    let storage = setup_storage().await;
+    let client = make_client_row("badredir");
+    storage.save_client(&client).await.unwrap();
+
+    let app = test::init_service(
+        App::new()
+            .wrap(SessionMiddleware::new(
+                CookieSessionStore::default(),
+                session_key(),
+            ))
+            .app_data(web::Data::new(storage.clone()))
+            .app_data(web::Data::new(RecentEventsStore::new(16)))
+            .app_data(web::Data::new(ClientActor::new(storage.clone()).start()))
+            .route("/test/login", web::get().to(seed_session))
+            .route(
+                "/admin/api/clients/{id}",
+                web::put().to(admin_extra::update_client),
+            ),
+    )
+    .await;
+    let cookie = admin_cookie!(app);
+
+    let req = test::TestRequest::put()
+        .uri(&format!("/admin/api/clients/{}", client.id))
+        .insert_header(("Cookie", cookie))
+        .set_json(json!({
+            "redirect_uris": ["javascript:alert(1)"]
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 400);
+    let body: Value = test::read_body_json(resp).await;
+    assert_eq!(body["error"], "invalid_request");
+
+    // The stored redirect_uris must be untouched by the rejected update.
+    let reloaded = storage
+        .get_client(&client.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.redirect_uris, client.redirect_uris);
 }
 
 #[actix_web::test]

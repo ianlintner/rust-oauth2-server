@@ -13,7 +13,7 @@ use oauth2_core::{
 };
 use oauth2_ports::DynStorage;
 
-use super::client::{is_secret_auth_method, is_supported_auth_method};
+use super::client::{is_secret_auth_method, is_supported_auth_method, validate_redirect_uri};
 use super::events::RecentEventsStore;
 use super::login::hash_password;
 use crate::actors::client_actor::{ClientActor, InvalidateClient};
@@ -435,6 +435,14 @@ pub async fn create_client(
             "error_description": "unsupported token_endpoint_auth_method"
         })));
     }
+    for uri in &body.redirect_uris {
+        if let Err(e) = validate_redirect_uri(uri) {
+            return Ok(HttpResponse::BadRequest().json(serde_json::json!({
+                "error": "invalid_request",
+                "error_description": e.error_description
+            })));
+        }
+    }
 
     let client_id = body
         .client_id
@@ -569,6 +577,14 @@ pub async fn update_client(
         client.name = name.clone();
     }
     if let Some(uris) = &body.redirect_uris {
+        for uri in uris {
+            validate_redirect_uri(uri).map_err(|e| {
+                actix_web::error::ErrorBadRequest(serde_json::json!({
+                    "error": "invalid_request",
+                    "error_description": e.error_description
+                }))
+            })?;
+        }
         client.redirect_uris = serde_json::to_string(uris).unwrap_or_else(|_| "[]".to_string());
     }
     if let Some(gts) = &body.grant_types {
