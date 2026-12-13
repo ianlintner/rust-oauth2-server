@@ -62,6 +62,26 @@ unsafe and feature inspection and residual limits:
 docs/supply-chain/pr452-rustsec-lockfile-delta-review.md.
 """
 
+[[audits.mongodb]]
+who = "IkitClaw agent review (pending Ian Lintner exact-head approval)"
+criteria = "safe-to-deploy"
+delta = "3.10.1 -> 3.10.2"
+importable = false
+notes = """
+Delta review of crates.io mongodb 3.10.1 -> 3.10.2 (3.10.2 sha256
+526a3c2997c705268a415b470c16f97566dbe50ddf7e3bbe546d2f6f6b3782fc).
+12 modified files (7 .rs: src/client/auth.rs, src/client/auth/oidc.rs,
+src/client/auth/test.rs, src/client/options.rs, src/client/options/test.rs,
+src/compression/compressors.rs, src/lib.rs; 0 added, 0 removed).
+Core delta is credential redaction in ConnectionString Debug and invalid-argument
+errors plus NUL-byte rejection in PLAIN auth. Unsafe token count unchanged
+(18 -> 18, 0 delta across all .rs files). Cargo.toml diff is version +
+mongodb-internal-macros 3.10.2 only. Repo call sites
+(crates/oauth2-storage-mongo/src/lib.rs) use Client, Collection,
+bson::Document/Bson, and error::Error; behavior-neutral for our API surface.
+Pending Ian Lintner exact-head PR approval.
+"""
+
 [[audits.password-hash]]
 who = "Ian Lintner (@ianlintner), owner approval of AI-assisted review"
 criteria = "safe-to-deploy"
@@ -110,6 +130,29 @@ handwritten Drop when PinnedDrop is cfg-disabled, reject PinnedDrop for a
 different type, reject unsupported trait names in #[project(!Unpin)]); no new
 unsafe, no production dependency change. Evidence and limits:
 docs/supply-chain/pin-project-lite-0.2.19-lockfile-delta-review.md.
+"""
+
+[[audits.redis]]
+who = "IkitClaw agent review (pending Ian Lintner exact-head approval)"
+criteria = "safe-to-deploy"
+delta = "1.8.1 -> 1.8.3"
+importable = false
+notes = """
+Delta review of crates.io redis 1.8.1 -> 1.8.3 (1.8.3 sha256
+c85db9332bbc47e826283f0a6058d747c478ed2278976279cefd22154d541b98).
+33 modified files (17 src/*.rs, 11 tests/*.rs, CHANGELOG.md, Cargo.toml/lock;
+0 added, 0 removed). Delta covers range-checked integer reply conversion
+(src/types.rs), ignoring unsolicited SUnsubscribe pushes in
+multiplexed/ConnectionManager paths, sync connection close on write/parse error,
+cache invalidation tracking, and cluster/sentinel/RediSearch/TLS-feature fixes.
+Unsafe token count unchanged (13 -> 13, 0 delta across all .rs files).
+Cargo.toml diff is version only; no dependency or feature changes. Repo call
+sites (oauth2-ratelimit/src/redis.rs, crates/oauth2-server/src/lib.rs,
+crates/oauth2-observability/src/redis.rs,
+crates/oauth2-events/src/backends/redis_streams.rs) use standalone Client::open,
+aio::ConnectionManager, AsyncCommands, redis::cmd (SET/DEL/XADD/PING),
+Script/ScriptInvocation, and FromRedisValue/ToRedisArgs; behavior-neutral for
+our API surface. Pending Ian Lintner exact-head PR approval.
 """
 
 [[audits.rustls-connector]]
