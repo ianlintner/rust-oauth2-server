@@ -16,7 +16,7 @@
 //! Successful documents are cached; failures never are.
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     num::NonZeroUsize,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -26,6 +26,9 @@ use lru::LruCache;
 use serde_json::Value;
 use url::Url;
 
+use crate::handlers::net_policy::{
+    normalize_host, resolve_public_host, validate_fetch_url, ValidateOptions,
+};
 use oauth2_core::{Client, OAuth2Error};
 
 /// Maximum metadata document size, in bytes.
@@ -172,33 +175,10 @@ impl CimdFetcher {
     }
 
     /// Resolve `host` and reject the answer if *any* address is special-use.
-    ///
-    /// Rejecting on any (rather than filtering to the public subset) means a
-    /// host that mixes public and private records cannot be used to probe the
-    /// internal network.
+    /// Delegates to the shared [`resolve_public_host`] policy, which also
+    /// returns the vetted addresses the fetch pins the connection to.
     async fn resolve_host(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, OAuth2Error> {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|e| {
-                tracing::warn!(host, port, error = %e, "CIMD host did not resolve");
-                OAuth2Error::invalid_client(FETCH_FAILED_DESC)
-            })?
-            .collect();
-
-        if addrs.is_empty() {
-            tracing::warn!(host, port, "CIMD host resolved to no addresses");
-            return Err(OAuth2Error::invalid_client(FETCH_FAILED_DESC));
-        }
-
-        for addr in &addrs {
-            if is_special_use(addr.ip(), self.allow_loopback) {
-                return Err(OAuth2Error::invalid_client(&format!(
-                    "client_id host '{host}' resolves to a non-public address"
-                )));
-            }
-        }
-
-        Ok(addrs)
+        resolve_public_host(host, port, "CIMD", FETCH_FAILED_DESC, self.allow_loopback).await
     }
 
     fn cached(&self, client_id: &str) -> Result<Option<Client>, OAuth2Error> {
@@ -237,63 +217,21 @@ fn normalize_hosts(hosts: Vec<String>) -> Vec<String> {
     hosts.iter().map(|h| normalize_host(h)).collect()
 }
 
-/// Canonicalize a host for policy comparison: lowercase, with the DNS root
-/// label (`example.com.`) stripped.
-///
-/// WHATWG host parsing preserves a trailing dot, but the resolver treats
-/// `example.com.` and `example.com` as the same name, so comparing the raw
-/// form against an operator's list would let a trailing dot slip past the
-/// deny list.
-fn normalize_host(host: &str) -> String {
-    host.trim_end_matches('.').to_ascii_lowercase()
-}
-
 /// Validate the client ID URL shape, returning the parsed URL.
 ///
 /// `allow_loopback` additionally permits `http` for loopback hosts so tests can
 /// serve documents from an in-process server without TLS.
 fn validate_client_id_url(client_id: &str, allow_loopback: bool) -> Result<Url, OAuth2Error> {
-    let url: Url = Url::parse(client_id)
-        .map_err(|e| OAuth2Error::invalid_client(&format!("client_id is not a valid URL: {e}")))?;
-
-    let host: String = url
-        .host_str()
-        .ok_or_else(|| OAuth2Error::invalid_client("client_id URL has no host"))?
-        .to_ascii_lowercase();
-
-    let scheme_ok: bool = url.scheme() == "https"
-        || (allow_loopback
-            && url.scheme() == "http"
-            && matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1"));
-    if !scheme_ok {
-        return Err(OAuth2Error::invalid_client(
-            "client_id URL must use the https scheme",
-        ));
-    }
-
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(OAuth2Error::invalid_client(
-            "client_id URL must not contain userinfo",
-        ));
-    }
-
-    if url.fragment().is_some() {
-        return Err(OAuth2Error::invalid_client(
-            "client_id URL must not contain a fragment",
-        ));
-    }
-
-    if url.query().is_some() {
-        return Err(OAuth2Error::invalid_client(
-            "client_id URL must not contain a query string",
-        ));
-    }
-
-    if url.path().is_empty() || url.path() == "/" {
-        return Err(OAuth2Error::invalid_client(
-            "client_id URL must have a path other than '/'",
-        ));
-    }
+    let url: Url = validate_fetch_url(
+        client_id,
+        "client_id",
+        ValidateOptions {
+            allow_loopback,
+            reject_query: true,
+            reject_fragment: true,
+            require_path: true,
+        },
+    )?;
 
     // `Url::parse` normalizes dot segments away, so inspect the raw input.
     if raw_path(client_id).split('/').any(is_dot_segment) {
@@ -325,39 +263,9 @@ fn is_dot_segment(segment: &str) -> bool {
     decoded == "." || decoded == ".."
 }
 
-/// Special-use address ranges that a client ID URL must never reach.
-fn is_special_use(ip: IpAddr, allow_loopback: bool) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            (v4.is_loopback() && !allow_loopback)
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_unspecified()
-                // 0.0.0.0/8 ("this network")
-                || octets[0] == 0
-                // 100.64.0.0/10 (carrier-grade NAT)
-                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        }
-        IpAddr::V6(v6) => {
-            // An IPv4-mapped address (::ffff:10.0.0.1) reaches the IPv4 host,
-            // so evaluate it under the IPv4 rules.
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_special_use(IpAddr::V4(mapped), allow_loopback);
-            }
-            let segments = v6.segments();
-            (v6.is_loopback() && !allow_loopback)
-                || v6.is_multicast()
-                || v6.is_unspecified()
-                // fc00::/7 (unique local)
-                || (segments[0] & 0xfe00) == 0xfc00
-                // fe80::/10 (link-local)
-                || (segments[0] & 0xffc0) == 0xfe80
-        }
-    }
-}
-
+// Special-use address classification now lives in
+// net_policy::is_special_use, shared with the JWKS fetcher so the two guards
+// cannot drift apart.
 /// Fetch and parse the metadata document, returning it with its cache TTL.
 async fn fetch_document(
     host: &str,
