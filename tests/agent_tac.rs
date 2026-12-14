@@ -227,7 +227,7 @@ fn deps(storage: &DynStorage, tac_enabled: bool) -> Deps {
             id_token_kid: None,
             id_token_private_key_pem: None,
         },
-        jwks_cache: JwksCache::new(),
+        jwks_cache: JwksCache::new().allow_loopback_for_tests(),
         agent_config: AgentConfig {
             tac_enabled,
             ..Default::default()

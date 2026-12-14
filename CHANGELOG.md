@@ -10,6 +10,13 @@
 
 ### Changed
 
+- JWKS URIs fetched for `private_key_jwt`, trusted-issuer JWT-bearer grants and
+  transaction challenges are now restricted to `https` targets on public
+  addresses: `http` (except loopback in tests), userinfo, redirects and
+  private/special-use addresses (including loopback and link-local metadata
+  endpoints) are rejected, responses are capped at 64 KiB, and fetch errors no
+  longer disclose the target or underlying error. Existing `http` or
+  private-address `jwks_uri` values stop working.
 - Conformance contract pin bumped to `b762092`.
 
 ### Fixed

@@ -15,6 +15,7 @@ pub mod id_jag;
 pub mod jwks_cache;
 pub mod jwt_bearer;
 pub mod login;
+pub mod net_policy;
 pub mod oauth;
 pub mod oidc_logout;
 pub mod profile;
