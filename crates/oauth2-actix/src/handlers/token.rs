@@ -16,7 +16,7 @@ use crate::handlers::oauth::{
 use crate::handlers::txn_token::{verify_txn_token, TXN_TOKEN_TYP};
 use crate::handlers::wellknown::OidcConfig;
 use oauth2_config::Config;
-use oauth2_core::models::key_set::KeySet;
+use oauth2_core::models::key_set::{Algorithm as KeyAlgorithm, KeySet};
 use oauth2_core::{Claims, IntrospectionResponse, OAuth2Error};
 use oauth2_observability::Metrics;
 
@@ -41,8 +41,12 @@ fn is_transaction_token(raw: &str) -> bool {
         == Some(TXN_TOKEN_TYP)
 }
 
-fn inactive_introspection_response() -> HttpResponse {
-    no_store_headers(HttpResponse::Ok().json(IntrospectionResponse {
+/// An `IntrospectionResponse` describing an inactive (unknown, expired, revoked,
+/// or wrong-audience) token. Every optional field is `None`, so serializing it
+/// yields exactly `{"active": false}` (RFC 9701 §5) — both in the JSON form and
+/// as the `token_introspection` claim of the JWT form.
+fn inactive_introspection() -> IntrospectionResponse {
+    IntrospectionResponse {
         active: false,
         scope: None,
         client_id: None,
@@ -60,7 +64,19 @@ fn inactive_introspection_response() -> HttpResponse {
         txn: None,
         purp: None,
         req_wl: None,
-    }))
+    }
+}
+
+/// Whether an introspection authentication failure is the "no credentials at
+/// all" case (as opposed to wrong credentials or a disabled/public client).
+/// Only the missing-auth case is refused with 400 under RFC 9701; wrong
+/// credentials keep the RFC 6749 `invalid_client` 401.
+fn caller_err_is_missing_auth(err: &OAuth2Error) -> bool {
+    err.error == "invalid_client"
+        && err
+            .error_description
+            .as_deref()
+            .is_some_and(|d| d.contains("Missing client authentication"))
 }
 
 /// Authenticate the caller of the introspection or revocation endpoint using
@@ -223,6 +239,83 @@ struct IntrospectionJwtClaims<'a> {
     token_introspection: &'a IntrospectionResponse,
 }
 
+/// Build the introspection endpoint's response body: the standard JSON form, or
+/// — when `accepts_jwt` is set — a signed JWT (RFC 9701).
+///
+/// RFC 9701 §5 requires the JWT to be signed with an asymmetric algorithm so a
+/// recipient can verify it against the published JWKS. We sign with the current
+/// RS256 key from the `KeySet` (carrying its `kid`) and never fall back to
+/// HS256: a shared secret cannot be verified from the public JWKS. If no
+/// asymmetric key is available the plain JSON form is returned instead, so the
+/// JWT-only downgrade is refused rather than served with an unverifiable HS
+/// signature.
+async fn build_introspection_response(
+    response: &IntrospectionResponse,
+    accepts_jwt: bool,
+    caller_client_id: Option<&str>,
+    keyset: Option<&std::sync::Arc<tokio::sync::RwLock<KeySet>>>,
+    oidc_config: Option<&OidcConfig>,
+) -> Result<HttpResponse, OAuth2Error> {
+    if !accepts_jwt {
+        return Ok(no_store_headers(HttpResponse::Ok().json(response)));
+    }
+
+    let iss = oidc_config.map(|c| c.issuer.as_str()).unwrap_or("");
+    let iat = chrono::Utc::now().timestamp();
+    let aud = caller_client_id.map(|s| s.to_string());
+    let jwt_claims = IntrospectionJwtClaims {
+        iss,
+        aud,
+        iat,
+        token_introspection: response,
+    };
+
+    // Resolve the current asymmetric signing key. HS256 is deliberately not a
+    // fallback (see doc comment above).
+    let signing_key = match keyset {
+        Some(ks) => {
+            let guard = ks.read().await;
+            guard.current_for_alg(KeyAlgorithm::RS256).cloned()
+        }
+        None => None,
+    };
+
+    match signing_key {
+        Some(key) => {
+            let algorithm = match key.algorithm {
+                KeyAlgorithm::RS256 => Algorithm::RS256,
+                KeyAlgorithm::HS256 => {
+                    // Should be unreachable: we only select RS256 above, but
+                    // fail closed rather than emitting an HS-signed JWT.
+                    tracing::warn!("introspection signing key is HS256; returning JSON");
+                    return Ok(no_store_headers(HttpResponse::Ok().json(response)));
+                }
+            };
+            let encoding_key = EncodingKey::from_rsa_pem(&key.key_material)
+                .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))?;
+            let mut header = JwtHeader::new(algorithm);
+            header.typ = Some("token-introspection+jwt".to_string());
+            header.kid = Some(key.kid);
+            match encode(&header, &jwt_claims, &encoding_key) {
+                Ok(jwt) => Ok(no_store_headers(
+                    HttpResponse::Ok()
+                        .content_type("application/token-introspection+jwt")
+                        .body(jwt),
+                )),
+                Err(e) => Err(OAuth2Error::new("server_error", Some(&e.to_string()))),
+            }
+        }
+        None => {
+            // No asymmetric key: fall back to the plain JSON form so the
+            // endpoint never signs introspection JWTs with a shared secret.
+            tracing::warn!(
+                "introspection JWT requested but no asymmetric signing key available; returning JSON"
+            );
+            Ok(no_store_headers(HttpResponse::Ok().json(response)))
+        }
+    }
+}
+
 /// Token introspection endpoint
 /// Returns information about a token
 #[allow(clippy::too_many_arguments)]
@@ -251,6 +344,18 @@ pub async fn introspect(
         .as_ref()
         .map(|cfg| cfg.jwt.public_introspection)
         .unwrap_or(false);
+
+    // RFC 9701 §4: the caller requests a JWT response with
+    // `Accept: application/token-introspection+jwt`. RFC 9701 §5 says an AS
+    // that does not authenticate the caller MUST refuse with HTTP 400 (to
+    // prevent downgrade to RFC 7662 behaviour); the plain JSON form keeps the
+    // RFC 7662 refusal (401 `invalid_client`), which token-lifecycle pins.
+    let accepts_jwt = req
+        .headers()
+        .get(actix_web::http::header::ACCEPT)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| h.contains("application/token-introspection+jwt"));
+
     let caller = match authenticate_client(
         &req,
         form.client_id.as_deref(),
@@ -272,6 +377,14 @@ pub async fn introspect(
         Err(err) => {
             if err.error == "invalid_client" {
                 metrics.oauth_failed_authentications.inc();
+            }
+            // RFC 9701 §5: an unauthenticated caller requesting the JWT form is
+            // refused with 400, not 401 (which stays for the plain JSON form
+            // and for wrong credentials).
+            if accepts_jwt && caller_err_is_missing_auth(&err) {
+                return Err(OAuth2Error::invalid_request(
+                    "RFC 9701: the caller of a JWT introspection request must be authenticated",
+                ));
             }
             return Err(err);
         }
@@ -328,7 +441,16 @@ pub async fn introspect(
                     purp: claims.purp,
                     req_wl: Some(claims.req_wl),
                 })),
-                Err(_) => inactive_introspection_response(),
+                Err(_) => {
+                    return build_introspection_response(
+                        &inactive_introspection(),
+                        accepts_jwt,
+                        caller.as_ref().map(|c| c.client_id.as_str()),
+                        keyset.as_ref().map(|d| d.get_ref()),
+                        oidc_config.as_ref().map(|d| d.get_ref()),
+                    )
+                    .await
+                }
             },
         );
     }
@@ -376,7 +498,14 @@ pub async fn introspect(
                         token_prefix = %token_prefix,
                         "Authenticated caller attempted to introspect a token owned by another client"
                     );
-                    return Ok(inactive_introspection_response());
+                    return build_introspection_response(
+                        &inactive_introspection(),
+                        accepts_jwt,
+                        Some(caller.client_id.as_str()),
+                        keyset.as_ref().map(|d| d.get_ref()),
+                        oidc_config.as_ref().map(|d| d.get_ref()),
+                    )
+                    .await;
                 }
             }
 
@@ -442,7 +571,14 @@ pub async fn introspect(
                                             token_prefix = %token_prefix,
                                             "DPoP proof JWK thumbprint does not match token cnf.jkt"
                                         );
-                                        return Ok(inactive_introspection_response());
+                                        return build_introspection_response(
+                                            &inactive_introspection(),
+                                            accepts_jwt,
+                                            caller.as_ref().map(|c| c.client_id.as_str()),
+                                            keyset.as_ref().map(|d| d.get_ref()),
+                                            oidc_config.as_ref().map(|d| d.get_ref()),
+                                        )
+                                        .await;
                                     }
                                 }
                                 Err(_) => {
@@ -451,7 +587,14 @@ pub async fn introspect(
                                         token_prefix = %token_prefix,
                                         "Invalid DPoP proof for DPoP-bound token during introspection"
                                     );
-                                    return Ok(inactive_introspection_response());
+                                    return build_introspection_response(
+                                        &inactive_introspection(),
+                                        accepts_jwt,
+                                        caller.as_ref().map(|c| c.client_id.as_str()),
+                                        keyset.as_ref().map(|d| d.get_ref()),
+                                        oidc_config.as_ref().map(|d| d.get_ref()),
+                                    )
+                                    .await;
                                 }
                             }
                         } else {
@@ -461,7 +604,14 @@ pub async fn introspect(
                                 token_jkt = %token_jkt,
                                 "DPoP-bound token introspected without DPoP header"
                             );
-                            return Ok(inactive_introspection_response());
+                            return build_introspection_response(
+                                &inactive_introspection(),
+                                accepts_jwt,
+                                caller.as_ref().map(|c| c.client_id.as_str()),
+                                keyset.as_ref().map(|d| d.get_ref()),
+                                oidc_config.as_ref().map(|d| d.get_ref()),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -549,66 +699,14 @@ pub async fn introspect(
 
             // RFC 9701: if the caller explicitly accepts token-introspection+jwt,
             // wrap the response in a signed JWT instead of returning plain JSON.
-            let accept = req
-                .headers()
-                .get(actix_web::http::header::ACCEPT)
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("");
-
-            if accept.contains("application/token-introspection+jwt") {
-                let iss = oidc_config
-                    .as_ref()
-                    .map(|c| c.issuer.as_str())
-                    .unwrap_or("");
-                let iat = chrono::Utc::now().timestamp();
-                let aud = caller.as_ref().map(|c| c.client_id.clone());
-                let jwt_claims = IntrospectionJwtClaims {
-                    iss,
-                    aud,
-                    iat,
-                    token_introspection: &response,
-                };
-
-                let (alg, encoding_key) = match oidc_config.as_ref() {
-                    Some(cfg) if cfg.id_token_alg.eq_ignore_ascii_case("RS256") => {
-                        if let Some(ref pem) = cfg.id_token_private_key_pem {
-                            match EncodingKey::from_rsa_pem(pem.as_bytes()) {
-                                Ok(key) => (Algorithm::RS256, key),
-                                Err(_) => (
-                                    Algorithm::HS256,
-                                    EncodingKey::from_secret(jwt_secret.as_bytes()),
-                                ),
-                            }
-                        } else {
-                            (
-                                Algorithm::HS256,
-                                EncodingKey::from_secret(jwt_secret.as_bytes()),
-                            )
-                        }
-                    }
-                    _ => (
-                        Algorithm::HS256,
-                        EncodingKey::from_secret(jwt_secret.as_bytes()),
-                    ),
-                };
-
-                let mut jwt_header = JwtHeader::new(alg);
-                jwt_header.typ = Some("token-introspection+jwt".to_string());
-                if let Some(ref cfg) = oidc_config {
-                    jwt_header.kid = cfg.id_token_kid.clone();
-                }
-
-                match encode(&jwt_header, &jwt_claims, &encoding_key) {
-                    Ok(jwt) => Ok(no_store_headers(
-                        HttpResponse::Ok()
-                            .content_type("application/token-introspection+jwt")
-                            .body(jwt),
-                    )),
-                    Err(e) => Err(OAuth2Error::new("server_error", Some(&e.to_string()))),
-                }
-            } else {
-                Ok(no_store_headers(HttpResponse::Ok().json(response)))
-            }
+            build_introspection_response(
+                &response,
+                accepts_jwt,
+                caller.as_ref().map(|c| c.client_id.as_str()),
+                keyset.as_ref().map(|d| d.get_ref()),
+                oidc_config.as_ref().map(|d| d.get_ref()),
+            )
+            .await
         }
         Err(err) => {
             tracing::warn!(
@@ -617,7 +715,17 @@ pub async fn introspect(
                 token_prefix = %token_prefix,
                 "Token introspection failed; returning inactive"
             );
-            Ok(inactive_introspection_response())
+            // RFC 9701 §5: an inactive token is also wrapped in the JWT form
+            // when the caller requested it, with `token_introspection`
+            // = `{"active": false}` only.
+            build_introspection_response(
+                &inactive_introspection(),
+                accepts_jwt,
+                caller.as_ref().map(|c| c.client_id.as_str()),
+                keyset.as_ref().map(|d| d.get_ref()),
+                oidc_config.as_ref().map(|d| d.get_ref()),
+            )
+            .await
         }
     }
 }

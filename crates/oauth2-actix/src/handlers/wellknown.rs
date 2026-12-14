@@ -38,6 +38,7 @@ pub async fn openid_configuration(
     config: Option<web::Data<oauth2_config::Config>>,
     agent: Option<web::Data<oauth2_config::AgentConfig>>,
     storage: Option<web::Data<DynStorage>>,
+    keyset: Option<web::Data<Arc<RwLock<KeySet>>>>,
 ) -> Result<HttpResponse> {
     let base = oidc.issuer.trim_end_matches('/');
     let public_introspection = config
@@ -50,6 +51,32 @@ pub async fn openid_configuration(
         ["RS256"]
     } else {
         ["HS256"]
+    };
+
+    // RFC 9701 §7 (SHOULD): advertise the algorithms the AS can use to sign
+    // introspection-JWT responses. The endpoint signs only with the current
+    // asymmetric key (see `handlers::token::build_introspection_response`), so
+    // this is non-empty exactly when a current RS256 key is present. When it is
+    // absent the endpoint serves the plain JSON form instead, and we advertise
+    // nothing rather than an algorithm we would not sign with.
+    let introspection_signing_algs: Vec<&str> = match keyset.as_ref() {
+        Some(ks) => {
+            let guard = ks.read().await;
+            if guard.current_for_alg(KeyAlgorithm::RS256).is_some() {
+                vec!["RS256"]
+            } else {
+                Vec::new()
+            }
+        }
+        // No KeySet wired (e.g. legacy inline test apps): mirror the id_token
+        // algorithm so the member stays populated for RS256 deployments.
+        None => {
+            if oidc.id_token_alg.eq_ignore_ascii_case("RS256") {
+                vec!["RS256"]
+            } else {
+                Vec::new()
+            }
+        }
     };
     let introspection_auth_methods = if public_introspection {
         vec!["none", "client_secret_basic", "client_secret_post"]
@@ -108,6 +135,7 @@ pub async fn openid_configuration(
         "grant_types_supported": grant_types_supported,
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": id_token_algs,
+        "introspection_signing_alg_values_supported": introspection_signing_algs,
         "token_endpoint_auth_methods_supported": [
             "client_secret_basic",
             "client_secret_post",
