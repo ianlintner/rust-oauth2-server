@@ -263,10 +263,9 @@ fn is_dot_segment(segment: &str) -> bool {
     decoded == "." || decoded == ".."
 }
 
-/// Special-use address classification now lives in
-/// [`crate::handlers::net_policy::is_special_use`], shared with the JWKS
-/// fetcher so the two guards cannot drift apart.
-
+// Special-use address classification now lives in
+// net_policy::is_special_use, shared with the JWKS fetcher so the two guards
+// cannot drift apart.
 /// Fetch and parse the metadata document, returning it with its cache TTL.
 async fn fetch_document(
     host: &str,

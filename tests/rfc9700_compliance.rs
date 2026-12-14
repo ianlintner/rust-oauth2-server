@@ -1903,7 +1903,8 @@ async fn test_vector_r_jar_private_key_jwt_jwks_cache() {
     let keyset = Arc::new(RwLock::new(KeySet::default()));
     // JwksCache is Clone + Send + Sync (internally Arc<Mutex<...>>); register the bare
     // type as Actix data so the handler's `Option<web::Data<JwksCache>>` extractor matches.
-    let jwks_cache = JwksCache::default();
+    // Test-only hatch: the mock JWKS server listens on loopback HTTP.
+    let jwks_cache = JwksCache::default().allow_loopback_for_tests();
     let session_key = Key::generate();
 
     let app = test::init_service(
