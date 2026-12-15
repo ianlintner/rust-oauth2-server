@@ -74,20 +74,18 @@ pub async fn openid_configuration(
         // with (mirrors build_introspection_response's 406 refusal).
         None => Vec::new(),
     };
-    // RFC 9701 §8.2: every request to a token-introspection endpoint that is
-    // advertised as RFC 9701-compliant MUST be authenticated. The legacy
-    // anonymous JSON mode (`public_introspection`) is a separate RFC 7662
-    // behavior, so `none` is only advertised when the endpoint is NOT also
-    // offering the signed JWT form — i.e. when `introspection_signing_algs` is
-    // empty. Once RFC 9701 is active, the anonymous mode is not part of the
-    // advertised contract, keeping the auth requirement independent of the
-    // caller's `Accept` header.
-    let introspection_auth_methods =
-        if public_introspection && introspection_signing_algs.is_empty() {
-            vec!["none", "client_secret_basic", "client_secret_post"]
-        } else {
-            vec!["client_secret_basic", "client_secret_post"]
-        };
+    // RFC 9701 §8.2: the JWT introspection form is always caller-authenticated
+    // (its callers get 400 when anonymous). The legacy anonymous JSON mode is
+    // controlled solely by `public_introspection` (RFC 7662); whether a signing
+    // key is present only affects which *representation* the endpoint can
+    // produce, not whether anonymous JSON callers are admitted. So `none` is
+    // advertised exactly when `public_introspection` is on, mirroring the
+    // endpoint's `require_auth = !public_introspection || accepts_jwt`.
+    let introspection_auth_methods = if public_introspection {
+        vec!["none", "client_secret_basic", "client_secret_post"]
+    } else {
+        vec!["client_secret_basic", "client_secret_post"]
+    };
 
     // RFC 8693 token-exchange + agent/A2A (Phase 7) grant types.
     let mut grant_types_supported: Vec<&str> = vec![

@@ -900,14 +900,66 @@ async fn opaque_resource_bound_token_inner_aud_is_resource_uri() {
     );
 }
 
-/// Finding 3b regression (public mode + RFC 9701 §8.2): with
-/// `public_introspection` on *and* an RS256 signing key present (RFC 9701
-/// active), EVERY introspection request must be authenticated — not only those
-/// whose `Accept` selects the JWT form. An anonymous caller is refused with 400
-/// for both the JWT and the JSON form, because an endpoint that discovery
-/// advertises as RFC 9701-compliant may not answer anonymous requests at all.
+/// Regression for the round-4 CI failure: with a signing key present (the
+/// conformance-mode default, `seed-rs256`) and `public_introspection` off, an
+/// anonymous caller of the *JSON* form must still be refused with **401
+/// `invalid_client`** — exactly as the stable `token-lifecycle` scenario
+/// `introspection.caller-authentication` pins — while an anonymous caller who
+/// explicitly requests the JWT form (`Accept: application/token-introspection+jwt`)
+/// is refused with **400** per RFC 9701 §5 (the `resource` scenario
+/// `unauthenticated-caller-400`). The 401 vs 400 split keyed off `accepts_jwt`,
+/// not the mere presence of a signing key, which is what distinguishes the two
+/// profiles.
 #[actix_web::test]
-async fn public_mode_anonymous_is_400_when_rfc9701_active() {
+async fn anonymous_json_is_401_invalid_client_when_signing_key_present() {
+    let client = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let ctx = setup(vec![client]).await;
+    let at = issue_token(&ctx, "client-cc").await;
+
+    let app = introspect_app!(ctx);
+
+    // Anonymous JSON request (no Accept header) → 401 invalid_client, even
+    // though the signing key is present (RFC 7662 §2.1 / token-lifecycle).
+    let json_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(json_resp.status(), 401);
+    let body: serde_json::Value = test::read_body_json(json_resp).await;
+    assert_eq!(body["error"], serde_json::json!("invalid_client"));
+
+    // Anonymous JWT request → 400 (RFC 9701 §5 / resource profile).
+    let jwt_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((ACCEPT, "application/token-introspection+jwt"))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(jwt_resp.status(), 400);
+}
+
+/// With `public_introspection` on, the legacy anonymous *JSON* mode remains
+/// available: an anonymous JSON request returns the PII-scrubbed 200 even when
+/// a signing key is present (the signing key only affects the *JWT* form, whose
+/// callers are always authenticated). This is the RFC 7662 behaviour the
+/// `public_introspection` flag exists to provide; it is not the RFC 9701
+/// contract (which discovery advertises separately from `none` auth).
+#[actix_web::test]
+async fn public_mode_anonymous_json_is_200_with_or_without_signing_key() {
     let client = Client::new(
         "client-cc".to_string(),
         "test-only-cc-secret".to_string(),
@@ -940,21 +992,7 @@ async fn public_mode_anonymous_is_400_when_rfc9701_active() {
     )
     .await;
 
-    // Anonymous JWT request → 400 (authentication is still required).
-    let jwt_resp = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/oauth/introspect")
-            .insert_header((ACCEPT, "application/token-introspection+jwt"))
-            .set_form([("token", at.as_str())])
-            .to_request(),
-    )
-    .await;
-    assert_eq!(jwt_resp.status(), 400);
-
-    // Anonymous JSON request → 400 too: RFC 9701 §8.2 requires *all* requests
-    // to the RFC 9701-advertised endpoint to be authenticated, independent of
-    // the caller's `Accept` header.
+    // Anonymous JSON request → 200 (PII-scrubbed), the legacy public mode.
     let json_resp = test::call_service(
         &app,
         test::TestRequest::post()
@@ -963,7 +1001,12 @@ async fn public_mode_anonymous_is_400_when_rfc9701_active() {
             .to_request(),
     )
     .await;
-    assert_eq!(json_resp.status(), 400);
+    assert_eq!(json_resp.status(), 200);
+    let body: serde_json::Value = test::read_body_json(json_resp).await;
+    assert_eq!(body["active"], serde_json::json!(true));
+    // PII is scrubbed for the anonymous caller (RFC 7662 §5).
+    assert!(body.get("sub").is_none() || body["sub"].is_null());
+    assert!(body.get("username").is_none() || body["username"].is_null());
 }
 
 /// The legacy anonymous JSON mode only remains available when RFC 9701 is NOT

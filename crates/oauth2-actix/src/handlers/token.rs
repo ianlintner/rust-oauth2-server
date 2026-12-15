@@ -507,23 +507,6 @@ pub async fn introspect(
     // RFC 7662 refusal (401 `invalid_client`), which token-lifecycle pins.
     let accepts_jwt = accepts_jwt_introspection(&req);
 
-    // RFC 9701 §8.2: once the endpoint can issue the signed JWT form (i.e. a
-    // current RS256 key is present), *every* request to the token-introspection
-    // endpoint must be authenticated — not only those whose `Accept` header
-    // selects the JWT form. Otherwise an anonymous caller could still receive
-    // an unsigned JSON `active:true` from the very endpoint that discovery
-    // advertises as RFC 9701-compliant (it lists RS256 under
-    // `introspection_signing_alg_values_supported`). This mirrors
-    // `handlers::wellknown`'s `introspection_auth_methods`, which already omits
-    // `none` whenever a signing key is present.
-    let rfc9701_signing_active = match keyset.as_ref() {
-        Some(ks) => {
-            let guard = ks.read().await;
-            guard.current_for_alg(KeyAlgorithm::RS256).is_some()
-        }
-        None => false,
-    };
-
     let caller = match authenticate_client(
         &req,
         form.client_id.as_deref(),
@@ -536,12 +519,11 @@ pub async fn introspect(
             .as_ref()
             .map(|c| c.issuer.as_str())
             .unwrap_or("http://localhost"),
-        // Authentication is required whenever RFC 9701 is active (a signing
-        // key is present), when `public_introspection` is off, or when the
-        // caller explicitly requests the JWT form. Only the legacy anonymous
-        // JSON mode (public_introspection on AND no signing key) stays
-        // unauthenticated.
-        !public_introspection || accepts_jwt || rfc9701_signing_active,
+        // RFC 9701 §5: authentication is REQUIRED for the JWT form even when
+        // `public_introspection` allows anonymous JSON introspection — an
+        // unauthenticated caller must never receive a signed (and credibly
+        // verifiable) introspection result.
+        !public_introspection || accepts_jwt,
         false,
     )
     .await
@@ -551,15 +533,12 @@ pub async fn introspect(
             if err.error == "invalid_client" {
                 metrics.oauth_failed_authentications.inc();
             }
-            // RFC 9701 §5/§8.2: an unauthenticated caller is refused with 400,
-            // not 401 (which stays for wrong credentials), both when the caller
-            // explicitly requested the JWT form and whenever the endpoint is
-            // advertising RFC 9701 (a signing key is present) — in that state
-            // *every* request must be authenticated, so an anonymous JSON call
-            // is refused the same way.
-            if (accepts_jwt || rfc9701_signing_active) && caller_err_is_missing_auth(&err) {
+            // RFC 9701 §5: an unauthenticated caller requesting the JWT form is
+            // refused with 400, not 401 (which stays for the plain JSON form
+            // and for wrong credentials).
+            if accepts_jwt && caller_err_is_missing_auth(&err) {
                 return Err(OAuth2Error::invalid_request(
-                    "RFC 9701: every caller of this token-introspection endpoint must be authenticated",
+                    "RFC 9701: the caller of a JWT introspection request must be authenticated",
                 ));
             }
             return Err(err);
