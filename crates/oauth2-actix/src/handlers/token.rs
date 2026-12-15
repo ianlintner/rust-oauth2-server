@@ -31,6 +31,49 @@ fn no_store_headers(mut response: HttpResponse) -> HttpResponse {
     response
 }
 
+/// RFC 9701 §4 media type carried by JWT-form introspection responses.
+const INTROSPECTION_JWT_MEDIA_TYPE: &str = "application/token-introspection+jwt";
+
+/// Whether the caller explicitly prefers the JWT introspection form.
+///
+/// RFC 9110 §12.5.1: `Accept` is a comma-separated list of media ranges, each
+/// optionally qualified with `;q=<weight>` (0 = unacceptable). This negotiates
+/// the `application/token-introspection+jwt` media type *by parsed media range
+/// and quality value*, rather than a case-sensitive substring search — so
+/// `q=0` refuses the JWT form and a different casing still accepts it (media
+/// type comparison is case-insensitive per RFC 9110 §8.3.1).
+fn accepts_jwt_introspection(req: &HttpRequest) -> bool {
+    let Some(header) = req
+        .headers()
+        .get(actix_web::http::header::ACCEPT)
+        .and_then(|h| h.to_str().ok())
+    else {
+        // No Accept header: default to the JSON form.
+        return false;
+    };
+
+    header.split(',').any(|range| {
+        let mut parts = range.split(';');
+        // `unwrap_or("")` is unreachable: split always yields one element.
+        let media_type = parts.next().unwrap_or("").trim();
+        if !media_type.eq_ignore_ascii_case(INTROSPECTION_JWT_MEDIA_TYPE) {
+            return false;
+        }
+        // Default quality is 1; an explicit q=0 makes the range unacceptable.
+        for param in parts {
+            let param = param.trim();
+            if let Some(value) = param
+                .strip_prefix("q=")
+                .or_else(|| param.strip_prefix("Q="))
+            {
+                let q = value.trim().parse::<f32>().unwrap_or(1.0);
+                return q > 0.0;
+            }
+        }
+        true
+    })
+}
+
 /// Whether the presented token carries the transaction-token JOSE `typ`.
 /// Header-only: the signature is checked by [`verify_txn_token`].
 fn is_transaction_token(raw: &str) -> bool {
@@ -245,10 +288,11 @@ struct IntrospectionJwtClaims<'a> {
 /// RFC 9701 §5 requires the JWT to be signed with an asymmetric algorithm so a
 /// recipient can verify it against the published JWKS. We sign with the current
 /// RS256 key from the `KeySet` (carrying its `kid`) and never fall back to
-/// HS256: a shared secret cannot be verified from the public JWKS. If no
-/// asymmetric key is available the plain JSON form is returned instead, so the
-/// JWT-only downgrade is refused rather than served with an unverifiable HS
-/// signature.
+/// HS256: a shared secret cannot be verified from the public JWKS. If the
+/// caller asked for the JWT form but no asymmetric key is available, the
+/// request is refused with HTTP 406 Not Acceptable (RFC 9701 §4) rather than
+/// silently downgraded to an unsigned JSON body — a silent downgrade would let
+/// a caller mistake an unverifiable response for a signed one.
 async fn build_introspection_response(
     response: &IntrospectionResponse,
     accepts_jwt: bool,
@@ -287,8 +331,11 @@ async fn build_introspection_response(
                 KeyAlgorithm::HS256 => {
                     // Should be unreachable: we only select RS256 above, but
                     // fail closed rather than emitting an HS-signed JWT.
-                    tracing::warn!("introspection signing key is HS256; returning JSON");
-                    return Ok(no_store_headers(HttpResponse::Ok().json(response)));
+                    tracing::warn!("introspection signing key is HS256; rejecting JWT request");
+                    return Err(OAuth2Error::new(
+                        "server_error",
+                        Some("no asymmetric introspection signing key available"),
+                    ));
                 }
             };
             let encoding_key = EncodingKey::from_rsa_pem(&key.key_material)
@@ -306,12 +353,18 @@ async fn build_introspection_response(
             }
         }
         None => {
-            // No asymmetric key: fall back to the plain JSON form so the
-            // endpoint never signs introspection JWTs with a shared secret.
+            // No asymmetric key: the requested JWT form cannot be produced or
+            // verified. Refuse explicitly (RFC 9701 §4) rather than return an
+            // unverifiable representation.
             tracing::warn!(
-                "introspection JWT requested but no asymmetric signing key available; returning JSON"
+                "introspection JWT requested but no asymmetric signing key available; returning 406"
             );
-            Ok(no_store_headers(HttpResponse::Ok().json(response)))
+            Ok(no_store_headers(
+                HttpResponse::NotAcceptable().json(serde_json::json!({
+                    "error": "not_acceptable",
+                    "error_description": "the requested token-introspection+jwt form is not available"
+                })),
+            ))
         }
     }
 }
@@ -350,11 +403,7 @@ pub async fn introspect(
     // that does not authenticate the caller MUST refuse with HTTP 400 (to
     // prevent downgrade to RFC 7662 behaviour); the plain JSON form keeps the
     // RFC 7662 refusal (401 `invalid_client`), which token-lifecycle pins.
-    let accepts_jwt = req
-        .headers()
-        .get(actix_web::http::header::ACCEPT)
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|h| h.contains("application/token-introspection+jwt"));
+    let accepts_jwt = accepts_jwt_introspection(&req);
 
     let caller = match authenticate_client(
         &req,
@@ -368,7 +417,11 @@ pub async fn introspect(
             .as_ref()
             .map(|c| c.issuer.as_str())
             .unwrap_or("http://localhost"),
-        !public_introspection,
+        // RFC 9701 §5: authentication is REQUIRED for the JWT form even when
+        // `public_introspection` allows anonymous JSON introspection — an
+        // unauthenticated caller must never receive a signed (and credibly
+        // verifiable) introspection result.
+        !public_introspection || accepts_jwt,
         false,
     )
     .await
@@ -490,14 +543,59 @@ pub async fn introspect(
 
     match token_result {
         Ok(token) => {
+            // Decode JWT claims to surface them in the introspection response.
+            // We must use the unverified decode path because production
+            // tokens may be signed with RS256 (see OidcConfig) while the
+            // server-side `jwt_secret` is only the HS256 fallback — signature
+            // verification would fail and we'd miss the real `jti`/`iss`/etc.
+            // The token was already authenticated via the preceding storage
+            // lookup, so skipping signature verification here is safe.
+            let claims = Claims::decode_unverified(&token.access_token)
+                .or_else(|| Claims::decode(&token.access_token, &jwt_secret).ok());
+
+            // Authorization of the caller is format-dependent:
+            //  - RFC 9701 §3/§5 (the JWT form) is oriented toward resource
+            //    servers: a signed `active:true` result MUST only be returned to
+            //    a caller that is the token's *audience* (`aud` claim). A
+            //    resource indicator (RFC 8707) redirects `aud` to the resource
+            //    server URI, so the issuer (`client_id`) is NOT the audience and
+            //    must not receive a signed active result for such a token.
+            //  - RFC 7662 §2.1 (the plain JSON form) only requires "some form of
+            //    authorization"; the existing client-ownership check (the caller
+            //    must be the token's issuer) is retained so Phase-7 JSON
+            //    introspection behaviour is unchanged.
             if let Some(caller) = caller.as_ref() {
-                if token.client_id != caller.client_id {
-                    tracing::warn!(
-                        caller_client_id = %caller.client_id,
-                        token_client_id = %token.client_id,
-                        token_prefix = %token_prefix,
-                        "Authenticated caller attempted to introspect a token owned by another client"
-                    );
+                let authorized = if accepts_jwt {
+                    let audience = claims
+                        .as_ref()
+                        .map(|c| c.aud.clone())
+                        .filter(|a| !a.is_empty())
+                        .or_else(|| {
+                            let resources = token.resources();
+                            (!resources.is_empty()).then_some(resources)
+                        })
+                        .unwrap_or_else(|| vec![token.client_id.clone()]);
+                    audience.iter().any(|a| a == &caller.client_id)
+                } else {
+                    token.client_id == caller.client_id
+                };
+
+                if !authorized {
+                    if accepts_jwt {
+                        tracing::warn!(
+                            caller_client_id = %caller.client_id,
+                            token_client_id = %token.client_id,
+                            token_prefix = %token_prefix,
+                            "Authenticated caller is not in the token audience; returning inactive"
+                        );
+                    } else {
+                        tracing::warn!(
+                            caller_client_id = %caller.client_id,
+                            token_client_id = %token.client_id,
+                            token_prefix = %token_prefix,
+                            "Authenticated caller attempted to introspect a token owned by another client"
+                        );
+                    }
                     return build_introspection_response(
                         &inactive_introspection(),
                         accepts_jwt,
@@ -508,16 +606,6 @@ pub async fn introspect(
                     .await;
                 }
             }
-
-            // Decode JWT claims to surface them in the introspection response.
-            // We must use the unverified decode path because production
-            // tokens may be signed with RS256 (see OidcConfig) while the
-            // server-side `jwt_secret` is only the HS256 fallback — signature
-            // verification would fail and we'd miss the real `jti`/`iss`/etc.
-            // The token was already authenticated via the preceding storage
-            // lookup, so skipping signature verification here is safe.
-            let claims = Claims::decode_unverified(&token.access_token)
-                .or_else(|| Claims::decode(&token.access_token, &jwt_secret).ok());
 
             // RFC 9449 §7.1: DPoP-bound token introspection requires validating
             // the DPoP proof and matching the JWK thumbprint against the token's cnf.jkt.

@@ -68,15 +68,11 @@ pub async fn openid_configuration(
                 Vec::new()
             }
         }
-        // No KeySet wired (e.g. legacy inline test apps): mirror the id_token
-        // algorithm so the member stays populated for RS256 deployments.
-        None => {
-            if oidc.id_token_alg.eq_ignore_ascii_case("RS256") {
-                vec!["RS256"]
-            } else {
-                Vec::new()
-            }
-        }
+        // No KeySet wired (e.g. legacy inline test apps): the signer cannot
+        // produce a verifiable introspection JWT without a current asymmetric
+        // key, so advertise nothing rather than an algorithm we would not sign
+        // with (mirrors build_introspection_response's 406 refusal).
+        None => Vec::new(),
     };
     let introspection_auth_methods = if public_introspection {
         vec!["none", "client_secret_basic", "client_secret_post"]

@@ -2,11 +2,16 @@
 //!
 //! These tests pin the *corrected* behavior required by epic R-10 ticket 1:
 //!   - introspection JWTs are signed with the current asymmetric (RS256) key
-//!     and carry its `kid`, so they verify against the published JWKS;
+//!     and carry its `kid`, so they verify end-to-end against the published
+//!     JWKS (discovery → jwks_uri → key selected by `kid` → signature + claim
+//!     validation);
 //!   - inactive / unknown / wrong-audience tokens are wrapped in a JWT whose
 //!     `token_introspection` is exactly `{"active": false}` when the caller
 //!     requested `application/token-introspection+jwt`;
 //!   - an unauthenticated caller requesting the JWT form is refused with 400;
+//!   - a JWT request without an available asymmetric signing key is refused with
+//!     406 (no silent downgrade to an unsigned JSON body);
+//!   - `Accept` negotiation honours media ranges and `q` values;
 //!   - AS metadata advertises `introspection_signing_alg_values_supported`.
 
 use actix::Actor;
@@ -15,38 +20,54 @@ use actix_web::{
     test, web, App,
 };
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use oauth2_actix::actors::{CreateToken, TokenActorPool};
 use oauth2_actix::handlers::wellknown::OidcConfig;
 use oauth2_core::models::key_set::{Algorithm as KeyAlgorithm, KeySet, SigningKey};
 use oauth2_core::{Client, IntrospectionResponse};
 use oauth2_observability::Metrics;
 use rsa::pkcs1::EncodeRsaPrivateKey;
-use rsa::traits::PublicKeyParts;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 const ISSUER: &str = "https://auth.example.test";
 const RS256_KID: &str = "seed-rs256";
 
-/// Generate an RS256 signing key and return (private PEM, public key).
-fn generate_rs256_key() -> (String, rsa::PublicKey) {
+/// Generate an RS256 signing key and return the private-key PEM.
+fn generate_rs256_key() -> String {
     let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("gen rsa");
-    let public = rsa::PublicKey::from(&private);
-    let pem = private
+    private
         .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
         .expect("encode PEM")
-        .to_string();
-    (pem, public)
+        .to_string()
 }
 
 fn basic_auth(client_id: &str, secret: &str) -> String {
-    use base64::engine::general_purpose::STANDARD;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     format!("Basic {}", STANDARD.encode(format!("{client_id}:{secret}")))
+}
+
+/// Fetch the published JWKS document from the running test app.
+macro_rules! fetch_jwks {
+    ($app:expr) => {{
+        let resp = test::call_service(
+            &$app,
+            test::TestRequest::get()
+                .uri("/.well-known/jwks.json")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), 200, "jwks endpoint must return 200");
+        let jwks: serde_json::Value = test::read_body_json(resp).await;
+        jwks
+    }};
 }
 
 /// Build the introspection app inline (matches the repo's everywhere-inline
 /// pattern; returning `impl Service` from a helper is awkward with actix).
+///
+/// Wires both `/oauth/introspect` and the AS metadata + JWKS endpoints so tests
+/// can verify a JWT end-to-end: fetch discovery, resolve the `jwks_uri`, select
+/// the key by `kid`, then check the signature and mandatory claims.
 macro_rules! introspect_app {
     ($ctx:expr) => {{
         test::init_service(
@@ -62,7 +83,18 @@ macro_rules! introspect_app {
                 .service(web::scope("/oauth").route(
                     "/introspect",
                     web::post().to(oauth2_actix::handlers::token::introspect),
-                )),
+                ))
+                .service(
+                    web::scope("/.well-known")
+                        .route(
+                            "/oauth-authorization-server",
+                            web::get().to(oauth2_actix::handlers::wellknown::openid_configuration),
+                        )
+                        .route(
+                            "/jwks.json",
+                            web::get().to(oauth2_actix::handlers::wellknown::jwks),
+                        ),
+                ),
         )
         .await
     }};
@@ -70,7 +102,6 @@ macro_rules! introspect_app {
 
 /// Shared context: storage + actors + a KeySet holding one current RS256 key.
 struct Ctx {
-    public: rsa::PublicKey,
     keyset: Arc<RwLock<KeySet>>,
     token_pool: TokenActorPool,
     client_actor: actix::Addr<oauth2_actix::actors::ClientActor>,
@@ -101,7 +132,7 @@ async fn setup(clients: Vec<Client>) -> Ctx {
     let client_actor = oauth2_actix::actors::ClientActor::new(storage.clone()).start();
     let auth_actor = oauth2_actix::actors::AuthActor::new(storage).start();
 
-    let (pem, public) = generate_rs256_key();
+    let pem = generate_rs256_key();
 
     let mut ks = KeySet::new();
     ks.add(SigningKey {
@@ -124,7 +155,6 @@ async fn setup(clients: Vec<Client>) -> Ctx {
     };
 
     Ctx {
-        public,
         keyset,
         token_pool,
         client_actor,
@@ -136,6 +166,10 @@ async fn setup(clients: Vec<Client>) -> Ctx {
 }
 
 async fn issue_token(ctx: &Ctx, client_id: &str) -> String {
+    issue_token_for_resources(ctx, client_id, Vec::new()).await
+}
+
+async fn issue_token_for_resources(ctx: &Ctx, client_id: &str, resources: Vec<String>) -> String {
     let token = ctx
         .token_pool
         .route(client_id)
@@ -145,7 +179,7 @@ async fn issue_token(ctx: &Ctx, client_id: &str) -> String {
             scope: "read".to_string(),
             include_refresh: false,
             token_family: None,
-            resources: Vec::new(),
+            resources,
             cnf: None,
             authorization_details: None,
             act: None,
@@ -160,15 +194,47 @@ async fn issue_token(ctx: &Ctx, client_id: &str) -> String {
     token.access_token
 }
 
-/// Decode a compact JWS body into (header, claims) without signature validation.
-fn decode_jwt(jwt: &str) -> (jsonwebtoken::Header, serde_json::Value) {
+/// Verify a compact JWS body end-to-end against a published JWKS document: the
+/// key is selected by `kid`, the RS256 signature is checked, and the mandatory
+/// top-level claims (iss, aud, iat) are validated. Returns the decoded claims.
+fn verify_via_jwks(jwks: &serde_json::Value, jwt: &str, expected_aud: &str) -> serde_json::Value {
     let header = jsonwebtoken::decode_header(jwt).expect("valid JWT header");
-    let mut parts = jwt.split('.');
-    let _ = parts.next();
-    let payload = parts.next().expect("payload");
-    let decoded = URL_SAFE_NO_PAD.decode(payload).expect("decode payload");
-    let claims: serde_json::Value = serde_json::from_slice(&decoded).expect("parse claims");
-    (header, claims)
+    assert_eq!(header.alg, jsonwebtoken::Algorithm::RS256);
+    assert_eq!(header.typ.as_deref(), Some("token-introspection+jwt"));
+    let kid = header.kid.as_deref().expect("JWT must carry a kid");
+
+    let key = jwks["keys"]
+        .as_array()
+        .expect("jwks must have a keys array")
+        .iter()
+        .find(|k| k["kid"].as_str() == Some(kid))
+        .unwrap_or_else(|| panic!("jwks must contain kid {kid}: {jwks}"));
+    assert_eq!(key["kty"].as_str(), Some("RSA"));
+    assert_eq!(key["alg"].as_str(), Some("RS256"));
+    let n = key["n"].as_str().expect("n component");
+    let e = key["e"].as_str().expect("e component");
+    let decoding_key =
+        jsonwebtoken::DecodingKey::from_rsa_components(n, e).expect("rsa key from jwks");
+
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_audience(&[expected_aud]);
+    validation.set_issuer(&[ISSUER]);
+    // RFC 9701 §4 defines the introspection JWT payload as iss, aud, iat and
+    // token_introspection — exp is NOT required, so we assert `iat`'s presence
+    // explicitly below rather than via the required-claims set.
+    validation.validate_exp = false;
+    validation.set_required_spec_claims(&["iat"]);
+
+    let decoded = jsonwebtoken::decode::<serde_json::Value>(jwt, &decoding_key, &validation)
+        .expect("JWT must verify against the published JWKS key");
+    assert_eq!(decoded.claims["iss"].as_str(), Some(ISSUER));
+    assert_eq!(decoded.claims["aud"].as_str(), Some(expected_aud));
+    assert!(
+        decoded.claims["iat"].as_i64().is_some(),
+        "iat must be a number: {}",
+        decoded.claims
+    );
+    decoded.claims
 }
 
 // ---------------------------------------------------------------------------
@@ -209,33 +275,16 @@ async fn jwt_is_asymmetric_signed_with_kid_and_verifies() {
     let body = test::read_body(resp).await;
     let jwt = std::str::from_utf8(&body).expect("utf8");
 
-    let (header, _claims) = decode_jwt(jwt);
-    assert_eq!(header.alg, jsonwebtoken::Algorithm::RS256);
-    assert_eq!(header.kid.as_deref(), Some(RS256_KID));
-    assert_eq!(header.typ.as_deref(), Some("token-introspection+jwt"));
-
-    // Verify the signature against the JWKS public key (RFC 9701 §5).
-    let n = URL_SAFE_NO_PAD.encode(oauth2_core::models::key_set::rsa_component_bytes(
-        ctx.public.n().as_ref(),
-    ));
-    let e = URL_SAFE_NO_PAD.encode(oauth2_core::models::key_set::rsa_component_bytes(
-        ctx.public.e(),
-    ));
-    let decoding_key = jsonwebtoken::DecodingKey::from_rsa_components(&n, &e).expect("rsa key");
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
-    validation.validate_aud = false;
-    validation.validate_exp = false;
-    validation.set_required_spec_claims::<String>(&[]);
-    let decoded = jsonwebtoken::decode::<serde_json::Value>(jwt, &decoding_key, &validation)
-        .expect("verifies against JWKS public key");
+    let jwks = fetch_jwks!(app);
+    let claims = verify_via_jwks(&jwks, jwt, "client-cc");
     assert_eq!(
-        decoded.claims["token_introspection"]["active"].as_bool(),
+        claims["token_introspection"]["active"].as_bool(),
         Some(true)
     );
 }
 
 /// An unknown token yields a JWT whose `token_introspection` is exactly
-/// `{"active": false}` (RFC 9701 §5).
+/// `{"active": false}` (RFC 9701 §5), and that JWT verifies end-to-end.
 #[actix_web::test]
 async fn unknown_token_yields_active_false_jwt() {
     let client = Client::new(
@@ -276,12 +325,14 @@ async fn unknown_token_yields_active_false_jwt() {
 
     let body = test::read_body(resp).await;
     let jwt = std::str::from_utf8(&body).expect("utf8");
-    let (_header, claims) = decode_jwt(jwt);
+
+    let jwks = fetch_jwks!(app);
+    let claims = verify_via_jwks(&jwks, jwt, "client-cc");
     let ti = &claims["token_introspection"];
     assert_eq!(ti, &serde_json::json!({"active": false}));
 }
 
-/// A caller introspecting another client's token gets a JWT with
+/// A caller that is not in the token's audience gets a JWT with
 /// `token_introspection` = `{"active": false}` (RFC 9701 §3 + §5).
 #[actix_web::test]
 async fn wrong_audience_yields_active_false_jwt() {
@@ -322,9 +373,93 @@ async fn wrong_audience_yields_active_false_jwt() {
     assert_eq!(resp.status(), 200);
     let body = test::read_body(resp).await;
     let jwt = std::str::from_utf8(&body).expect("utf8");
-    let (_header, claims) = decode_jwt(jwt);
+
+    let jwks = fetch_jwks!(app);
+    let claims = verify_via_jwks(&jwks, jwt, "client-a");
     let ti = &claims["token_introspection"];
     assert_eq!(ti, &serde_json::json!({"active": false}));
+}
+
+/// A resource indicator (RFC 8707) redirects the token audience to the
+/// resource-server URI, so the *issuing* client must not receive a signed
+/// `active:true` for such a token; only the audience (resource server) may.
+/// This is the exact scenario from the RFC 9701 review finding.
+#[actix_web::test]
+async fn resource_bound_token_jwt_only_audience_sees_active() {
+    let owner = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let rs = Client::new(
+        "https://resource.example.com/api/v2".to_string(),
+        "test-only-rs-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "rs".to_string(),
+    );
+    let ctx = setup(vec![owner, rs]).await;
+    let at = issue_token_for_resources(
+        &ctx,
+        "client-cc",
+        vec!["https://resource.example.com/api/v2".to_string()],
+    )
+    .await;
+    let app = introspect_app!(ctx);
+
+    // The issuing client is NOT the audience -> active:false.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((ACCEPT, "application/token-introspection+jwt"))
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let jwt = std::str::from_utf8(&test::read_body(resp).await)
+        .expect("utf8")
+        .to_string();
+    let jwks = fetch_jwks!(app);
+    let claims = verify_via_jwks(&jwks, &jwt, "client-cc");
+    assert_eq!(
+        &claims["token_introspection"],
+        &serde_json::json!({"active": false})
+    );
+
+    // The resource server (client_id == the token audience) sees active:true.
+    // Note: Basic auth cannot carry a URL client_id (its `:` would be split as
+    // the credential separator), so the resource server authenticates with
+    // `client_id`/`client_secret` form fields instead.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((ACCEPT, "application/token-introspection+jwt"))
+            .set_form([
+                ("client_id", "https://resource.example.com/api/v2"),
+                ("client_secret", "test-only-rs-secret"),
+                ("token", at.as_str()),
+            ])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let jwt = std::str::from_utf8(&test::read_body(resp).await)
+        .expect("utf8")
+        .to_string();
+    let claims = verify_via_jwks(&jwks, &jwt, "https://resource.example.com/api/v2");
+    let ti = claims["token_introspection"].clone();
+    assert_eq!(ti["active"], serde_json::json!(true));
 }
 
 /// An unauthenticated caller requesting the JWT form is refused with 400.
@@ -446,4 +581,140 @@ async fn metadata_advertises_introspection_signing_algs() {
         .expect("introspection_signing_alg_values_supported must be an array");
     assert!(!algs.is_empty());
     assert!(algs.iter().any(|a| a.as_str() == Some("RS256")));
+}
+
+// ---------------------------------------------------------------------------
+// Review-fix regression tests
+// ---------------------------------------------------------------------------
+
+/// `Accept: application/token-introspection+jwt;q=0` must NOT trigger the JWT
+/// form: the caller explicitly rates it unacceptable, so the JSON form wins.
+#[actix_web::test]
+async fn accept_q_zero_falls_back_to_json() {
+    let client = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let ctx = setup(vec![client]).await;
+    let at = issue_token(&ctx, "client-cc").await;
+    let app = introspect_app!(ctx);
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((ACCEPT, "application/token-introspection+jwt;q=0"))
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.contains("application/json"),
+        "q=0 must fall back to JSON, got {ct}"
+    );
+}
+
+/// Media-type comparison is case-insensitive: an uppercase `Application/...`
+/// spelling still selects the JWT form.
+#[actix_web::test]
+async fn accept_media_type_is_case_insensitive() {
+    let client = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let ctx = setup(vec![client]).await;
+    let at = issue_token(&ctx, "client-cc").await;
+    let app = introspect_app!(ctx);
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((ACCEPT, "Application/Token-Introspection+JWT"))
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.contains("application/token-introspection+jwt"),
+        "case-insensitive Accept must select JWT, got {ct}"
+    );
+}
+
+/// A JWT request on an app with no asymmetric signing key is refused with 406
+/// (RFC 9701 §4): never a silent downgrade to an unsigned JSON body.
+#[actix_web::test]
+async fn jwt_request_without_key_returns_406() {
+    let client = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let ctx = setup(vec![client]).await;
+    let at = issue_token(&ctx, "client-cc").await;
+    // Build the app WITHOUT the KeySet, so the signer has no asymmetric key.
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(ctx.token_pool.clone()))
+            .app_data(web::Data::new(ctx.client_actor.clone()))
+            .app_data(web::Data::new(ctx.auth_actor.clone()))
+            .app_data(web::Data::new(ctx.jwt_secret.clone()))
+            .app_data(web::Data::new(ctx.metrics.clone()))
+            .app_data(web::Data::new(ctx.oidc_config.clone()))
+            .app_data(web::Data::new(false)) // stateless
+            .service(web::scope("/oauth").route(
+                "/introspect",
+                web::post().to(oauth2_actix::handlers::token::introspect),
+            )),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((ACCEPT, "application/token-introspection+jwt"))
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+
+    assert_eq!(resp.status(), 406);
 }
