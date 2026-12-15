@@ -651,6 +651,55 @@ async fn accept_q_zero_falls_back_to_json() {
     );
 }
 
+/// A `q=0` on the JWT range is *sticky* against `*/*`: an explicit
+/// `application/token-introspection+jwt;q=0` must not be overridden by a later
+/// `*/*;q=0.5` range (RFC 9110 §12.5.1 — 0 means "not acceptable"). This is the
+/// round-3 finding: the old code replaced the forbidden weight with the `*/*`
+/// weight via `Option::or`, selecting the JWT form even though the caller had
+/// explicitly excluded it.
+#[actix_web::test]
+async fn accept_q_zero_is_sticky_against_wildcard() {
+    let client = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let ctx = setup(vec![client]).await;
+    let at = issue_token(&ctx, "client-cc").await;
+    let app = introspect_app!(ctx);
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((
+                ACCEPT,
+                "application/token-introspection+jwt;q=0, */*;q=0.5, application/json;q=0.1",
+            ))
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.contains("application/json"),
+        "q=0 on the JWT range must stay forbidden despite */*, got {ct}"
+    );
+}
+
 /// Media-type comparison is case-insensitive: an uppercase `Application/...`
 /// spelling still selects the JWT form.
 #[actix_web::test]
@@ -851,14 +900,14 @@ async fn opaque_resource_bound_token_inner_aud_is_resource_uri() {
     );
 }
 
-/// Finding 3 regression (public mode + Accept independence): with
-/// `public_introspection` on, an anonymous caller requesting the signed JWT form
-/// is still refused with 400 (RFC 9701 §5 — a signed active result must never go
-/// to an unauthenticated caller), while the same anonymous caller requesting the
-/// plain JSON form still gets the legacy PII-scrubbed 200 (RFC 7662). The auth
-/// requirement is fixed by the response form, not negotiated per `Accept`.
+/// Finding 3b regression (public mode + RFC 9701 §8.2): with
+/// `public_introspection` on *and* an RS256 signing key present (RFC 9701
+/// active), EVERY introspection request must be authenticated — not only those
+/// whose `Accept` selects the JWT form. An anonymous caller is refused with 400
+/// for both the JWT and the JSON form, because an endpoint that discovery
+/// advertises as RFC 9701-compliant may not answer anonymous requests at all.
 #[actix_web::test]
-async fn public_mode_anonymous_jwt_400_json_200() {
+async fn public_mode_anonymous_is_400_when_rfc9701_active() {
     let client = Client::new(
         "client-cc".to_string(),
         "test-only-cc-secret".to_string(),
@@ -881,7 +930,7 @@ async fn public_mode_anonymous_jwt_400_json_200() {
             .app_data(web::Data::new(ctx.jwt_secret.clone()))
             .app_data(web::Data::new(ctx.metrics.clone()))
             .app_data(web::Data::new(ctx.oidc_config.clone()))
-            .app_data(web::Data::new(ctx.keyset.clone()))
+            .app_data(web::Data::new(ctx.keyset.clone())) // RFC 9701 signing key present
             .app_data(web::Data::new(false)) // stateless
             .app_data(web::Data::new(config)) // public_introspection = true
             .service(web::scope("/oauth").route(
@@ -903,7 +952,60 @@ async fn public_mode_anonymous_jwt_400_json_200() {
     .await;
     assert_eq!(jwt_resp.status(), 400);
 
-    // Anonymous JSON request → 200 (legacy PII-scrubbed anonymous introspection).
+    // Anonymous JSON request → 400 too: RFC 9701 §8.2 requires *all* requests
+    // to the RFC 9701-advertised endpoint to be authenticated, independent of
+    // the caller's `Accept` header.
+    let json_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(json_resp.status(), 400);
+}
+
+/// The legacy anonymous JSON mode only remains available when RFC 9701 is NOT
+/// active — i.e. `public_introspection` on and no asymmetric signing key wired
+/// (discovery then advertises no `introspection_signing_alg_values_supported`
+/// and lists `none` as an introspection auth method). In that configuration an
+/// anonymous JSON request still returns the PII-scrubbed 200.
+#[actix_web::test]
+async fn public_mode_anonymous_json_stays_200_without_signing_key() {
+    let client = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let ctx = setup(vec![client]).await;
+    let at = issue_token(&ctx, "client-cc").await;
+
+    let mut config = oauth2_config::Config::default();
+    config.jwt.public_introspection = true;
+
+    // No KeySet wired: RFC 9701 signing is inactive, so the legacy anonymous
+    // JSON behaviour is preserved.
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(ctx.token_pool.clone()))
+            .app_data(web::Data::new(ctx.client_actor.clone()))
+            .app_data(web::Data::new(ctx.auth_actor.clone()))
+            .app_data(web::Data::new(ctx.jwt_secret.clone()))
+            .app_data(web::Data::new(ctx.metrics.clone()))
+            .app_data(web::Data::new(ctx.oidc_config.clone()))
+            .app_data(web::Data::new(false)) // stateless
+            .app_data(web::Data::new(config)) // public_introspection = true
+            .service(web::scope("/oauth").route(
+                "/introspect",
+                web::post().to(oauth2_actix::handlers::token::introspect),
+            )),
+    )
+    .await;
+
     let json_resp = test::call_service(
         &app,
         test::TestRequest::post()

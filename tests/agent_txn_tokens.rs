@@ -18,12 +18,17 @@ use serde_json::{json, Value};
 use oauth2_actix::actors::{CreateToken, TokenActor, TokenActorPool};
 use oauth2_actix::handlers::wellknown::OidcConfig;
 use oauth2_config::{AgentConfig, Config};
-use oauth2_core::models::key_set::RsaComponentBytes;
+use oauth2_core::models::key_set::{
+    Algorithm as KeyAlgorithm, KeySet, RsaComponentBytes, SigningKey,
+};
 use oauth2_core::{Client, ProtectedResource, Token, User};
 use oauth2_observability::Metrics;
 use oauth2_ports::DynStorage;
-use rsa::pkcs8::EncodePrivateKey;
+use rsa::pkcs1::EncodeRsaPrivateKey;
+use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use rsa::traits::PublicKeyParts;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 
 const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
@@ -1053,6 +1058,168 @@ async fn a_foreign_transaction_token_introspects_as_inactive() {
 
     let intro = introspect!(app, foreign.as_str());
     assert_eq!(intro["active"], false, "intro: {intro}");
+}
+
+/// Round-3 finding: a JWT-form introspection request (`Accept:
+/// application/token-introspection+jwt`) for a transaction token must be
+/// answered with a *signed* JWT, not an unsigned JSON body — for both the active
+/// and the inactive outcome. The transaction token's own signature (HS256, the
+/// server secret) authenticates *it*; the *response* is signed with the RS256
+/// key the keyset marks current. This also pins that a txn token's `aud` (the
+/// trust-domain URI, not a client id) does not wrongly gate an authenticated
+/// caller to `active:false`.
+#[actix_web::test]
+async fn jwt_form_introspection_of_a_transaction_token_is_signed() {
+    let storage = storage().await;
+    storage
+        .save_client(&workload("wl_happy", "read"))
+        .await
+        .expect("save client");
+
+    let jwt_secret = JWT_SECRET.to_string();
+    let metrics = Metrics::new().expect("metrics");
+    let token_pool = TokenActorPool::new(vec![TokenActor::new(
+        storage.clone(),
+        jwt_secret.clone(),
+        ISSUER.to_string(),
+    )
+    .start()]);
+    let client_actor = oauth2_actix::actors::ClientActor::new(storage.clone()).start();
+    let auth_actor = oauth2_actix::actors::AuthActor::new(storage.clone()).start();
+
+    // One current RS256 key so the introspection response can be signed (and so
+    // RFC 9701 is active — the caller must authenticate).
+    let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("gen rsa");
+    let pem = private
+        .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+        .expect("encode PEM")
+        .to_string();
+    let mut ks = KeySet::new();
+    ks.add(SigningKey {
+        kid: "txn-rs256".to_string(),
+        algorithm: KeyAlgorithm::RS256,
+        key_material: pem.as_bytes().to_vec(),
+        is_current: true,
+        created_at: chrono::Utc::now(),
+        expires_at: None,
+    });
+    let keyset = Arc::new(RwLock::new(ks));
+
+    let oidc_config = OidcConfig {
+        issuer: ISSUER.to_string(),
+        jwt_secret: jwt_secret.clone(),
+        id_token_alg: "RS256".to_string(),
+        id_token_kid: Some("txn-rs256".to_string()),
+        id_token_private_key_pem: Some(pem),
+    };
+
+    let mut config = Config::default();
+    config.jwt.public_introspection = true;
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(token_pool))
+            .app_data(web::Data::new(client_actor))
+            .app_data(web::Data::new(auth_actor))
+            .app_data(web::Data::new(storage))
+            .app_data(web::Data::new(jwt_secret))
+            .app_data(web::Data::new(metrics))
+            .app_data(web::Data::new(oidc_config))
+            .app_data(web::Data::new(keyset))
+            .app_data(web::Data::new(false)) // stateless_validation
+            .app_data(web::Data::new(config))
+            .app_data(web::Data::new(agent_config(
+                true,
+                Some(TRUST_DOMAIN),
+                false,
+            )))
+            .service(web::scope("/oauth").route(
+                "/introspect",
+                web::post().to(oauth2_actix::handlers::token::introspect),
+            ))
+            .service(web::scope("/.well-known").route(
+                "/jwks.json",
+                web::get().to(oauth2_actix::handlers::wellknown::jwks),
+            )),
+    )
+    .await;
+
+    // An active transaction token (HS256, the server secret).
+    let now = chrono::Utc::now().timestamp();
+    let token = forge_txn(json!({
+        "iss": ISSUER,
+        "iat": now,
+        "exp": now + 300,
+        "aud": TRUST_DOMAIN,
+        "txn": uuid::Uuid::new_v4().to_string(),
+        "sub": "alice",
+        "scope": "read",
+        "req_wl": "wl_happy",
+    }));
+
+    // Authenticated (private_key_jwt) caller requesting the JWT form.
+    let client_assertion = assertion("wl_happy");
+    let body = form(&[
+        ("token", token.as_str()),
+        ("client_id", "wl_happy"),
+        ("client_assertion_type", ASSERTION_TYPE),
+        ("client_assertion", client_assertion.as_str()),
+    ]);
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header(("Host", HOST))
+            .insert_header(("Accept", "application/token-introspection+jwt"))
+            .insert_header(("Content-Type", "application/x-www-form-urlencoded"))
+            .set_payload(body)
+            .to_request(),
+    )
+    .await;
+
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.contains("application/token-introspection+jwt"),
+        "txn JWT introspection must be signed JWT, got {ct}"
+    );
+    // The body is a compact JWS, not a JSON object.
+    let jwt = String::from_utf8(test::read_body(resp).await.to_vec()).expect("utf8");
+    assert_eq!(
+        jwt.split('.').count(),
+        3,
+        "expected a compact JWS, got a JSON body"
+    );
+    let header = jsonwebtoken::decode_header(&jwt).expect("JWT header");
+    assert_eq!(header.alg, jsonwebtoken::Algorithm::RS256);
+    assert_eq!(header.typ.as_deref(), Some("token-introspection+jwt"));
+    assert_eq!(header.kid.as_deref(), Some("txn-rs256"));
+
+    // Decode with the published key to confirm the signature and the interior
+    // `token_introspection` claim (active, aud = trust domain, not a client id).
+    let public_key = rsa::PublicKey::from(&private);
+    let public_pem = public_key
+        .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
+        .expect("public pem");
+    let decoding_key =
+        jsonwebtoken::DecodingKey::from_rsa_pem(public_pem.as_bytes()).expect("decoding key");
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.validate_aud = false;
+    validation.validate_exp = false;
+    validation.set_issuer(&[ISSUER]);
+    // RFC 9701 §4: the introspection JWT payload is iss, aud, iat and
+    // token_introspection — `exp` is not required.
+    validation.set_required_spec_claims(&["iat"]);
+    let decoded = jsonwebtoken::decode::<serde_json::Value>(&jwt, &decoding_key, &validation)
+        .expect("JWT must verify");
+    let ti = &decoded.claims["token_introspection"];
+    assert_eq!(ti["active"], json!(true), "claims: {decoded:?}");
+    assert_eq!(ti["aud"], json!(TRUST_DOMAIN), "claims: {decoded:?}");
+    assert_eq!(ti["sub"], json!("alice"), "claims: {decoded:?}");
 }
 
 /// With the feature off the txn branch is not taken at all, so the token

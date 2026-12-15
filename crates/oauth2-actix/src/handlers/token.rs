@@ -79,10 +79,19 @@ fn accepts_jwt_introspection(req: &HttpRequest) -> bool {
         return false;
     };
 
-    // Default weights when a specific media type is not mentioned: `*/*`
-    // matches everything at its stated (or default 1.0) quality.
-    let mut jwt_q: Option<f32> = None;
-    let mut json_q: Option<f32> = None;
+    // Three-way state per representation: explicitly named (with a weight),
+    // explicitly forbidden (`q=0`), or absent (falls back to `*/*`). The
+    // forbidden state is *sticky*: an explicit `q=0` must not be overridden by
+    // a later `*/*` range (RFC 9110 §12.5.1 — 0 means "not acceptable").
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Absent,
+        Forbidden,
+        Weight(f32),
+    }
+
+    let mut jwt_state = State::Absent;
+    let mut json_state = State::Absent;
     let mut any_q: Option<f32> = None;
 
     for range in header.split(',') {
@@ -90,19 +99,33 @@ fn accepts_jwt_introspection(req: &HttpRequest) -> bool {
         let media_type = parts.next().unwrap_or("").trim();
         let q = media_range_q(parts);
         if media_type.eq_ignore_ascii_case(INTROSPECTION_JWT_MEDIA_TYPE) {
-            jwt_q = q.or(jwt_q);
+            jwt_state = match q {
+                None => State::Forbidden,
+                Some(w) => State::Weight(w),
+            };
         } else if media_type.eq_ignore_ascii_case(JSON_MEDIA_TYPE) {
-            json_q = q.or(json_q);
+            json_state = match q {
+                None => State::Forbidden,
+                Some(w) => State::Weight(w),
+            };
         } else if media_type == "*/*" {
             any_q = q.or(any_q);
         }
     }
 
-    // Resolve the effective quality for each representation. A `*/*` range
-    // matches both unless the specific type was named with q=0 (already a
-    // `None` above, which is sticky via `.or`).
-    let jwt_q = jwt_q.or(any_q);
-    let json_q = json_q.or(any_q);
+    // Resolve the effective quality of each representation. An explicit range
+    // wins over `*/*`; a forbidden (`q=0`) range stays forbidden rather than
+    // being replaced by the `*/*` weight.
+    let jwt_q = match jwt_state {
+        State::Weight(w) => Some(w),
+        State::Forbidden => None, // sticky: not overridden by */*
+        State::Absent => any_q,
+    };
+    let json_q = match json_state {
+        State::Weight(w) => Some(w),
+        State::Forbidden => None, // sticky: not overridden by */*
+        State::Absent => any_q,
+    };
 
     match (jwt_q, json_q) {
         // JWT named and JSON not named (or vice versa): the named one wins if
@@ -484,6 +507,23 @@ pub async fn introspect(
     // RFC 7662 refusal (401 `invalid_client`), which token-lifecycle pins.
     let accepts_jwt = accepts_jwt_introspection(&req);
 
+    // RFC 9701 §8.2: once the endpoint can issue the signed JWT form (i.e. a
+    // current RS256 key is present), *every* request to the token-introspection
+    // endpoint must be authenticated — not only those whose `Accept` header
+    // selects the JWT form. Otherwise an anonymous caller could still receive
+    // an unsigned JSON `active:true` from the very endpoint that discovery
+    // advertises as RFC 9701-compliant (it lists RS256 under
+    // `introspection_signing_alg_values_supported`). This mirrors
+    // `handlers::wellknown`'s `introspection_auth_methods`, which already omits
+    // `none` whenever a signing key is present.
+    let rfc9701_signing_active = match keyset.as_ref() {
+        Some(ks) => {
+            let guard = ks.read().await;
+            guard.current_for_alg(KeyAlgorithm::RS256).is_some()
+        }
+        None => false,
+    };
+
     let caller = match authenticate_client(
         &req,
         form.client_id.as_deref(),
@@ -496,11 +536,12 @@ pub async fn introspect(
             .as_ref()
             .map(|c| c.issuer.as_str())
             .unwrap_or("http://localhost"),
-        // RFC 9701 §5: authentication is REQUIRED for the JWT form even when
-        // `public_introspection` allows anonymous JSON introspection — an
-        // unauthenticated caller must never receive a signed (and credibly
-        // verifiable) introspection result.
-        !public_introspection || accepts_jwt,
+        // Authentication is required whenever RFC 9701 is active (a signing
+        // key is present), when `public_introspection` is off, or when the
+        // caller explicitly requests the JWT form. Only the legacy anonymous
+        // JSON mode (public_introspection on AND no signing key) stays
+        // unauthenticated.
+        !public_introspection || accepts_jwt || rfc9701_signing_active,
         false,
     )
     .await
@@ -510,12 +551,15 @@ pub async fn introspect(
             if err.error == "invalid_client" {
                 metrics.oauth_failed_authentications.inc();
             }
-            // RFC 9701 §5: an unauthenticated caller requesting the JWT form is
-            // refused with 400, not 401 (which stays for the plain JSON form
-            // and for wrong credentials).
-            if accepts_jwt && caller_err_is_missing_auth(&err) {
+            // RFC 9701 §5/§8.2: an unauthenticated caller is refused with 400,
+            // not 401 (which stays for wrong credentials), both when the caller
+            // explicitly requested the JWT form and whenever the endpoint is
+            // advertising RFC 9701 (a signing key is present) — in that state
+            // *every* request must be authenticated, so an anonymous JSON call
+            // is refused the same way.
+            if (accepts_jwt || rfc9701_signing_active) && caller_err_is_missing_auth(&err) {
                 return Err(OAuth2Error::invalid_request(
-                    "RFC 9701: the caller of a JWT introspection request must be authenticated",
+                    "RFC 9701: every caller of this token-introspection endpoint must be authenticated",
                 ));
             }
             return Err(err);
@@ -552,33 +596,15 @@ pub async fn introspect(
             &oidc.issuer,
         ) {
             Ok(claims) => {
-                // RFC 9701 §3/§5: a signed `active:true` result must only go to
-                // a caller in the token's audience. The transaction token's
-                // audience is its `aud` claim. An authenticated caller outside
-                // that audience receives the inactive form instead (mirrors the
-                // storage-backed path below).
-                if let Some(caller) = caller.as_ref() {
-                    let authorized = caller_is_authorized_for_introspection(
-                        &caller.client_id,
-                        &caller.client_id,
-                        std::slice::from_ref(&claims.aud),
-                        accepts_jwt,
-                    );
-                    if !authorized {
-                        tracing::warn!(
-                            caller_client_id = %caller.client_id,
-                            "Authenticated caller is not in the transaction token audience; returning inactive"
-                        );
-                        return build_introspection_response(
-                            &inactive_introspection(),
-                            accepts_jwt,
-                            Some(caller.client_id.as_str()),
-                            keyset.as_ref().map(|d| d.get_ref()),
-                            oidc_config.as_ref().map(|d| d.get_ref()),
-                        )
-                        .await;
-                    }
-                }
+                // A transaction token's `aud` is the configured trust domain (a
+                // URI that groups all the workloads in the call chain), never a
+                // single client identifier — so RFC 9701 §3/§5's "caller is the
+                // token audience" membership check does not apply here. The
+                // token's own signature is the whole of its authentication
+                // (`verify_txn_token`), and any authenticated caller inside the
+                // trust domain is authorized to see the result. Callers who did
+                // not authenticate still only receive the PII-scrubbed form,
+                // gated by `is_authenticated_caller` below.
 
                 IntrospectionResponse {
                     active: true,
