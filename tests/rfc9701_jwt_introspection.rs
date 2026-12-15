@@ -46,16 +46,30 @@ fn basic_auth(client_id: &str, secret: &str) -> String {
     format!("Basic {}", STANDARD.encode(format!("{client_id}:{secret}")))
 }
 
-/// Fetch the published JWKS document from the running test app.
+/// Fetch the published JWKS document by first resolving it through the AS
+/// discovery document (RFC 8414 §3): GET the `openid-configuration` /
+/// `oauth-authorization-server` metadata, read `jwks_uri`, then GET that URI.
+/// This exercises the discovery step a recipient performs rather than
+/// hard-coding the JWKS path.
 macro_rules! fetch_jwks {
     ($app:expr) => {{
-        let resp = test::call_service(
+        let meta = test::call_service(
             &$app,
             test::TestRequest::get()
-                .uri("/.well-known/jwks.json")
+                .uri("/.well-known/oauth-authorization-server")
                 .to_request(),
         )
         .await;
+        assert_eq!(meta.status(), 200, "discovery endpoint must return 200");
+        let meta_body: serde_json::Value = test::read_body_json(meta).await;
+        let jwks_uri = meta_body["jwks_uri"]
+            .as_str()
+            .expect("discovery document must advertise jwks_uri")
+            .to_string();
+        // `jwks_uri` is an absolute URL; the inline test app only serves paths,
+        // so strip the scheme+authority and request the path.
+        let path = jwks_uri.strip_prefix(ISSUER).unwrap_or(&jwks_uri);
+        let resp = test::call_service(&$app, test::TestRequest::get().uri(path).to_request()).await;
         assert_eq!(resp.status(), 200, "jwks endpoint must return 200");
         let jwks: serde_json::Value = test::read_body_json(resp).await;
         jwks
@@ -112,6 +126,13 @@ struct Ctx {
 }
 
 async fn setup(clients: Vec<Client>) -> Ctx {
+    setup_with_opaque(clients, false).await
+}
+
+/// Build the shared context; `opaque` makes the token actor issue opaque
+/// (non-JWT) access tokens, so introspection has no `aud` claim to decode and
+/// must fall back to the persisted resource indicators (RFC 8707).
+async fn setup_with_opaque(clients: Vec<Client>, opaque: bool) -> Ctx {
     let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
         .await
         .expect("create storage");
@@ -127,6 +148,7 @@ async fn setup(clients: Vec<Client>) -> Ctx {
         jwt_secret.clone(),
         ISSUER.to_string(),
     )
+    .with_access_tokens_opaque(opaque)
     .start();
     let token_pool = TokenActorPool::new(vec![token_actor]);
     let client_actor = oauth2_actix::actors::ClientActor::new(storage.clone()).start();
@@ -717,4 +739,180 @@ async fn jwt_request_without_key_returns_406() {
     .await;
 
     assert_eq!(resp.status(), 406);
+}
+
+/// RFC 9110 §12.5.1 relative preference: when the caller rates JSON higher
+/// than the JWT form, the JSON form must win — not merely "any positive JWT
+/// weight". `application/json;q=1, application/token-introspection+jwt;q=0.1`
+/// must yield JSON.
+#[actix_web::test]
+async fn accept_relative_preference_prefers_json() {
+    let client = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let ctx = setup(vec![client]).await;
+    let at = issue_token(&ctx, "client-cc").await;
+    let app = introspect_app!(ctx);
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((
+                ACCEPT,
+                "application/json;q=1, application/token-introspection+jwt;q=0.1",
+            ))
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ct.contains("application/json"),
+        "JSON preferred by q must win, got {ct}"
+    );
+}
+
+/// Finding 2 regression (opaque resource-bound token): the inner `aud` of the
+/// signed introspection JWT must equal the resource URI that the caller was
+/// authorized against — never fall back to the issuing `client_id`. An opaque
+/// token has no JWT `aud` claim to decode, so the resolved audience must come
+/// from the persisted resource indicators instead.
+#[actix_web::test]
+async fn opaque_resource_bound_token_inner_aud_is_resource_uri() {
+    let owner = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let rs = Client::new(
+        "https://resource.example.com/api/v2".to_string(),
+        "test-only-rs-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "rs".to_string(),
+    );
+    let ctx = setup_with_opaque(vec![owner, rs], true).await;
+    let at = issue_token_for_resources(
+        &ctx,
+        "client-cc",
+        vec!["https://resource.example.com/api/v2".to_string()],
+    )
+    .await;
+    let app = introspect_app!(ctx);
+
+    // The resource server is the audience; it must see active:true with the
+    // inner `aud` equal to its own resource URI (not client-cc).
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((ACCEPT, "application/token-introspection+jwt"))
+            .set_form([
+                ("client_id", "https://resource.example.com/api/v2"),
+                ("client_secret", "test-only-rs-secret"),
+                ("token", at.as_str()),
+            ])
+            .to_request(),
+    )
+    .await;
+
+    assert_eq!(resp.status(), 200);
+    let jwt = std::str::from_utf8(&test::read_body(resp).await)
+        .expect("utf8")
+        .to_string();
+    let jwks = fetch_jwks!(app);
+    let claims = verify_via_jwks(&jwks, &jwt, "https://resource.example.com/api/v2");
+    let ti = &claims["token_introspection"];
+    assert_eq!(ti["active"], serde_json::json!(true));
+    assert_eq!(
+        ti["aud"],
+        serde_json::json!("https://resource.example.com/api/v2"),
+        "inner aud must be the resource URI, not the issuing client_id"
+    );
+}
+
+/// Finding 3 regression (public mode + Accept independence): with
+/// `public_introspection` on, an anonymous caller requesting the signed JWT form
+/// is still refused with 400 (RFC 9701 §5 — a signed active result must never go
+/// to an unauthenticated caller), while the same anonymous caller requesting the
+/// plain JSON form still gets the legacy PII-scrubbed 200 (RFC 7662). The auth
+/// requirement is fixed by the response form, not negotiated per `Accept`.
+#[actix_web::test]
+async fn public_mode_anonymous_jwt_400_json_200() {
+    let client = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let ctx = setup(vec![client]).await;
+    let at = issue_token(&ctx, "client-cc").await;
+
+    let mut config = oauth2_config::Config::default();
+    config.jwt.public_introspection = true;
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(ctx.token_pool.clone()))
+            .app_data(web::Data::new(ctx.client_actor.clone()))
+            .app_data(web::Data::new(ctx.auth_actor.clone()))
+            .app_data(web::Data::new(ctx.jwt_secret.clone()))
+            .app_data(web::Data::new(ctx.metrics.clone()))
+            .app_data(web::Data::new(ctx.oidc_config.clone()))
+            .app_data(web::Data::new(ctx.keyset.clone()))
+            .app_data(web::Data::new(false)) // stateless
+            .app_data(web::Data::new(config)) // public_introspection = true
+            .service(web::scope("/oauth").route(
+                "/introspect",
+                web::post().to(oauth2_actix::handlers::token::introspect),
+            )),
+    )
+    .await;
+
+    // Anonymous JWT request → 400 (authentication is still required).
+    let jwt_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((ACCEPT, "application/token-introspection+jwt"))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(jwt_resp.status(), 400);
+
+    // Anonymous JSON request → 200 (legacy PII-scrubbed anonymous introspection).
+    let json_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(json_resp.status(), 200);
+    let body: serde_json::Value = test::read_body_json(json_resp).await;
+    assert_eq!(body["active"], serde_json::json!(true));
 }

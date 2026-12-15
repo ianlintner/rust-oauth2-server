@@ -34,15 +34,42 @@ fn no_store_headers(mut response: HttpResponse) -> HttpResponse {
 /// RFC 9701 §4 media type carried by JWT-form introspection responses.
 const INTROSPECTION_JWT_MEDIA_TYPE: &str = "application/token-introspection+jwt";
 
+/// Parse a media range's quality weight (`;q=` parameter, default 1.0).
+/// Returns `None` when a `q=0` (explicitly unacceptable) is present.
+fn media_range_q(params: std::str::Split<'_, char>) -> Option<f32> {
+    let mut q = 1.0_f32;
+    for param in params {
+        let param = param.trim();
+        if let Some(value) = param
+            .strip_prefix("q=")
+            .or_else(|| param.strip_prefix("Q="))
+        {
+            let parsed = value.trim().parse::<f32>().unwrap_or(1.0);
+            if parsed <= 0.0 {
+                return None;
+            }
+            q = parsed;
+        }
+    }
+    Some(q)
+}
+
 /// Whether the caller explicitly prefers the JWT introspection form.
 ///
 /// RFC 9110 §12.5.1: `Accept` is a comma-separated list of media ranges, each
 /// optionally qualified with `;q=<weight>` (0 = unacceptable). This negotiates
 /// the `application/token-introspection+jwt` media type *by parsed media range
-/// and quality value*, rather than a case-sensitive substring search — so
-/// `q=0` refuses the JWT form and a different casing still accepts it (media
-/// type comparison is case-insensitive per RFC 9110 §8.3.1).
+/// and relative quality value*, rather than a case-sensitive substring search.
+///
+/// The JWT form is selected only when it is the *preferred* supported
+/// representation: the `application/token-introspection+jwt` range must carry
+/// a weight strictly greater than the `application/json` range. This honours
+/// `application/json;q=1, application/token-introspection+jwt;q=0.1` → JSON,
+/// and `q=0` on the JWT range → JSON, while a different casing still matches
+/// (media-type comparison is case-insensitive per RFC 9110 §8.3.1).
 fn accepts_jwt_introspection(req: &HttpRequest) -> bool {
+    const JSON_MEDIA_TYPE: &str = "application/json";
+
     let Some(header) = req
         .headers()
         .get(actix_web::http::header::ACCEPT)
@@ -52,26 +79,39 @@ fn accepts_jwt_introspection(req: &HttpRequest) -> bool {
         return false;
     };
 
-    header.split(',').any(|range| {
+    // Default weights when a specific media type is not mentioned: `*/*`
+    // matches everything at its stated (or default 1.0) quality.
+    let mut jwt_q: Option<f32> = None;
+    let mut json_q: Option<f32> = None;
+    let mut any_q: Option<f32> = None;
+
+    for range in header.split(',') {
         let mut parts = range.split(';');
-        // `unwrap_or("")` is unreachable: split always yields one element.
         let media_type = parts.next().unwrap_or("").trim();
-        if !media_type.eq_ignore_ascii_case(INTROSPECTION_JWT_MEDIA_TYPE) {
-            return false;
+        let q = media_range_q(parts);
+        if media_type.eq_ignore_ascii_case(INTROSPECTION_JWT_MEDIA_TYPE) {
+            jwt_q = q.or(jwt_q);
+        } else if media_type.eq_ignore_ascii_case(JSON_MEDIA_TYPE) {
+            json_q = q.or(json_q);
+        } else if media_type == "*/*" {
+            any_q = q.or(any_q);
         }
-        // Default quality is 1; an explicit q=0 makes the range unacceptable.
-        for param in parts {
-            let param = param.trim();
-            if let Some(value) = param
-                .strip_prefix("q=")
-                .or_else(|| param.strip_prefix("Q="))
-            {
-                let q = value.trim().parse::<f32>().unwrap_or(1.0);
-                return q > 0.0;
-            }
-        }
-        true
-    })
+    }
+
+    // Resolve the effective quality for each representation. A `*/*` range
+    // matches both unless the specific type was named with q=0 (already a
+    // `None` above, which is sticky via `.or`).
+    let jwt_q = jwt_q.or(any_q);
+    let json_q = json_q.or(any_q);
+
+    match (jwt_q, json_q) {
+        // JWT named and JSON not named (or vice versa): the named one wins if
+        // acceptable; otherwise fall back to the unnamed (still-defaulted) one.
+        (Some(j), None) => j > 0.0,
+        (None, Some(_)) => false,
+        (None, None) => false,
+        (Some(j), Some(x)) => j > x,
+    }
 }
 
 /// Whether the presented token carries the transaction-token JOSE `typ`.
@@ -120,6 +160,45 @@ fn caller_err_is_missing_auth(err: &OAuth2Error) -> bool {
             .error_description
             .as_deref()
             .is_some_and(|d| d.contains("Missing client authentication"))
+}
+
+/// Resolve the effective audience of an introspected token, used both to
+/// *authorize* the caller (RFC 9701 §3/§5: only the token audience may receive
+/// a signed `active:true`) and to *serialize* the `aud` claim of the
+/// introspection response. Both must agree, or an opaque resource-bound token
+/// would be authorized against its resource URI while being serialized under
+/// its `client_id`.
+///
+/// Priority: the token's JWT `aud` claim (RFC 8707 redirects it to resource
+/// URIs when resource indicators were used), then its persisted `resources()`
+/// (opaque tokens carry no JWT claims), then its `client_id`.
+fn resolved_introspection_audience(
+    claims: Option<&Claims>,
+    resources: &[String],
+    client_id: &str,
+) -> Vec<String> {
+    claims
+        .map(|c| c.aud.clone())
+        .filter(|a| !a.is_empty())
+        .or_else(|| (!resources.is_empty()).then(|| resources.to_vec()))
+        .unwrap_or_else(|| vec![client_id.to_string()])
+}
+
+/// Whether an authenticated caller is authorized to receive a signed
+/// `active:true` introspection JWT for the token: its `client_id` must appear
+/// in the token's resolved audience (RFC 9701 §3/§5). The plain JSON form
+/// (RFC 7662 §2.1) keeps the existing client-ownership check instead.
+fn caller_is_authorized_for_introspection(
+    caller_client_id: &str,
+    token_client_id: &str,
+    audience: &[String],
+    accepts_jwt: bool,
+) -> bool {
+    if accepts_jwt {
+        audience.iter().any(|a| a == caller_client_id)
+    } else {
+        caller_client_id == token_client_id
+    }
 }
 
 /// Authenticate the caller of the introspection or revocation endpoint using
@@ -466,14 +545,42 @@ pub async fn introspect(
         // names it) is withheld from callers who did not authenticate. The
         // non-PII lifecycle and transaction fields are always returned.
         let is_authenticated_caller = caller.is_some();
-        return Ok(
-            match verify_txn_token(
-                &form.token,
-                snapshot.as_ref(),
-                &oidc.jwt_secret,
-                &oidc.issuer,
-            ) {
-                Ok(claims) => no_store_headers(HttpResponse::Ok().json(IntrospectionResponse {
+        let response = match verify_txn_token(
+            &form.token,
+            snapshot.as_ref(),
+            &oidc.jwt_secret,
+            &oidc.issuer,
+        ) {
+            Ok(claims) => {
+                // RFC 9701 §3/§5: a signed `active:true` result must only go to
+                // a caller in the token's audience. The transaction token's
+                // audience is its `aud` claim. An authenticated caller outside
+                // that audience receives the inactive form instead (mirrors the
+                // storage-backed path below).
+                if let Some(caller) = caller.as_ref() {
+                    let authorized = caller_is_authorized_for_introspection(
+                        &caller.client_id,
+                        &caller.client_id,
+                        std::slice::from_ref(&claims.aud),
+                        accepts_jwt,
+                    );
+                    if !authorized {
+                        tracing::warn!(
+                            caller_client_id = %caller.client_id,
+                            "Authenticated caller is not in the transaction token audience; returning inactive"
+                        );
+                        return build_introspection_response(
+                            &inactive_introspection(),
+                            accepts_jwt,
+                            Some(caller.client_id.as_str()),
+                            keyset.as_ref().map(|d| d.get_ref()),
+                            oidc_config.as_ref().map(|d| d.get_ref()),
+                        )
+                        .await;
+                    }
+                }
+
+                IntrospectionResponse {
                     active: true,
                     scope: Some(claims.scope),
                     client_id: None,
@@ -493,19 +600,22 @@ pub async fn introspect(
                     txn: Some(claims.txn),
                     purp: claims.purp,
                     req_wl: Some(claims.req_wl),
-                })),
-                Err(_) => {
-                    return build_introspection_response(
-                        &inactive_introspection(),
-                        accepts_jwt,
-                        caller.as_ref().map(|c| c.client_id.as_str()),
-                        keyset.as_ref().map(|d| d.get_ref()),
-                        oidc_config.as_ref().map(|d| d.get_ref()),
-                    )
-                    .await
                 }
-            },
-        );
+            }
+            Err(_) => inactive_introspection(),
+        };
+
+        // Both outcomes go through the negotiated response builder so a
+        // `Accept: application/token-introspection+jwt` request receives a
+        // signed JWT (RFC 9701) rather than an unsigned JSON body.
+        return build_introspection_response(
+            &response,
+            accepts_jwt,
+            caller.as_ref().map(|c| c.client_id.as_str()),
+            keyset.as_ref().map(|d| d.get_ref()),
+            oidc_config.as_ref().map(|d| d.get_ref()),
+        )
+        .await;
     }
 
     let token_prefix = form.token.chars().take(20).collect::<String>();
@@ -564,21 +674,21 @@ pub async fn introspect(
             //    authorization"; the existing client-ownership check (the caller
             //    must be the token's issuer) is retained so Phase-7 JSON
             //    introspection behaviour is unchanged.
+            //
+            // The resolved audience is computed once and reused by both the
+            // authorization check and the `aud` serialization below, so they
+            // cannot diverge (e.g. authorizing an opaque resource-bound token
+            // against its resource URI while serializing `client_id`).
+            let resources = token.resources();
+            let resolved_audience =
+                resolved_introspection_audience(claims.as_ref(), &resources, &token.client_id);
             if let Some(caller) = caller.as_ref() {
-                let authorized = if accepts_jwt {
-                    let audience = claims
-                        .as_ref()
-                        .map(|c| c.aud.clone())
-                        .filter(|a| !a.is_empty())
-                        .or_else(|| {
-                            let resources = token.resources();
-                            (!resources.is_empty()).then_some(resources)
-                        })
-                        .unwrap_or_else(|| vec![token.client_id.clone()]);
-                    audience.iter().any(|a| a == &caller.client_id)
-                } else {
-                    token.client_id == caller.client_id
-                };
+                let authorized = caller_is_authorized_for_introspection(
+                    &caller.client_id,
+                    &token.client_id,
+                    &resolved_audience,
+                    accepts_jwt,
+                );
 
                 if !authorized {
                     if accepts_jwt {
@@ -750,10 +860,7 @@ pub async fn introspect(
                 } else {
                     None
                 },
-                aud: claims
-                    .as_ref()
-                    .map(|c| c.aud.clone())
-                    .or_else(|| Some(vec![client_id])),
+                aud: Some(resolved_audience.clone()),
                 jti: claims
                     .as_ref()
                     .map(|c| c.jti.clone())
