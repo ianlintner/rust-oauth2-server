@@ -47,11 +47,14 @@ pub async fn openid_configuration(
         .unwrap_or(false);
     let agent = agent.as_deref().cloned().unwrap_or_default();
 
-    // RFC 8725 §3.2: never advertise HMAC or `none` as a signing algorithm.
-    // HS256 id_tokens are still accepted when explicitly configured (legacy
-    // compatibility), but RS256 remains the advertised asymmetric algorithm
-    // required by RFC 9068 §2.1 regardless of the configured signing alg.
-    let id_token_algs = ["RS256"];
+    // RFC 8725 §3.1: advertise only the algorithm actually used to sign ID
+    // tokens. HMAC is listed only when explicitly configured (backwards
+    // compatibility); the default and conformance paths use RS256.
+    let id_token_algs = if oidc.id_token_alg.eq_ignore_ascii_case("RS256") {
+        ["RS256"]
+    } else {
+        ["HS256"]
+    };
 
     // RFC 9701 §7 (SHOULD): advertise the algorithms the AS can use to sign
     // introspection-JWT responses. The endpoint signs only with the current

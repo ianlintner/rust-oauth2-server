@@ -1089,25 +1089,42 @@ pub async fn run() -> std::io::Result<()> {
 
     // Optional: RS256 id_token signing (recommended for OIDC clients like oauth2-proxy).
     // We accept the PEM either as a literal with newlines, or with \n escapes.
-    let id_token_private_key_pem = std::env::var("OAUTH2_ID_TOKEN_PRIVATE_KEY_PEM")
+    // In conformance mode the seed generates an RS256 signing key and
+    // publishes it in JWKS. Reuse that key for ID tokens so discovery can
+    // advertise RS256 truthfully without requiring a configured PEM. An
+    // explicit OAUTH2_ID_TOKEN_ALG override (including HS256) always wins.
+    let mut id_token_private_key_pem = std::env::var("OAUTH2_ID_TOKEN_PRIVATE_KEY_PEM")
         .ok()
         .map(|s| s.replace("\\n", "\n"))
         .filter(|s| !s.trim().is_empty());
-    let id_token_kid = std::env::var("OAUTH2_ID_TOKEN_KID")
+    let mut id_token_kid = std::env::var("OAUTH2_ID_TOKEN_KID")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let id_token_alg = std::env::var("OAUTH2_ID_TOKEN_ALG")
+    let explicit_id_token_alg = std::env::var("OAUTH2_ID_TOKEN_ALG")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if id_token_private_key_pem.is_some() {
-                "RS256".to_string()
-            } else {
-                "HS256".to_string()
+        .filter(|s| !s.is_empty());
+    if explicit_id_token_alg.is_none() {
+        if let Some(applied) = &conformance_applied {
+            if let Some(key) = applied
+                .signing_keys
+                .iter()
+                .find(|k| k.algorithm == KeyAlgorithm::RS256 && k.is_current && k.is_active())
+            {
+                id_token_private_key_pem =
+                    Some(String::from_utf8_lossy(&key.key_material).into_owned());
+                id_token_kid = Some(key.kid.clone());
             }
-        });
+        }
+    }
+    let id_token_alg = explicit_id_token_alg.unwrap_or_else(|| {
+        if id_token_private_key_pem.is_some() {
+            "RS256".to_string()
+        } else {
+            "HS256".to_string()
+        }
+    });
     let oidc_config = oauth2_actix::handlers::wellknown::OidcConfig {
         issuer: issuer.clone(),
         jwt_secret: jwt_secret.clone(),

@@ -207,6 +207,13 @@ async fn conformance_mode_serves_seeded_flow_end_to_end() {
         .await
         .unwrap();
     assert_eq!(disco["issuer"], base);
+    // RFC 8725 §3.1: the conformance seed provides an RS256 key, so discovery
+    // must advertise RS256 (never HMAC) and ID tokens must really be signed
+    // with that key — not merely claim an algorithm the server cannot use.
+    assert_eq!(
+        disco["id_token_signing_alg_values_supported"],
+        serde_json::json!(["RS256"])
+    );
     let jwks: serde_json::Value = http()
         .get(format!("{base}/.well-known/jwks.json"))
         .send()
@@ -277,6 +284,13 @@ async fn conformance_mode_serves_seeded_flow_end_to_end() {
     .unwrap();
     assert_eq!(token.status(), 200);
     assert_eq!(token.headers()["cache-control"], "no-store");
+    let token_body: serde_json::Value = token.json().await.unwrap();
+    let id_token = token_body["id_token"]
+        .as_str()
+        .expect("openid token response must carry an id_token");
+    let header = jsonwebtoken::decode_header(id_token).unwrap();
+    assert_eq!(header.alg, jsonwebtoken::Algorithm::RS256);
+    assert_eq!(header.kid.as_deref(), Some("conf-rs256"));
 
     // The seed replaces the default admin/changeme account: in conformance
     // mode only seeded identities exist, so admin/changeme must be rejected.

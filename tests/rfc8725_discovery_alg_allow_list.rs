@@ -49,45 +49,56 @@ async fn metadata(id_token_alg: &str) -> serde_json::Value {
     actix_test::read_body_json(resp).await
 }
 
-fn assert_no_weak_algs(body: &serde_json::Value, member: &str) {
+fn assert_no_weak_algs(body: &serde_json::Value, member: &str, allow_hs256: bool) {
     let algs = body[member]
         .as_array()
         .unwrap_or_else(|| panic!("{member} must be an array"));
     for alg in algs {
         let alg = alg.as_str().expect("algorithm must be a string");
         assert!(
-            !matches!(alg, "none" | "HS256" | "HS384" | "HS512"),
-            "{member} must not advertise {alg} (RFC 8725 §3.2)"
+            !matches!(alg, "none" | "HS384" | "HS512"),
+            "{member} must not advertise {alg} (RFC 8725 §3.1)"
+        );
+        assert!(
+            allow_hs256 || alg != "HS256",
+            "{member} must not advertise HS256 (RFC 8725 §3.1)"
         );
     }
 }
 
 #[actix_web::test]
 async fn discovery_alg_allow_list_excludes_none_and_hmac() {
-    for id_token_alg in ["HS256", "RS256"] {
+    for id_token_alg in ["RS256", "HS256"] {
         let body = metadata(id_token_alg).await;
         for member in [
             "id_token_signing_alg_values_supported",
             "request_object_signing_alg_values_supported",
             "dpop_signing_alg_values_supported",
         ] {
-            assert_no_weak_algs(&body, member);
+            let allow_hs256 =
+                member == "id_token_signing_alg_values_supported" && id_token_alg == "HS256";
+            assert_no_weak_algs(&body, member, allow_hs256);
         }
     }
 }
 
 #[actix_web::test]
-async fn discovery_still_advertises_an_asymmetric_id_token_alg() {
-    for id_token_alg in ["HS256", "RS256"] {
-        let body = metadata(id_token_alg).await;
-        let algs = body["id_token_signing_alg_values_supported"]
-            .as_array()
-            .expect("id_token_signing_alg_values_supported must be an array");
-        assert!(
-            algs.iter().any(|a| a.as_str() == Some("RS256")),
-            "RS256 must stay advertised (RFC 9068 §2.1)"
-        );
-    }
+async fn discovery_advertises_exactly_the_configured_id_token_alg() {
+    let body = metadata("RS256").await;
+    assert_eq!(
+        body["id_token_signing_alg_values_supported"],
+        serde_json::json!(["RS256"]),
+        "RS256 config must advertise RS256 only"
+    );
+
+    // Explicit HS256 is kept for backwards compatibility and is advertised
+    // truthfully: the handler signs with the shared secret in that mode.
+    let body = metadata("HS256").await;
+    assert_eq!(
+        body["id_token_signing_alg_values_supported"],
+        serde_json::json!(["HS256"]),
+        "explicit HS256 config must not claim an asymmetric signature"
+    );
 }
 
 /// Drive the admin rotation endpoint end to end and inspect the modulus of
