@@ -47,11 +47,11 @@ pub async fn openid_configuration(
         .unwrap_or(false);
     let agent = agent.as_deref().cloned().unwrap_or_default();
 
-    let id_token_algs = if oidc.id_token_alg.eq_ignore_ascii_case("RS256") {
-        ["RS256"]
-    } else {
-        ["HS256"]
-    };
+    // RFC 8725 §3.2: never advertise HMAC or `none` as a signing algorithm.
+    // HS256 id_tokens are still accepted when explicitly configured (legacy
+    // compatibility), but RS256 remains the advertised asymmetric algorithm
+    // required by RFC 9068 §2.1 regardless of the configured signing alg.
+    let id_token_algs = ["RS256"];
 
     // RFC 9701 §7 (SHOULD): advertise the algorithms the AS can use to sign
     // introspection-JWT responses. The endpoint signs only with the current
@@ -171,7 +171,9 @@ pub async fn openid_configuration(
         // RFC 9101: JWT-Secured Authorization Requests (JAR)
         "request_parameter_supported": true,
         "request_uri_parameter_supported": true,
-        "request_object_signing_alg_values_supported": ["RS256", "ES256", "HS256"],
+        // RFC 8725 §3.2: HS256 request objects are still verified for
+        // secret clients (legacy compatibility), but HMAC is not advertised.
+        "request_object_signing_alg_values_supported": ["RS256", "ES256"],
         // RFC 8707: Resource Indicators
         "resource_indicators_supported": true,
         "service_documentation": format!("{}/docs", base),

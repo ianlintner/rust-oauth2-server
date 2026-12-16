@@ -35,6 +35,10 @@ impl std::str::FromStr for Algorithm {
     }
 }
 
+/// Default RSA modulus size for newly generated signing keys (RFC 8725 §3.3
+/// local SHOULD policy). Verification still accepts existing 2048-bit keys.
+pub const DEFAULT_RSA_MODULUS_BITS: usize = 3072;
+
 /// A single JWT signing key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SigningKey {
