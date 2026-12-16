@@ -959,7 +959,7 @@ users:
 
     fn rejects(text: &str, needle: &str) {
         let err = Seed::parse(text).expect_err("seed must be rejected");
-        assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+        assert!(err.contains(needle), "seed rejection missing {needle:?}");
     }
 
     #[test]
@@ -1285,7 +1285,10 @@ users:
         ] {
             let err =
                 Seed::parse(&format!("{bad}{VALID}")).expect_err("must reject bad seed_version");
-            assert!(err.contains("seed_version"), "{err}");
+            assert!(
+                err.contains("seed_version"),
+                "expected seed_version rejection message"
+            );
         }
 
         // D-SEED-2: unknown top-level sections are ignored without failing.

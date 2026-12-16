@@ -784,9 +784,8 @@ async fn v2_mtls_listener_enforces_client_certs_and_advertises_capability() {
             .expect("openssl binary available");
         assert!(
             out.status.success(),
-            "openssl {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
+            "openssl exited with status {:?}",
+            out.status.code()
         );
     };
 
