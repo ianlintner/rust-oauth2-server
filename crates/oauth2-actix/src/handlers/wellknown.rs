@@ -323,7 +323,10 @@ pub async fn userinfo(
         Some(t) => t,
         None => {
             return Ok(HttpResponse::Unauthorized()
-                .insert_header(("WWW-Authenticate", "Bearer"))
+                .insert_header((
+                    "WWW-Authenticate",
+                    crate::security::bearer_challenge::bearer_challenge(&oidc.issuer, None),
+                ))
                 .json(
                     json!({"error": "invalid_token", "error_description": "Missing access token"}),
                 ));
@@ -355,7 +358,13 @@ pub async fn userinfo(
                     .filter(|s| !s.is_empty());
                 if presented_x5t != Some(expected_x5t.as_str()) {
                     return Ok(HttpResponse::Unauthorized()
-                        .insert_header(("WWW-Authenticate", "Bearer error=\"invalid_token\""))
+                        .insert_header((
+                            "WWW-Authenticate",
+                            crate::security::bearer_challenge::bearer_challenge(
+                                &oidc.issuer,
+                                Some("invalid_token"),
+                            ),
+                        ))
                         .json(json!({
                             "error": "invalid_token",
                             "error_description": "Client certificate thumbprint mismatch or missing"
@@ -365,7 +374,13 @@ pub async fn userinfo(
 
             let Some(subject) = token.user_id.clone() else {
                 return Ok(HttpResponse::Unauthorized()
-                    .insert_header(("WWW-Authenticate", "Bearer error=\"invalid_token\""))
+                    .insert_header((
+                        "WWW-Authenticate",
+                        crate::security::bearer_challenge::bearer_challenge(
+                            &oidc.issuer,
+                            Some("invalid_token"),
+                        ),
+                    ))
                     .json(json!({
                         "error": "invalid_token",
                         "error_description": "Access token does not represent an authenticated user"
@@ -401,7 +416,13 @@ pub async fn userinfo(
             Ok(HttpResponse::Ok().json(serde_json::Value::Object(response)))
         }
         Err(_) => Ok(HttpResponse::Unauthorized()
-            .insert_header(("WWW-Authenticate", "Bearer error=\"invalid_token\""))
+            .insert_header((
+                "WWW-Authenticate",
+                crate::security::bearer_challenge::bearer_challenge(
+                    &oidc.issuer,
+                    Some("invalid_token"),
+                ),
+            ))
             .json(json!({"error": "invalid_token", "error_description": "Invalid or expired access token"}))),
     }
 }

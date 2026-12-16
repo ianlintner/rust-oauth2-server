@@ -601,13 +601,35 @@ pub async fn dynamic_register(
 // RFC 7592 Client Configuration Endpoint (read / update / delete)
 // ---------------------------------------------------------------------------
 
+enum RegistrationAuthError {
+    Unauthorized(Box<HttpResponse>),
+    Other(OAuth2Error),
+}
+
+fn registration_unauthorized_response(
+    req: &HttpRequest,
+    error_param: Option<&str>,
+    err: OAuth2Error,
+) -> RegistrationAuthError {
+    let issuer = req
+        .app_data::<web::Data<OidcConfig>>()
+        .map(|oidc| oidc.issuer.as_str());
+    let challenge =
+        crate::security::bearer_challenge::bearer_challenge_optional(issuer, error_param);
+    RegistrationAuthError::Unauthorized(Box::new(
+        HttpResponse::Unauthorized()
+            .insert_header(("WWW-Authenticate", challenge))
+            .json(err),
+    ))
+}
+
 /// Extract and validate the `Bearer <registration_access_token>` from
 /// the request, returning the `Client` it belongs to.
 async fn authenticate_registration_token(
     req: &HttpRequest,
     client_id: &str,
     client_actor: &Addr<ClientActor>,
-) -> Result<oauth2_core::Client, OAuth2Error> {
+) -> Result<oauth2_core::Client, RegistrationAuthError> {
     let token = req
         .headers()
         .get("Authorization")
@@ -615,27 +637,53 @@ async fn authenticate_registration_token(
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| OAuth2Error::invalid_client("Missing registration_access_token"))?;
+        .ok_or_else(|| {
+            registration_unauthorized_response(
+                req,
+                None,
+                OAuth2Error::invalid_client("Missing registration_access_token"),
+            )
+        })?;
 
-    let client = client_actor
+    let client = match client_actor
         .send(GetClient {
             client_id: client_id.to_string(),
             span: tracing::Span::current(),
         })
         .await
-        .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))??;
+    {
+        Ok(Ok(client)) => client,
+        Ok(Err(err)) if err.error == "invalid_client" => {
+            return Err(registration_unauthorized_response(
+                req,
+                Some("invalid_token"),
+                err,
+            ));
+        }
+        Ok(Err(err)) => return Err(RegistrationAuthError::Other(err)),
+        Err(e) => {
+            return Err(RegistrationAuthError::Other(OAuth2Error::new(
+                "server_error",
+                Some(&e.to_string()),
+            )));
+        }
+    };
 
     if client.registration_access_token.is_empty() {
-        return Err(OAuth2Error::invalid_client(
-            "Client has no registration_access_token",
+        return Err(registration_unauthorized_response(
+            req,
+            Some("invalid_token"),
+            OAuth2Error::invalid_client("Client has no registration_access_token"),
         ));
     }
 
     // Constant-time comparison against the stored verifier; a legacy
     // plaintext value never matches.
     if !oauth2_core::at_rest::verify_bearer(token, &client.registration_access_token) {
-        return Err(OAuth2Error::invalid_client(
-            "Invalid registration_access_token",
+        return Err(registration_unauthorized_response(
+            req,
+            Some("invalid_token"),
+            OAuth2Error::invalid_client("Invalid registration_access_token"),
         ));
     }
 
@@ -650,7 +698,11 @@ pub async fn read_client_configuration(
     oidc_config: web::Data<OidcConfig>,
 ) -> Result<HttpResponse, OAuth2Error> {
     let client_id = path.into_inner();
-    let client = authenticate_registration_token(&req, &client_id, &client_actor).await?;
+    let client = match authenticate_registration_token(&req, &client_id, &client_actor).await {
+        Ok(c) => c,
+        Err(RegistrationAuthError::Unauthorized(resp)) => return Ok(*resp),
+        Err(RegistrationAuthError::Other(err)) => return Err(err),
+    };
 
     let mut resp = ClientRegistrationResponse::from_client(&client, &oidc_config.issuer);
     resp.registration_access_token = presented_registration_token(&req);
@@ -679,7 +731,11 @@ pub async fn update_client_configuration(
     jwks_cache: Option<web::Data<JwksCache>>,
 ) -> Result<HttpResponse, OAuth2Error> {
     let client_id = path.into_inner();
-    let mut client = authenticate_registration_token(&req, &client_id, &client_actor).await?;
+    let mut client = match authenticate_registration_token(&req, &client_id, &client_actor).await {
+        Ok(c) => c,
+        Err(RegistrationAuthError::Unauthorized(resp)) => return Ok(*resp),
+        Err(RegistrationAuthError::Other(err)) => return Err(err),
+    };
 
     // The registration access token authenticates the client, not an operator,
     // so this is a self-service path: attested-only metadata may arrive only
@@ -752,14 +808,20 @@ pub async fn update_client_configuration(
     }
     client.updated_at = chrono::Utc::now();
 
-    let updated = client_actor
-        .send(UpdateClient {
-            client,
-            new_client_secret: new_client_secret.clone(),
-            span: tracing::Span::current(),
-        })
-        .await
-        .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))??;
+    let updated = match resolve_update_client_result(
+        &req,
+        client_actor
+            .send(UpdateClient {
+                client,
+                new_client_secret: new_client_secret.clone(),
+                span: tracing::Span::current(),
+            })
+            .await,
+    ) {
+        Ok(updated) => updated,
+        Err(RegistrationAuthError::Unauthorized(resp)) => return Ok(*resp),
+        Err(RegistrationAuthError::Other(err)) => return Err(err),
+    };
 
     let mut resp = ClientRegistrationResponse::from_client(&updated, &oidc_config.issuer);
     // The stored record holds a verifier (protected at rest), not a usable
@@ -772,6 +834,25 @@ pub async fn update_client_configuration(
     Ok(HttpResponse::Ok().json(resp))
 }
 
+fn resolve_update_client_result(
+    req: &HttpRequest,
+    res: Result<Result<oauth2_core::Client, OAuth2Error>, actix::MailboxError>,
+) -> Result<oauth2_core::Client, RegistrationAuthError> {
+    match res {
+        Ok(Ok(updated)) => Ok(updated),
+        Ok(Err(err)) if err.error == "invalid_client" => Err(registration_unauthorized_response(
+            req,
+            Some("invalid_token"),
+            err,
+        )),
+        Ok(Err(err)) => Err(RegistrationAuthError::Other(err)),
+        Err(e) => Err(RegistrationAuthError::Other(OAuth2Error::new(
+            "server_error",
+            Some(&e.to_string()),
+        ))),
+    }
+}
+
 /// `DELETE /connect/register/{client_id}` — RFC 7592 §2.3 delete client.
 pub async fn delete_client_configuration(
     req: HttpRequest,
@@ -779,7 +860,11 @@ pub async fn delete_client_configuration(
     client_actor: web::Data<Addr<ClientActor>>,
 ) -> Result<HttpResponse, OAuth2Error> {
     let client_id = path.into_inner();
-    let _client = authenticate_registration_token(&req, &client_id, &client_actor).await?;
+    let _client = match authenticate_registration_token(&req, &client_id, &client_actor).await {
+        Ok(c) => c,
+        Err(RegistrationAuthError::Unauthorized(resp)) => return Ok(*resp),
+        Err(RegistrationAuthError::Other(err)) => return Err(err),
+    };
 
     client_actor
         .send(DeleteClient {
@@ -1004,5 +1089,49 @@ mod redirect_uri_validation_tests {
             );
         }
         assert!(super::validate_registration(&reg_with_logout_uris(None, None)).is_ok());
+    }
+
+    #[test]
+    fn update_client_invalid_client_emits_rfc9728_bearer_challenge() {
+        let oidc = super::OidcConfig {
+            issuer: "https://auth.example.test".to_string(),
+            jwt_secret: "test-secret".to_string(),
+            id_token_alg: "HS256".to_string(),
+            id_token_kid: None,
+            id_token_private_key_pem: None,
+        };
+        let req = actix_web::test::TestRequest::put()
+            .uri("/connect/register/c1")
+            .insert_header(("Host", "attacker.example"))
+            .app_data(actix_web::web::Data::new(oidc))
+            .to_http_request();
+
+        match super::resolve_update_client_result(
+            &req,
+            Ok(Err(super::OAuth2Error::invalid_client("Client not found"))),
+        ) {
+            Err(super::RegistrationAuthError::Unauthorized(resp)) => {
+                assert_eq!(resp.status(), actix_web::http::StatusCode::UNAUTHORIZED);
+                let header = resp
+                    .headers()
+                    .get("www-authenticate")
+                    .expect("WWW-Authenticate header must be present")
+                    .to_str()
+                    .expect("ASCII header");
+                assert!(header.starts_with("Bearer "), "got: {header}");
+                assert!(
+                    header.contains(
+                        "resource_metadata=\"https://auth.example.test/.well-known/oauth-protected-resource\""
+                    ),
+                    "got: {header}"
+                );
+                assert!(header.contains("error=\"invalid_token\""), "got: {header}");
+                assert!(!header.contains("attacker.example"), "got: {header}");
+            }
+            Err(super::RegistrationAuthError::Other(err)) => {
+                panic!("expected Unauthorized response, got Other({err:?})")
+            }
+            Ok(_) => panic!("expected Unauthorized response, got Ok"),
+        }
     }
 }
