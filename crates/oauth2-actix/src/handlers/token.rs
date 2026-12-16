@@ -224,6 +224,54 @@ fn caller_is_authorized_for_introspection(
     }
 }
 
+fn spiffe_trust_domain_matches(san: &str, trust_domain: &str) -> bool {
+    let san = san.trim();
+    if san.is_empty() {
+        return false;
+    }
+    if san == trust_domain {
+        return true;
+    }
+    let Ok(san_url) = url::Url::parse(san) else {
+        return false;
+    };
+    if san_url.scheme() != "spiffe" {
+        return false;
+    }
+    let domain_host = url::Url::parse(trust_domain)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| trust_domain.to_ascii_lowercase());
+    san_url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case(&domain_host))
+}
+
+/// Authorize an authenticated caller to introspect a transaction token.
+/// Anonymous callers (only permitted when `public_introspection` is on and no
+/// RFC 9701 signing key is active) receive the PII-scrubbed response separately.
+fn caller_authorized_for_txn_token(
+    caller: &oauth2_core::Client,
+    claims: &crate::handlers::txn_token::TxnTokenClaims,
+) -> bool {
+    if caller.client_id == claims.aud {
+        return true;
+    }
+    let asymmetric = matches!(
+        caller.token_endpoint_auth_method.as_str(),
+        "private_key_jwt"
+            | "tls_client_auth"
+            | "tls_client_auth_san_uri"
+            | "tls_client_auth_san_dns"
+            | "self_signed_tls_client_auth"
+    );
+    if !asymmetric {
+        return false;
+    }
+    caller.client_id == claims.req_wl
+        || spiffe_trust_domain_matches(&caller.tls_client_auth_san, &claims.aud)
+}
+
 /// Authenticate the caller of the introspection or revocation endpoint using
 /// the same registered method as the token endpoint (RFC 7662 §2.1, RFC 7009
 /// §2.1, RFC 6749 §2.3).
@@ -506,6 +554,13 @@ pub async fn introspect(
     // prevent downgrade to RFC 7662 behaviour); the plain JSON form keeps the
     // RFC 7662 refusal (401 `invalid_client`), which token-lifecycle pins.
     let accepts_jwt = accepts_jwt_introspection(&req);
+    let keyset_snapshot = match keyset.as_ref() {
+        Some(ks) => Some(ks.read().await.clone()),
+        None => None,
+    };
+    let rfc9701_signing_active = keyset_snapshot
+        .as_ref()
+        .is_some_and(|ks| ks.current_for_alg(KeyAlgorithm::RS256).is_some());
 
     let caller = match authenticate_client(
         &req,
@@ -519,11 +574,10 @@ pub async fn introspect(
             .as_ref()
             .map(|c| c.issuer.as_str())
             .unwrap_or("http://localhost"),
-        // RFC 9701 §5: authentication is REQUIRED for the JWT form even when
-        // `public_introspection` allows anonymous JSON introspection — an
-        // unauthenticated caller must never receive a signed (and credibly
-        // verifiable) introspection result.
-        !public_introspection || accepts_jwt,
+        // RFC 9701 §8.2: once RFC 9701 signing is active (a current asymmetric
+        // signing key is published) or the caller requests the JWT form,
+        // authentication is REQUIRED even if `public_introspection` is on.
+        !public_introspection || accepts_jwt || rfc9701_signing_active,
         false,
     )
     .await
@@ -559,32 +613,27 @@ pub async fn introspect(
                 Some("transaction token introspection requires the OIDC configuration"),
             )
         })?;
-        let snapshot = match keyset.as_ref() {
-            Some(keyset) => Some(keyset.read().await.clone()),
-            None => None,
-        };
         // RFC 7662 §5 / RFC 9700 §2.5, as on the storage-backed path below:
         // the identity the token asserts (`sub`, and the delegation chain that
         // names it) is withheld from callers who did not authenticate. The
-        // non-PII lifecycle and transaction fields are always returned.
+        // non-PII lifecycle and transaction fields are returned only to
+        // callers authorized for this trust domain / workload (when authenticated).
+        let expected_trust_domain = agent_config
+            .as_ref()
+            .and_then(|agent| agent.trust_domain.as_deref());
         let is_authenticated_caller = caller.is_some();
         let response = match verify_txn_token(
             &form.token,
-            snapshot.as_ref(),
+            keyset_snapshot.as_ref(),
             &oidc.jwt_secret,
             &oidc.issuer,
+            expected_trust_domain,
         ) {
-            Ok(claims) => {
-                // A transaction token's `aud` is the configured trust domain (a
-                // URI that groups all the workloads in the call chain), never a
-                // single client identifier — so RFC 9701 §3/§5's "caller is the
-                // token audience" membership check does not apply here. The
-                // token's own signature is the whole of its authentication
-                // (`verify_txn_token`), and any authenticated caller inside the
-                // trust domain is authorized to see the result. Callers who did
-                // not authenticate still only receive the PII-scrubbed form,
-                // gated by `is_authenticated_caller` below.
-
+            Ok(claims)
+                if caller
+                    .as_ref()
+                    .is_none_or(|c| caller_authorized_for_txn_token(c, &claims)) =>
+            {
                 IntrospectionResponse {
                     active: true,
                     scope: Some(claims.scope),
@@ -607,7 +656,7 @@ pub async fn introspect(
                     req_wl: Some(claims.req_wl),
                 }
             }
-            Err(_) => inactive_introspection(),
+            _ => inactive_introspection(),
         };
 
         // Both outcomes go through the negotiated response builder so a
@@ -820,7 +869,18 @@ pub async fn introspect(
                 }
             }
 
-            let active = token.is_valid();
+            if !token.is_valid() {
+                return build_introspection_response(
+                    &inactive_introspection(),
+                    accepts_jwt,
+                    caller.as_ref().map(|c| c.client_id.as_str()),
+                    keyset.as_ref().map(|d| d.get_ref()),
+                    oidc_config.as_ref().map(|d| d.get_ref()),
+                )
+                .await;
+            }
+
+            let active = true;
             let user_id = token.user_id.clone();
             let scope = token.scope.clone();
             let client_id = token.client_id.clone();
@@ -909,6 +969,15 @@ pub async fn introspect(
             .await
         }
         Err(err) => {
+            if err.error == "server_error" {
+                tracing::error!(
+                    error = %err,
+                    token_len = form.token.len(),
+                    token_prefix = %token_prefix,
+                    "Token introspection failed with server error"
+                );
+                return Err(err);
+            }
             tracing::warn!(
                 error = %err,
                 token_len = form.token.len(),

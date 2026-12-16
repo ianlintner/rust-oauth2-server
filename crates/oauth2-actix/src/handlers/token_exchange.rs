@@ -195,6 +195,7 @@ pub(crate) async fn exchange(
         &storage,
         &oidc_config,
         keyset_snapshot.as_ref(),
+        config.trust_domain.as_deref(),
         allow_refresh_subject,
     )
     .await?;
@@ -220,6 +221,7 @@ pub(crate) async fn exchange(
                 &storage,
                 &oidc_config,
                 keyset_snapshot.as_ref(),
+                config.trust_domain.as_deref(),
                 false,
             )
             .await?;
@@ -302,6 +304,7 @@ pub(crate) async fn resolve_token(
     storage: &DynStorage,
     oidc_config: &OidcConfig,
     keyset: Option<&KeySet>,
+    expected_trust_domain: Option<&str>,
     allow_refresh: bool,
 ) -> Result<ResolvedToken, OAuth2Error> {
     match token_type {
@@ -557,6 +560,7 @@ pub(crate) async fn resolve_token(
                 keyset,
                 &oidc_config.jwt_secret,
                 &oidc_config.issuer,
+                expected_trust_domain,
             )
             .map_err(|e| {
                 OAuth2Error::new(

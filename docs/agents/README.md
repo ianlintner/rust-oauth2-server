@@ -489,10 +489,12 @@ instances sharing one database.
 - **TAC step-up (RFC 9470) is a documented follow-up, not enforced.** A
   transaction challenge's `acr_values`/`max_age` are not yet checked against
   the approving session before showing the approval page.
-- **Transaction-token introspection is not per-caller scoped.** Any
-  authenticated client that can call `POST /oauth/introspect` sees a txn
-  token's `sub`, `act`, `txn`, `purp`, `req_wl` — the same trust model as
-  introspection of any other token type in this server.
+- **Transaction-token introspection checks the server's trust domain and caller identity.**
+  `verify_txn_token` requires `aud` to match `AgentConfig::trust_domain`, and an
+  authenticated caller on `POST /oauth/introspect` receives `active: true` only
+  when it matches `aud`, is the asymmetrically authenticated requesting
+  workload (`req_wl`), or presents a matching SPIFFE SAN for that trust domain
+  (otherwise `active: false`).
 - **`software_id` self-declaration is never accepted unattested.** On the
   self-service registration paths a body-supplied
   `software_id`/`software_version` is stripped before the request is

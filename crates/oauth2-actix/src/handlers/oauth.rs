@@ -2545,6 +2545,7 @@ async fn resolve_named_actor(
         storage,
         oidc_config,
         keyset_snapshot.as_ref(),
+        None,
         false,
     )
     .await?;

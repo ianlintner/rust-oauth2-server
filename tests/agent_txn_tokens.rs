@@ -1208,18 +1208,58 @@ async fn jwt_form_introspection_of_a_transaction_token_is_signed() {
     let decoding_key =
         jsonwebtoken::DecodingKey::from_rsa_pem(public_pem.as_bytes()).expect("decoding key");
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
-    validation.validate_aud = false;
+    validation.set_audience(&["wl_happy"]);
     validation.validate_exp = false;
     validation.set_issuer(&[ISSUER]);
     // RFC 9701 §4: the introspection JWT payload is iss, aud, iat and
     // token_introspection — `exp` is not required.
-    validation.set_required_spec_claims(&["iat"]);
+    validation.set_required_spec_claims(&["iat", "aud"]);
     let decoded = jsonwebtoken::decode::<serde_json::Value>(&jwt, &decoding_key, &validation)
         .expect("JWT must verify");
     let ti = &decoded.claims["token_introspection"];
     assert_eq!(ti["active"], json!(true), "claims: {decoded:?}");
     assert_eq!(ti["aud"], json!(TRUST_DOMAIN), "claims: {decoded:?}");
     assert_eq!(ti["sub"], json!("alice"), "claims: {decoded:?}");
+
+    // Inactive outcome (expired txn token) must also be returned as a signed
+    // JWT with `token_introspection == {"active": false}`.
+    let expired = forge_txn(json!({
+        "iss": ISSUER,
+        "iat": now - 600,
+        "exp": now - 300,
+        "aud": TRUST_DOMAIN,
+        "txn": uuid::Uuid::new_v4().to_string(),
+        "sub": "alice",
+        "scope": "read",
+        "req_wl": "wl_happy",
+    }));
+    let exp_assertion = assertion("wl_happy");
+    let exp_body = form(&[
+        ("token", expired.as_str()),
+        ("client_id", "wl_happy"),
+        ("client_assertion_type", ASSERTION_TYPE),
+        ("client_assertion", exp_assertion.as_str()),
+    ]);
+    let exp_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header(("Host", HOST))
+            .insert_header(("Accept", "application/token-introspection+jwt"))
+            .insert_header(("Content-Type", "application/x-www-form-urlencoded"))
+            .set_payload(exp_body)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(exp_resp.status(), 200);
+    let exp_jwt = String::from_utf8(test::read_body(exp_resp).await.to_vec()).expect("utf8");
+    let exp_decoded =
+        jsonwebtoken::decode::<serde_json::Value>(&exp_jwt, &decoding_key, &validation)
+            .expect("inactive txn JWT must verify");
+    assert_eq!(
+        exp_decoded.claims["token_introspection"],
+        json!({ "active": false })
+    );
 }
 
 /// With the feature off the txn branch is not taken at all, so the token
@@ -1336,4 +1376,82 @@ async fn an_authorised_actor_token_is_recorded_in_the_txn_act_claim() {
     // The A2A profile mirrors the two ends of the chain explicitly.
     assert_eq!(claims["actor"], "wl_agent", "claims: {claims}");
     assert_eq!(claims["principal"], "alice", "claims: {claims}");
+}
+
+#[actix_web::test]
+async fn txn_introspection_rejects_foreign_trust_domain_and_unrelated_callers() {
+    let storage = storage().await;
+    storage
+        .save_client(&workload("wl_owner", "read"))
+        .await
+        .expect("save owner");
+    storage
+        .save_client(&workload("wl_unrelated", "read"))
+        .await
+        .expect("save unrelated workload");
+    storage
+        .save_client(&base_client("secret_unrelated", "read"))
+        .await
+        .expect("save secret client");
+    let mut spiffe_peer = workload("wl_spiffe_peer", "read");
+    spiffe_peer.tls_client_auth_san = "spiffe://trust.example.test/ns/prod/sa/api".to_string();
+    storage
+        .save_client(&spiffe_peer)
+        .await
+        .expect("save spiffe peer");
+
+    let app = oauth_app!(storage, agent_config(true, Some(TRUST_DOMAIN), false));
+    let now = chrono::Utc::now().timestamp();
+    let valid_txn = forge_txn(json!({
+        "iss": ISSUER,
+        "iat": now,
+        "exp": now + 300,
+        "aud": TRUST_DOMAIN,
+        "txn": uuid::Uuid::new_v4().to_string(),
+        "sub": "alice",
+        "scope": "read",
+        "req_wl": "wl_owner",
+    }));
+
+    // Unrelated private_key_jwt client without matching req_wl or SPIFFE SAN gets active:false.
+    let unrelated = introspect_as!(app, valid_txn.as_str(), Some("wl_unrelated"));
+    assert_eq!(unrelated, json!({ "active": false }));
+
+    // Unrelated client_secret_basic client gets active:false.
+    let secret_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header(("Host", HOST))
+            .insert_header(("Content-Type", "application/x-www-form-urlencoded"))
+            .set_payload(form(&[
+                ("token", valid_txn.as_str()),
+                ("client_id", "secret_unrelated"),
+                ("client_secret", "secret_unrelated_secret"),
+            ]))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(secret_resp.status(), 200);
+    let secret_body: Value = test::read_body_json(secret_resp).await;
+    assert_eq!(secret_body, json!({ "active": false }));
+
+    // Asymmetric peer carrying a matching SPIFFE SAN for the trust domain succeeds.
+    let peer = introspect_as!(app, valid_txn.as_str(), Some("wl_spiffe_peer"));
+    assert_eq!(peer["active"], true, "peer: {peer}");
+    assert_eq!(peer["sub"], "alice", "peer: {peer}");
+
+    // Even the owner gets active:false if the txn token targets a foreign trust domain.
+    let foreign_aud = forge_txn(json!({
+        "iss": ISSUER,
+        "iat": now,
+        "exp": now + 300,
+        "aud": "https://other-trust.example.test",
+        "txn": uuid::Uuid::new_v4().to_string(),
+        "sub": "alice",
+        "scope": "read",
+        "req_wl": "wl_owner",
+    }));
+    let foreign_intro = introspect_as!(app, foreign_aud.as_str(), Some("wl_owner"));
+    assert_eq!(foreign_intro, json!({ "active": false }));
 }

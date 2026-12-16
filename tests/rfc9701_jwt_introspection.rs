@@ -952,14 +952,13 @@ async fn anonymous_json_is_401_invalid_client_when_signing_key_present() {
     assert_eq!(jwt_resp.status(), 400);
 }
 
-/// With `public_introspection` on, the legacy anonymous *JSON* mode remains
-/// available: an anonymous JSON request returns the PII-scrubbed 200 even when
-/// a signing key is present (the signing key only affects the *JWT* form, whose
-/// callers are always authenticated). This is the RFC 7662 behaviour the
-/// `public_introspection` flag exists to provide; it is not the RFC 9701
-/// contract (which discovery advertises separately from `none` auth).
+/// RFC 9701 §8.2: once a current asymmetric signing key is published (so
+/// RFC 9701 is active), `public_introspection = true` MUST NOT permit anonymous
+/// requests — anonymous JSON receives 401 `invalid_client`, anonymous JWT
+/// receives 400 `invalid_request`, and discovery omits `none` from
+/// `introspection_endpoint_auth_methods_supported`.
 #[actix_web::test]
-async fn public_mode_anonymous_json_is_200_with_or_without_signing_key() {
+async fn public_mode_requires_auth_when_signing_key_is_present() {
     let client = Client::new(
         "client-cc".to_string(),
         "test-only-cc-secret".to_string(),
@@ -988,11 +987,15 @@ async fn public_mode_anonymous_json_is_200_with_or_without_signing_key() {
             .service(web::scope("/oauth").route(
                 "/introspect",
                 web::post().to(oauth2_actix::handlers::token::introspect),
+            ))
+            .service(web::scope("/.well-known").route(
+                "/oauth-authorization-server",
+                web::get().to(oauth2_actix::handlers::wellknown::openid_configuration),
             )),
     )
     .await;
 
-    // Anonymous JSON request → 200 (PII-scrubbed), the legacy public mode.
+    // Anonymous JSON request → 401 invalid_client (RFC 9701 §8.2 overrides public_introspection).
     let json_resp = test::call_service(
         &app,
         test::TestRequest::post()
@@ -1001,12 +1004,93 @@ async fn public_mode_anonymous_json_is_200_with_or_without_signing_key() {
             .to_request(),
     )
     .await;
-    assert_eq!(json_resp.status(), 200);
+    assert_eq!(json_resp.status(), 401);
     let body: serde_json::Value = test::read_body_json(json_resp).await;
-    assert_eq!(body["active"], serde_json::json!(true));
-    // PII is scrubbed for the anonymous caller (RFC 7662 §5).
-    assert!(body.get("sub").is_none() || body["sub"].is_null());
-    assert!(body.get("username").is_none() || body["username"].is_null());
+    assert_eq!(body["error"], serde_json::json!("invalid_client"));
+
+    // Anonymous JWT request → 400 invalid_request.
+    let jwt_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((ACCEPT, "application/token-introspection+jwt"))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(jwt_resp.status(), 400);
+
+    // Invalid credentials → 401 invalid_client.
+    let bad_auth_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header(("Authorization", basic_auth("client-cc", "wrong-secret")))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bad_auth_resp.status(), 401);
+    let bad_body: serde_json::Value = test::read_body_json(bad_auth_resp).await;
+    assert_eq!(bad_body["error"], serde_json::json!("invalid_client"));
+
+    // Authenticated JSON request → 200 active:true.
+    let auth_json_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((
+                "Authorization",
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(auth_json_resp.status(), 200);
+    let auth_json_body: serde_json::Value = test::read_body_json(auth_json_resp).await;
+    assert_eq!(auth_json_body["active"], serde_json::json!(true));
+
+    // Authenticated JWT request → 200 signed token-introspection+jwt.
+    let auth_jwt_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((
+                "Authorization",
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .insert_header((ACCEPT, "application/token-introspection+jwt"))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(auth_jwt_resp.status(), 200);
+    assert_eq!(
+        auth_jwt_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/token-introspection+jwt")
+    );
+
+    // Discovery must not advertise `none` when an asymmetric signing key is active.
+    let meta_resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/.well-known/oauth-authorization-server")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(meta_resp.status(), 200);
+    let meta: serde_json::Value = test::read_body_json(meta_resp).await;
+    let auth_methods = meta["introspection_endpoint_auth_methods_supported"]
+        .as_array()
+        .expect("auth methods array");
+    assert!(
+        !auth_methods.iter().any(|m| m == "none"),
+        "discovery must omit `none` when RS256 signing key is active: {meta}"
+    );
 }
 
 /// The legacy anonymous JSON mode only remains available when RFC 9701 is NOT
@@ -1060,4 +1144,186 @@ async fn public_mode_anonymous_json_stays_200_without_signing_key() {
     assert_eq!(json_resp.status(), 200);
     let body: serde_json::Value = test::read_body_json(json_resp).await;
     assert_eq!(body["active"], serde_json::json!(true));
+}
+
+#[actix_web::test]
+async fn expired_token_introspection_returns_minimal_inactive_without_claims() {
+    let client = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let ctx = setup(vec![client]).await;
+
+    let stateless_storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .expect("mem storage");
+    stateless_storage.init().await.expect("init storage");
+    let stateless_actor = oauth2_actix::actors::TokenActor::new(
+        stateless_storage,
+        ctx.jwt_secret.clone(),
+        ISSUER.to_string(),
+    )
+    .with_keyset(ctx.keyset.clone())
+    .start();
+    let stateless_pool = TokenActorPool::new(vec![stateless_actor]);
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(stateless_pool))
+            .app_data(web::Data::new(ctx.client_actor.clone()))
+            .app_data(web::Data::new(ctx.auth_actor.clone()))
+            .app_data(web::Data::new(ctx.jwt_secret.clone()))
+            .app_data(web::Data::new(ctx.metrics.clone()))
+            .app_data(web::Data::new(ctx.oidc_config.clone()))
+            .app_data(web::Data::new(ctx.keyset.clone()))
+            .app_data(web::Data::new(true)) // stateless = true
+            .service(web::scope("/oauth").route(
+                "/introspect",
+                web::post().to(oauth2_actix::handlers::token::introspect),
+            ))
+            .service(
+                web::scope("/.well-known")
+                    .route(
+                        "/oauth-authorization-server",
+                        web::get().to(oauth2_actix::handlers::wellknown::openid_configuration),
+                    )
+                    .route(
+                        "/jwks.json",
+                        web::get().to(oauth2_actix::handlers::wellknown::jwks),
+                    ),
+            ),
+    )
+    .await;
+
+    // Issue a JWT access token that expired 10s ago: within jsonwebtoken's 60s
+    // leeway so ValidateTokenStateless returns Ok(token), exercising the
+    // handler's final `!token.is_valid()` boundary (RFC 9701 §5).
+    let mut claims = oauth2_core::models::token::Claims::new(
+        "alice".to_string(),
+        "client-cc".to_string(),
+        "read".to_string(),
+        -10,
+        ISSUER,
+    );
+    claims.iat = claims.exp - 60;
+    let signing_key = ctx
+        .keyset
+        .read()
+        .await
+        .current_for_alg(KeyAlgorithm::RS256)
+        .expect("rs256 key")
+        .clone();
+    let expired_token = claims
+        .encode_with_key(&signing_key)
+        .expect("encode expired jwt");
+
+    let json_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((
+                "Authorization",
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .set_form([("token", expired_token.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(json_resp.status(), 200);
+    let body: serde_json::Value = test::read_body_json(json_resp).await;
+    assert_eq!(body, serde_json::json!({ "active": false }));
+
+    let jwt_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((
+                "Authorization",
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .insert_header((ACCEPT, "application/token-introspection+jwt"))
+            .set_form([("token", expired_token.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(jwt_resp.status(), 200);
+    let jwt = std::str::from_utf8(&test::read_body(jwt_resp).await)
+        .expect("utf8")
+        .to_string();
+    let jwks = fetch_jwks!(app);
+    let verified = verify_via_jwks(&jwks, &jwt, "client-cc");
+    assert_eq!(
+        verified["token_introspection"],
+        serde_json::json!({ "active": false })
+    );
+}
+
+#[actix_web::test]
+async fn transient_server_error_propagates_500_instead_of_inactive() {
+    let client = Client::new(
+        "client-cc".to_string(),
+        "test-only-cc-secret".to_string(),
+        vec![],
+        vec!["client_credentials".to_string()],
+        "read".to_string(),
+        "cc".to_string(),
+    );
+    let ctx = setup(vec![client]).await;
+    let at = issue_token(&ctx, "client-cc").await;
+
+    // Hold a write lock on the actor's separate keyset so ValidateTokenStateless
+    // hits `keyset lock contended` (`server_error`) without deadlocking the
+    // handler's own keyset read.
+    let actor_ks = Arc::new(RwLock::new(ctx.keyset.read().await.clone()));
+    let actor_storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .expect("mem storage");
+    actor_storage.init().await.expect("init storage");
+    let contended_actor = oauth2_actix::actors::TokenActor::new(
+        actor_storage,
+        ctx.jwt_secret.clone(),
+        ISSUER.to_string(),
+    )
+    .with_keyset(actor_ks.clone())
+    .start();
+    let contended_pool = TokenActorPool::new(vec![contended_actor]);
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(contended_pool))
+            .app_data(web::Data::new(ctx.client_actor.clone()))
+            .app_data(web::Data::new(ctx.auth_actor.clone()))
+            .app_data(web::Data::new(ctx.jwt_secret.clone()))
+            .app_data(web::Data::new(ctx.metrics.clone()))
+            .app_data(web::Data::new(ctx.oidc_config.clone()))
+            .app_data(web::Data::new(ctx.keyset.clone()))
+            .app_data(web::Data::new(true))
+            .service(web::scope("/oauth").route(
+                "/introspect",
+                web::post().to(oauth2_actix::handlers::token::introspect),
+            )),
+    )
+    .await;
+
+    let _guard = actor_ks.write().await;
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((
+                "Authorization",
+                basic_auth("client-cc", "test-only-cc-secret"),
+            ))
+            .set_form([("token", at.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        500,
+        "transient server_error must not become 200 inactive"
+    );
 }

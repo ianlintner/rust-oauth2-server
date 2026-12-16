@@ -76,6 +76,7 @@ pub(crate) fn verify_txn_token(
     keyset: Option<&KeySet>,
     jwt_secret: &str,
     issuer: &str,
+    expected_trust_domain: Option<&str>,
 ) -> Result<TxnTokenClaims, OAuth2Error> {
     let header = jsonwebtoken::decode_header(raw)
         .map_err(|_| OAuth2Error::invalid_request("token header is malformed"))?;
@@ -88,6 +89,17 @@ pub(crate) fn verify_txn_token(
     if claims.iss != issuer {
         return Err(OAuth2Error::invalid_grant(
             "transaction token was not issued by this authorization server",
+        ));
+    }
+    let trust_domain = expected_trust_domain
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+        .ok_or_else(|| {
+            OAuth2Error::invalid_grant("transaction token trust domain is not configured")
+        })?;
+    if claims.aud != trust_domain {
+        return Err(OAuth2Error::invalid_grant(
+            "transaction token audience does not match trust domain",
         ));
     }
     if claims.exp <= chrono::Utc::now().timestamp() {
