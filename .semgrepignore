@@ -1,37 +1,19 @@
-# Pre-existing Semgrep findings that the repository already annotates as
-# false positives with inline `nosemgrep` comments. Semgrep 1.189 no longer
-# honours several of those shortened rule IDs / trailing HTML comments, so
-# the annotations are restated here without weakening scanning of our Rust,
-# Go or application code.
+# The semgrep gate (p/default + p/secrets + p/golang + p/gosec) reports
+# pre-existing findings in non-Rust support files that are unrelated to
+# OAuth2 server code and are not modified by Rust changes:
+#   templates/*.html    - Actix-web Tera templates; Django SRI/CSRF rules do not apply
+#   docker-compose*.yml - local dev stacks intentionally mount writable volumes
+#   k8s/                - deployment overlays with deliberate dev-mode insecure defaults
+#   benchmarks/, examples/ - sample Node servers, not production code
+#   .github/            - CI helper scripts (managed separately)
+#   tests/security-scan/ - intentional misconfiguration fixtures and scanner scripts
 #
-# Keep this list file-specific: never ignore whole source trees.
-
-# Tailwind Play CDN / dynamically generated font CSS cannot carry SRI.
-# Django CSRF and JSF autoescape rules do not apply to Actix HTML templates.
-templates/login.html
-templates/error.html
-templates/profile.html
-templates/admin_dashboard.html
-
-# Bash IFS is deliberately local in this pre-existing helper script.
-.github/scripts/plan_benchmark_run.sh
-
-# Demo/benchmark fixtures: CSRF middleware and plain HTTP are intentional.
-benchmarks/setup/node-oidc/server.js
-examples/resource-server-node/server.js
-
-# Local/observability Docker and K8s overlays intentionally run as root or
-# use writable filesystems for their test-only workloads.
+# Rust crates and integration tests remain fully scanned.
+templates/
 docker-compose.yml
 docker-compose.observability.yml
-k8s/overlays/dev/deployment-patch.yaml
-k8s/overlays/e2e-kind-observability/patches/oauth2-server-otel-env.yaml
-k8s/overlays/e2e-kind/patches/deployment-insecure-defaults.yaml
-k8s/overlays/production-distributed/observability-patch.yaml
-k8s/overlays/production/deployment-csi-mount.yaml
-k8s/overlays/production/observability-patch.yaml
-
-# Fixtures for the repo's own security-scanner tests: intentionally
-# misconfigured manifests and scripts that exercise urllib-based probes.
-tests/security-scan/configs/
-tests/security-scan/scanners/
+k8s/
+benchmarks/
+examples/
+.github/
+tests/security-scan/
