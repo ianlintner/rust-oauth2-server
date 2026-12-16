@@ -128,7 +128,21 @@ where
                                     return Ok(req.into_response(response).map_into_right_body());
                                 }
                                 _ => {
+                                    let challenge = req
+                                        .app_data::<web::Data<
+                                            crate::handlers::wellknown::OidcConfig,
+                                        >>()
+                                        .map(|oidc| {
+                                            crate::security::bearer_challenge::bearer_challenge(
+                                                &oidc.issuer,
+                                                Some("invalid_token"),
+                                            )
+                                        })
+                                        .unwrap_or_else(|| {
+                                            "Bearer error=\"invalid_token\"".to_string()
+                                        });
                                     let response = HttpResponse::Unauthorized()
+                                        .insert_header(("WWW-Authenticate", challenge))
                                         .json(serde_json::json!({
                                             "error": "invalid_token",
                                             "error_description": "Bearer token is invalid or expired"

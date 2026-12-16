@@ -7,9 +7,11 @@
 //! These tests verify that the discovery document and new well-known endpoints
 //! advertise the correct Wave 4 capabilities.
 
+use actix::Actor;
 use actix_web::{test, web, App};
 use serde_json::Value;
 
+use oauth2_actix::actors::TokenActorPool;
 use oauth2_actix::handlers::wellknown::OidcConfig;
 
 // ---------------------------------------------------------------------------
@@ -326,5 +328,139 @@ async fn wave4_oidc_claims_request_acr_auth_time_in_claims_supported() {
     assert!(
         claim_strs.contains(&"amr"),
         "claims_supported must include `amr` for Claims Request support"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9728 §5.1 — resource_metadata in the WWW-Authenticate challenge
+// ---------------------------------------------------------------------------
+
+async fn token_pool(config: &OidcConfig) -> TokenActorPool {
+    let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .expect("create storage");
+    storage.init().await.expect("init storage");
+    let actor = oauth2_actix::actors::TokenActor::new(
+        storage,
+        config.jwt_secret.clone(),
+        config.issuer.clone(),
+    )
+    .start();
+    TokenActorPool::new(vec![actor])
+}
+
+macro_rules! userinfo_app {
+    ($pool:expr, $config:expr) => {
+        test::init_service(
+            App::new()
+                .app_data(web::Data::new($pool))
+                .app_data(web::Data::new($config))
+                .service(web::scope("/oauth").route(
+                    "/userinfo",
+                    web::get().to(oauth2_actix::handlers::wellknown::userinfo),
+                )),
+        )
+        .await
+    };
+}
+
+fn assert_resource_metadata_challenge(value: &str, issuer: &str) {
+    assert!(
+        value.starts_with("Bearer"),
+        "WWW-Authenticate must use the Bearer scheme, got: {value}"
+    );
+    let expected = format!(
+        "resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+        issuer.trim_end_matches('/')
+    );
+    assert!(
+        value.contains(&expected),
+        "WWW-Authenticate must carry {expected}, got: {value}"
+    );
+}
+
+/// RFC 9728 §5.1: A 401 from a protected resource must point the client at
+/// its Protected Resource Metadata document via `resource_metadata`.
+///
+/// @rfc 9728
+/// @section 5.1
+/// @requirement 401 challenges include resource_metadata built from the issuer.
+/// @level MUST
+/// @url https://datatracker.ietf.org/doc/html/rfc9728#section-5.1
+#[actix_web::test]
+async fn wave4_rfc9728_missing_token_challenge_has_resource_metadata() {
+    let config = oidc_config();
+    let app = userinfo_app!(token_pool(&config).await, config.clone());
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/oauth/userinfo").to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &config.issuer);
+}
+
+/// RFC 9728 §5.1 + RFC 6750 §3.1: an invalid token keeps `error=invalid_token`
+/// in the challenge while adding `resource_metadata`.
+///
+/// @rfc 9728
+/// @section 5.1
+#[actix_web::test]
+async fn wave4_rfc9728_invalid_token_challenge_has_resource_metadata() {
+    let config = oidc_config();
+    let app = userinfo_app!(token_pool(&config).await, config.clone());
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/oauth/userinfo")
+            .insert_header(("Authorization", "Bearer not-a-real-token"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &config.issuer);
+    assert!(
+        value.contains("error=\"invalid_token\""),
+        "invalid-token challenge must keep error=invalid_token, got: {value}"
+    );
+}
+
+/// RFC 9728 §5.1: the challenge URL comes from the configured issuer, never
+/// from the request's Host header.
+#[actix_web::test]
+async fn wave4_rfc9728_challenge_ignores_request_host() {
+    let config = oidc_config();
+    let app = userinfo_app!(token_pool(&config).await, config.clone());
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/oauth/userinfo")
+            .insert_header(("Host", "attacker.example"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &config.issuer);
+    assert!(
+        !value.contains("attacker.example"),
+        "challenge must not use the request Host header, got: {value}"
     );
 }
