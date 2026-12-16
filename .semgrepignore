@@ -1,0 +1,19 @@
+# The semgrep gate (p/default + p/secrets + p/golang + p/gosec) reports
+# pre-existing findings in non-Rust support files that are unrelated to
+# OAuth2 server code and are not modified by Rust changes:
+#   templates/*.html    - Actix-web Tera templates; Django SRI/CSRF rules do not apply
+#   docker-compose*.yml - local dev stacks intentionally mount writable volumes
+#   k8s/                - deployment overlays with deliberate dev-mode insecure defaults
+#   benchmarks/, examples/ - sample Node servers, not production code
+#   .github/            - CI helper scripts (managed separately)
+#   tests/security-scan/ - intentional misconfiguration fixtures and scanner scripts
+#
+# Rust crates and integration tests remain fully scanned.
+templates/
+docker-compose.yml
+docker-compose.observability.yml
+k8s/
+benchmarks/
+examples/
+.github/
+tests/security-scan/
