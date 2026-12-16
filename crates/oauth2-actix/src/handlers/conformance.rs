@@ -9,6 +9,7 @@
 //! Capabilities are advertised only when actually implemented.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 
 use actix_web::{web, HttpResponse};
 use serde_json::{json, Value};
@@ -19,6 +20,7 @@ pub struct ConformanceControls {
     dpop_nonce_required: AtomicBool,
     storage_unhealthy: AtomicBool,
     provider_base_url_configurable: AtomicBool,
+    mtls_base_url: RwLock<Option<String>>,
 }
 
 impl ConformanceControls {
@@ -45,6 +47,22 @@ impl ConformanceControls {
         self.provider_base_url_configurable
             .store(enabled, Ordering::SeqCst);
     }
+
+    /// §7.6: advertise the `mtls` capability and companion `mtls.base_url`
+    /// only when the conformance mTLS listener is actually enabled.
+    pub fn set_mtls_base_url(&self, base_url: Option<String>) {
+        *self
+            .mtls_base_url
+            .write()
+            .expect("conformance mtls_base_url lock poisoned") = base_url;
+    }
+
+    pub fn mtls_base_url(&self) -> Option<String> {
+        self.mtls_base_url
+            .read()
+            .expect("conformance mtls_base_url lock poisoned")
+            .clone()
+    }
 }
 
 /// True when the conformance DPoP-nonce toggle forces nonce enforcement.
@@ -65,9 +83,9 @@ pub fn provider_base_url_configurable(controls: Option<&web::Data<ConformanceCon
     controls.is_some_and(|c| c.provider_base_url_configurable.load(Ordering::SeqCst))
 }
 
-/// Capabilities this server implements. Keep in sync with the routes below;
-/// `test-clock`, `restart`, `multi-instance` and `mtls` are not implemented
-/// yet and therefore not advertised.
+/// Capabilities this server implements unconditionally in conformance mode.
+/// `mtls` and `provider-base-url-configurable` are added conditionally when
+/// their conformance listeners/overrides are configured.
 const CAPABILITIES: &[&str] = &["dpop-nonce-mode", "storage-fault"];
 
 /// `GET /conformance/capabilities`
@@ -76,10 +94,18 @@ pub async fn capabilities(controls: web::Data<ConformanceControls>) -> HttpRespo
     if provider_base_url_configurable(Some(&controls)) {
         list.push("provider-base-url-configurable");
     }
-    HttpResponse::Ok().json(json!({
+    let mtls_base_url = controls.mtls_base_url();
+    if mtls_base_url.is_some() {
+        list.push("mtls");
+    }
+    let mut body = json!({
         "interface_version": 2,
         "capabilities": list,
-    }))
+    });
+    if let Some(base_url) = mtls_base_url {
+        body["mtls"] = json!({ "base_url": base_url });
+    }
+    HttpResponse::Ok().json(body)
 }
 
 /// `POST /conformance/dpop-nonce` with `{"required": true|false}`.
