@@ -358,7 +358,13 @@ pub async fn userinfo(
                     .filter(|s| !s.is_empty());
                 if presented_x5t != Some(expected_x5t.as_str()) {
                     return Ok(HttpResponse::Unauthorized()
-                        .insert_header(("WWW-Authenticate", "Bearer error=\"invalid_token\""))
+                        .insert_header((
+                            "WWW-Authenticate",
+                            crate::security::bearer_challenge::bearer_challenge(
+                                &oidc.issuer,
+                                Some("invalid_token"),
+                            ),
+                        ))
                         .json(json!({
                             "error": "invalid_token",
                             "error_description": "Client certificate thumbprint mismatch or missing"
