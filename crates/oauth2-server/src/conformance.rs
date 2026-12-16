@@ -71,14 +71,55 @@ const GRANT_TYPES: &[&str] = &[
 
 // ── Seed file model (schemas/seed.schema.json) ──────────────────────────────
 
+const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
+    "seed_version",
+    "issuer",
+    "signingKeys",
+    "mtls",
+    "clients",
+    "users",
+];
+
+const SUPPORTED_CLIENT_KEYS: &[&str] = &[
+    "client_id",
+    "name",
+    "client_secret",
+    "token_endpoint_auth_method",
+    "public",
+    "redirect_uris",
+    "scopes",
+    "grant_types",
+    "jwks",
+    "tls_client_auth_subject_dn",
+    "tls_client_certificate_bound_access_tokens",
+];
+
+const SUPPORTED_TOKEN_AUTH_METHODS: &[&str] = &[
+    "none",
+    "client_secret_basic",
+    "client_secret_post",
+    "private_key_jwt",
+    "tls_client_auth",
+];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedMtls {
+    pub client_ca: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Seed {
     pub issuer: String,
     #[serde(default, rename = "signingKeys")]
     pub signing_keys: Vec<SeedSigningKey>,
+    #[serde(default)]
+    pub mtls: Option<SeedMtls>,
     pub clients: Vec<SeedClient>,
     pub users: Vec<SeedUser>,
+    #[serde(skip)]
+    pub skipped_clients: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -111,6 +152,12 @@ pub struct SeedClient {
     /// `private_key_jwt` assertions and JAR request objects (contract §2a).
     #[serde(default)]
     pub jwks: Option<serde_json::Value>,
+    /// RFC 8705 §2.1.2 expected Subject DN for `tls_client_auth`.
+    #[serde(default)]
+    pub tls_client_auth_subject_dn: Option<String>,
+    /// RFC 8705 §3: bind issued access tokens to the client certificate (`cnf.x5t#S256`).
+    #[serde(default)]
+    pub tls_client_certificate_bound_access_tokens: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -123,6 +170,9 @@ pub struct SeedUser {
     /// Accepted for schema compatibility; not enforced by the v0.1 contract.
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
+    /// Accepted for schema compatibility (contract §2c `step-up-acr-login`).
+    #[serde(default)]
+    pub acr_levels: Option<Vec<String>>,
     /// This server grants consent to every authenticated authorization
     /// request (there is no consent screen), so the list is validated
     /// (each entry must be a seeded client) but needs no further handling.
@@ -194,6 +244,10 @@ impl SeedClient {
 
     fn is_public(&self) -> bool {
         self.public == Some(true) || self.token_endpoint_auth_method.as_deref() == Some("none")
+    }
+
+    fn is_tls_client_auth(&self) -> bool {
+        self.token_endpoint_auth_method.as_deref() == Some("tls_client_auth")
     }
 }
 
@@ -351,7 +405,7 @@ fn nonempty(what: &str, value: &str) -> Result<(), String> {
 impl Seed {
     /// Parse and validate seed text (JSON first, then YAML).
     pub fn parse(text: &str) -> Result<Seed, String> {
-        let value: serde_json::Value = match serde_json::from_str(text) {
+        let mut value: serde_json::Value = match serde_json::from_str(text) {
             Ok(v) => v,
             Err(_) => {
                 let docs = yaml_rust2::YamlLoader::load_from_str(text)
@@ -363,8 +417,77 @@ impl Seed {
                 }
             }
         };
-        let seed: Seed =
+
+        let mut skipped_clients = HashSet::new();
+        if let Some(obj) = value.as_object_mut() {
+            // D-SEED-1: optional top-level seed_version; if present, must be integer 1.
+            if let Some(version) = obj.remove("seed_version") {
+                if version.as_i64() != Some(1) {
+                    return Err(format!(
+                        "unsupported seed_version {version}: this server supports seed_version 1"
+                    ));
+                }
+            }
+
+            // D-SEED-2: ignore unknown top-level seed sections with a single warning.
+            let unknown_top_level: Vec<String> = obj
+                .keys()
+                .filter(|k| !SUPPORTED_TOP_LEVEL_KEYS.contains(&k.as_str()))
+                .cloned()
+                .collect();
+            if !unknown_top_level.is_empty() {
+                tracing::warn!(
+                    sections = ?unknown_top_level,
+                    "ignoring unknown top-level seed sections: {}",
+                    unknown_top_level.join(", ")
+                );
+                for key in &unknown_top_level {
+                    obj.remove(key);
+                }
+            }
+
+            // D-SEED-3: skip whole clients that use unsupported fields or auth methods.
+            if let Some(serde_json::Value::Array(raw_clients)) = obj.get_mut("clients") {
+                let mut supported_clients = Vec::with_capacity(raw_clients.len());
+                for item in raw_clients.drain(..) {
+                    if let Some(client_obj) = item.as_object() {
+                        let cid = client_obj
+                            .get("client_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("<unknown>")
+                            .to_string();
+                        let unknown_fields: Vec<&str> = client_obj
+                            .keys()
+                            .filter(|k| !SUPPORTED_CLIENT_KEYS.contains(&k.as_str()))
+                            .map(String::as_str)
+                            .collect();
+                        let unsupported_auth = client_obj
+                            .get("token_endpoint_auth_method")
+                            .and_then(|v| v.as_str())
+                            .filter(|m| !SUPPORTED_TOKEN_AUTH_METHODS.contains(m));
+
+                        if !unknown_fields.is_empty() || unsupported_auth.is_some() {
+                            tracing::warn!(
+                                client_id = %cid,
+                                unknown_fields = ?unknown_fields,
+                                unsupported_auth_method = ?unsupported_auth,
+                                "skipping unsupported seeded client {cid:?} under D-SEED-3"
+                            );
+                            if cid != "<unknown>" {
+                                skipped_clients.insert(cid);
+                            }
+                            continue;
+                        }
+                    }
+                    supported_clients.push(item);
+                }
+                *raw_clients = supported_clients;
+            }
+        }
+
+        let mut seed: Seed =
             serde_json::from_value(value).map_err(|e| format!("seed schema violation: {e}"))?;
+        seed.skipped_clients = skipped_clients;
         seed.validate()?;
         Ok(seed)
     }
@@ -387,6 +510,15 @@ impl Seed {
             // The server normalizes a trailing slash away; the contract forbids
             // that normalization, so an issuer it cannot honor verbatim is refused.
             return Err("issuer must not end with '/'".to_string());
+        }
+
+        if let Some(mtls) = &self.mtls {
+            if !mtls.client_ca.starts_with("-----BEGIN CERTIFICATE-----") {
+                return Err("mtls.client_ca must be a PEM-encoded certificate".to_string());
+            }
+            if mtls.client_ca.contains("PRIVATE KEY") {
+                return Err("mtls.client_ca must not contain private key material".to_string());
+            }
         }
 
         if self.clients.is_empty() {
@@ -445,8 +577,13 @@ impl Seed {
             if user.email.as_deref().is_some_and(|e| e.len() < 3) {
                 return Err(format!("user {:?}: email is too short", user.username));
             }
+            for acr in user.acr_levels.iter().flatten() {
+                nonempty(&format!("user {:?} acr_levels[]", user.username), acr)?;
+            }
             for approved in user.auto_approve_clients.iter().flatten() {
-                if !client_ids.contains(approved.as_str()) {
+                if !client_ids.contains(approved.as_str())
+                    && !self.skipped_clients.contains(approved.as_str())
+                {
                     return Err(format!(
                         "user {:?}: auto_approve_clients names unknown client {approved:?}",
                         user.username
@@ -463,10 +600,7 @@ impl Seed {
             return Err(format!("client {id:?}: name must not be empty"));
         }
         if let Some(method) = client.token_endpoint_auth_method.as_deref() {
-            if !matches!(
-                method,
-                "none" | "client_secret_basic" | "client_secret_post" | "private_key_jwt"
-            ) {
+            if !SUPPORTED_TOKEN_AUTH_METHODS.contains(&method) {
                 return Err(format!(
                     "client {id:?}: token_endpoint_auth_method {method:?} is not supported"
                 ));
@@ -474,6 +608,15 @@ impl Seed {
         }
         if client.client_secret.as_deref().is_some_and(str::is_empty) {
             return Err(format!("client {id:?}: client_secret must not be empty"));
+        }
+        if client
+            .tls_client_auth_subject_dn
+            .as_deref()
+            .is_some_and(str::is_empty)
+        {
+            return Err(format!(
+                "client {id:?}: tls_client_auth_subject_dn must not be empty"
+            ));
         }
         if client.is_public() {
             if client.client_secret.is_some() {
@@ -496,9 +639,29 @@ impl Seed {
                     "client {id:?}: a private_key_jwt client must not carry a secret"
                 ));
             }
+        } else if client.is_tls_client_auth() {
+            if client.client_secret.is_some() {
+                return Err(format!(
+                    "client {id:?}: a tls_client_auth client must not carry a secret"
+                ));
+            }
+            if client
+                .tls_client_auth_subject_dn
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                return Err(format!(
+                    "client {id:?}: token_endpoint_auth_method tls_client_auth requires tls_client_auth_subject_dn"
+                ));
+            }
         } else if client.client_secret.is_none() {
             return Err(format!(
                 "client {id:?}: a confidential client needs client_secret (or set public: true)"
+            ));
+        }
+        if !client.is_tls_client_auth() && client.tls_client_auth_subject_dn.is_some() {
+            return Err(format!(
+                "client {id:?}: tls_client_auth_subject_dn is only valid with tls_client_auth"
             ));
         }
         match (&client.jwks, client.is_private_key_jwt()) {
@@ -652,6 +815,9 @@ pub async fn apply(seed: &Seed, storage: &DynStorage) -> Result<Applied, String>
         if let Some(jwks) = &seeded.jwks {
             client.jwks = jwks.to_string();
         }
+        if let Some(subject_dn) = &seeded.tls_client_auth_subject_dn {
+            client.tls_client_certificate_subject_dn = subject_dn.clone();
+        }
         storage
             .save_client(&client)
             .await
@@ -793,7 +959,7 @@ users:
 
     fn rejects(text: &str, needle: &str) {
         let err = Seed::parse(text).expect_err("seed must be rejected");
-        assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+        assert!(err.contains(needle), "seed rejection missing {needle:?}");
     }
 
     #[test]
@@ -804,10 +970,13 @@ users:
             "issuer: http://x\nclients: []\nusers: []\n",
             "at least one client",
         );
-        // additionalProperties: false at every level.
-        rejects(&format!("{VALID}extra: 1\n"), "unknown field");
+        // additionalProperties: false inside recognized nested structures (users, signingKeys, mtls).
         rejects(
-            &VALID.replace("client_id: client-a", "client_id: client-a\n    bogus: 1"),
+            &VALID.replace("username: alice", "username: alice\n    bogus: 1"),
+            "unknown field",
+        );
+        rejects(
+            &format!("{VALID}mtls:\n  client_ca: \"-----BEGIN CERTIFICATE-----\\nAAAA\\n-----END CERTIFICATE-----\"\n  extra: 1\n"),
             "unknown field",
         );
         // required keys
@@ -934,7 +1103,11 @@ users:
         );
         rejects(
             &VALID.replace("client_secret_basic", "tls_client_auth"),
-            "not supported",
+            "must not carry a secret",
+        );
+        rejects(
+            "issuer: http://x\nclients:\n  - client_id: m\n    token_endpoint_auth_method: tls_client_auth\n    redirect_uris: [https://c/cb]\nusers:\n  - {username: u, password: p}\n",
+            "requires tls_client_auth_subject_dn",
         );
         rejects(
             &VALID.replace(
@@ -1095,5 +1268,108 @@ users:
             "seed-hs"
         );
         assert!(ks.find("hs256-initial").is_none());
+    }
+
+    #[test]
+    fn seed_v1_validates_seed_version_and_ignores_unknown_top_level_sections() {
+        // D-SEED-1: seed_version: 1 accepted; anything else rejected.
+        let v1 = Seed::parse(&format!("seed_version: 1\n{VALID}")).expect("seed_version 1 ok");
+        assert_eq!(v1.clients.len(), 2);
+
+        for bad in [
+            "seed_version: 2\n",
+            "seed_version: 0\n",
+            "seed_version: \"1\"\n",
+            "seed_version: 1.5\n",
+            "seed_version: true\n",
+        ] {
+            let err =
+                Seed::parse(&format!("{bad}{VALID}")).expect_err("must reject bad seed_version");
+            assert!(
+                err.contains("seed_version"),
+                "expected seed_version rejection message"
+            );
+        }
+
+        // D-SEED-2: unknown top-level sections are ignored without failing.
+        let with_unknown = format!(
+            "{VALID}protected_resources:\n  - resource: https://resource.example.com/r1\nfuture_section: {{foo: bar}}\n"
+        );
+        let parsed = Seed::parse(&with_unknown).expect("unknown top-level sections ignored");
+        assert_eq!(parsed.clients.len(), 2);
+    }
+
+    #[test]
+    fn seed_v1_skips_unsupported_clients_whole_under_d_seed_3() {
+        let with_unsupported = VALID.replace(
+            "users:",
+            "  - client_id: client-future\n    token_endpoint_auth_method: client_secret_basic\n    client_secret: s\n    redirect_uris: [https://client.example/cb]\n    backchannel_logout_uri: http://127.0.0.1:8099/bcl\n  - client_id: client-unknown-auth\n    token_endpoint_auth_method: future_auth_method\n    redirect_uris: [https://client.example/cb]\nusers:",
+        );
+        let seed = Seed::parse(&with_unsupported).expect("unsupported clients skipped whole");
+        let ids: Vec<_> = seed.clients.iter().map(|c| c.client_id.as_str()).collect();
+        assert_eq!(ids, vec!["client-a", "pub"]);
+    }
+
+    #[tokio::test]
+    async fn seed_v1_accepts_mtls_client_and_canonical_v1_seed_shape() {
+        let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+            .await
+            .unwrap();
+        storage.init().await.unwrap();
+
+        let canonical = r#"
+seed_version: 1
+issuer: http://localhost:8080
+clients:
+  - client_id: client-a
+    client_secret: test-only-secret
+    token_endpoint_auth_method: client_secret_basic
+    redirect_uris: ["https://client.example/callback"]
+    grant_types: [authorization_code, refresh_token]
+    scopes: [openid, read, email, profile]
+  - client_id: client-mtls
+    token_endpoint_auth_method: tls_client_auth
+    tls_client_auth_subject_dn: "CN=client-mtls,O=oauth2-conformance"
+    tls_client_certificate_bound_access_tokens: true
+    redirect_uris: ["https://client.example/callback"]
+    grant_types: [authorization_code, client_credentials]
+    scopes: [openid, read]
+users:
+  - username: alice
+    password: test-only-password
+    email: alice@conformance.invalid
+    acr_levels:
+      - urn:example:acr:basic
+      - urn:mace:incommon:iap:silver
+    auto_approve_clients:
+      - client-a
+      - client-mtls
+mtls:
+  client_ca: |
+    -----BEGIN CERTIFICATE-----
+    MIIBZjCCARigAwIBAgIBATAFBgMrZXAwKjEoMCYGA1UEAwwfb2F1dGgyLWNvbmZv
+    cm1hbmNlIG1UTFMgdGVzdCBDQTAeFw0yNjExMjkyMjQyNDhaFw0zNjExMjYyMjQy
+    NDhaMCoxKDAmBgNVBAMMH29hdXRoMi1jb25mb3JtYW5jZSBtVExTIHRlc3QgQ0Ew
+    KjAFBgMrZXADIQCadaemLroLoYOB/ndkGQEACD2ryCulxFDAYjjLLNliDaNjMGEw
+    HQYDVR0OBBYEFNMSnD7Wy4Fubmaq5B9Hx67PTry0MB8GA1UdIwQYMBaAFNMSnD7W
+    y4Fubmaq5B9Hx67PTry0MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEG
+    MAUGAytlcANBAGo6t+mIwSregjtUjpCyGKn+NpYhf35TRLZ9kVFrED4R3iJDw3If
+    LWVohKHacCbQmggNGh3VB9ml+Xy739mMDAM=
+    -----END CERTIFICATE-----
+protected_resources:
+  - resource: https://resource.example.com/resource1
+    scopes: [read]
+    allowed_clients: [client-a]
+"#;
+        let seed = Seed::parse(canonical).expect("canonical v1 seed must parse");
+        let applied = apply(&seed, &storage).await.unwrap();
+        assert_eq!(applied.clients, 2);
+        let mtls = storage.get_client("client-mtls").await.unwrap().unwrap();
+        assert_eq!(mtls.token_endpoint_auth_method, "tls_client_auth");
+        assert_eq!(
+            mtls.tls_client_certificate_subject_dn,
+            "CN=client-mtls,O=oauth2-conformance"
+        );
+        assert!(mtls.client_secret.is_empty());
     }
 }

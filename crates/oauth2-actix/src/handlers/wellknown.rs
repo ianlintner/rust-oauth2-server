@@ -344,6 +344,28 @@ pub async fn userinfo(
 
     match token_result {
         Ok(token) => {
+            // RFC 8705 §3: enforce client-certificate confirmation (`cnf.x5t#S256`)
+            // when the access token is sender-constrained to an mTLS certificate.
+            if let Some(expected_x5t) = token
+                .cnf_value()
+                .and_then(|c| c.get("x5t#S256").and_then(|v| v.as_str()).map(str::to_string))
+            {
+                let presented_x5t = req
+                    .headers()
+                    .get("X-Client-Cert-Thumbprint")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if presented_x5t != Some(expected_x5t.as_str()) {
+                    return Ok(HttpResponse::Unauthorized()
+                        .insert_header(("WWW-Authenticate", "Bearer error=\"invalid_token\""))
+                        .json(json!({
+                            "error": "invalid_token",
+                            "error_description": "Client certificate thumbprint mismatch or missing"
+                        })));
+                }
+            }
+
             let Some(subject) = token.user_id.clone() else {
                 return Ok(HttpResponse::Unauthorized()
                     .insert_header((
