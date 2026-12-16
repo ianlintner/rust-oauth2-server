@@ -808,14 +808,20 @@ pub async fn update_client_configuration(
     }
     client.updated_at = chrono::Utc::now();
 
-    let updated = client_actor
-        .send(UpdateClient {
-            client,
-            new_client_secret: new_client_secret.clone(),
-            span: tracing::Span::current(),
-        })
-        .await
-        .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))??;
+    let updated = match resolve_update_client_result(
+        &req,
+        client_actor
+            .send(UpdateClient {
+                client,
+                new_client_secret: new_client_secret.clone(),
+                span: tracing::Span::current(),
+            })
+            .await,
+    ) {
+        Ok(updated) => updated,
+        Err(RegistrationAuthError::Unauthorized(resp)) => return Ok(*resp),
+        Err(RegistrationAuthError::Other(err)) => return Err(err),
+    };
 
     let mut resp = ClientRegistrationResponse::from_client(&updated, &oidc_config.issuer);
     // The stored record holds a verifier (protected at rest), not a usable
@@ -826,6 +832,25 @@ pub async fn update_client_configuration(
     }
     resp.registration_access_token = presented_registration_token(&req);
     Ok(HttpResponse::Ok().json(resp))
+}
+
+fn resolve_update_client_result(
+    req: &HttpRequest,
+    res: Result<Result<oauth2_core::Client, OAuth2Error>, actix::MailboxError>,
+) -> Result<oauth2_core::Client, RegistrationAuthError> {
+    match res {
+        Ok(Ok(updated)) => Ok(updated),
+        Ok(Err(err)) if err.error == "invalid_client" => Err(registration_unauthorized_response(
+            req,
+            Some("invalid_token"),
+            err,
+        )),
+        Ok(Err(err)) => Err(RegistrationAuthError::Other(err)),
+        Err(e) => Err(RegistrationAuthError::Other(OAuth2Error::new(
+            "server_error",
+            Some(&e.to_string()),
+        ))),
+    }
 }
 
 /// `DELETE /connect/register/{client_id}` — RFC 7592 §2.3 delete client.
@@ -1064,5 +1089,49 @@ mod redirect_uri_validation_tests {
             );
         }
         assert!(super::validate_registration(&reg_with_logout_uris(None, None)).is_ok());
+    }
+
+    #[test]
+    fn update_client_invalid_client_emits_rfc9728_bearer_challenge() {
+        let oidc = super::OidcConfig {
+            issuer: "https://auth.example.test".to_string(),
+            jwt_secret: "test-secret".to_string(),
+            id_token_alg: "HS256".to_string(),
+            id_token_kid: None,
+            id_token_private_key_pem: None,
+        };
+        let req = actix_web::test::TestRequest::put()
+            .uri("/connect/register/c1")
+            .insert_header(("Host", "attacker.example"))
+            .app_data(actix_web::web::Data::new(oidc))
+            .to_http_request();
+
+        match super::resolve_update_client_result(
+            &req,
+            Ok(Err(super::OAuth2Error::invalid_client("Client not found"))),
+        ) {
+            Err(super::RegistrationAuthError::Unauthorized(resp)) => {
+                assert_eq!(resp.status(), actix_web::http::StatusCode::UNAUTHORIZED);
+                let header = resp
+                    .headers()
+                    .get("www-authenticate")
+                    .expect("WWW-Authenticate header must be present")
+                    .to_str()
+                    .expect("ASCII header");
+                assert!(header.starts_with("Bearer "), "got: {header}");
+                assert!(
+                    header.contains(
+                        "resource_metadata=\"https://auth.example.test/.well-known/oauth-protected-resource\""
+                    ),
+                    "got: {header}"
+                );
+                assert!(header.contains("error=\"invalid_token\""), "got: {header}");
+                assert!(!header.contains("attacker.example"), "got: {header}");
+            }
+            Err(super::RegistrationAuthError::Other(err)) => {
+                panic!("expected Unauthorized response, got Other({err:?})")
+            }
+            Ok(_) => panic!("expected Unauthorized response, got Ok"),
+        }
     }
 }
