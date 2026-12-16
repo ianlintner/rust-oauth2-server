@@ -789,3 +789,103 @@ async fn wave4_rfc9728_subjectless_token_challenge_has_resource_metadata() {
     assert!(value.contains("error=\"invalid_token\""), "got: {value}");
     assert!(!value.contains("attacker.example"));
 }
+
+/// RFC 9728 §5.1 + RFC 8705 §3 + RFC 6750 §3.1: an access token whose
+/// `cnf.x5t#S256` does not match the presented client certificate thumbprint
+/// must produce a 401 challenge carrying both `error="invalid_token"` and
+/// `resource_metadata` derived from `OidcConfig.issuer` (never the Host header).
+#[actix_web::test]
+async fn wave4_rfc9728_mtls_thumbprint_mismatch_challenge_has_resource_metadata() {
+    let config = oidc_config();
+    let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .expect("create storage");
+    storage.init().await.expect("init storage");
+    let client = oauth2_core::Client::new(
+        "mtls-client".to_string(),
+        "secret".to_string(),
+        vec!["https://unused.example/cb".to_string()],
+        vec!["authorization_code".to_string()],
+        "openid".to_string(),
+        "mTLS Client".to_string(),
+    );
+    storage.save_client(&client).await.expect("save client");
+    let user = oauth2_core::User::new(
+        "user-wave4".to_string(),
+        "hash".to_string(),
+        "user-wave4@example.test".to_string(),
+    );
+    storage.save_user(&user).await.expect("save user");
+    let user_id = user.id.clone();
+    let actor = oauth2_actix::actors::TokenActor::new(
+        storage,
+        config.jwt_secret.clone(),
+        config.issuer.clone(),
+    )
+    .start();
+    let pool = TokenActorPool::new(vec![actor]);
+    let token = pool
+        .route("mtls-client")
+        .send(oauth2_actix::actors::CreateToken {
+            user_id: Some(user_id),
+            client_id: "mtls-client".to_string(),
+            scope: "openid".to_string(),
+            include_refresh: false,
+            token_family: None,
+            resources: Vec::new(),
+            cnf: Some(serde_json::json!({"x5t#S256": "expected-thumbprint"})),
+            authorization_details: None,
+            act: None,
+            ttl_override_secs: None,
+            sub_profile: None,
+            txn: None,
+            span: tracing::Span::current(),
+        })
+        .await
+        .expect("send create token")
+        .expect("create token");
+    let app = userinfo_app!(pool, config.clone());
+
+    // Present a different certificate thumbprint and a spoofed Host.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/oauth/userinfo")
+            .insert_header(("Host", "attacker.example"))
+            .insert_header(("Authorization", format!("Bearer {}", token.access_token)))
+            .insert_header(("X-Client-Cert-Thumbprint", "different-thumbprint"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401, "thumbprint mismatch must be rejected");
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &config.issuer);
+    assert!(value.contains("error=\"invalid_token\""), "got: {value}");
+    assert!(!value.contains("attacker.example"));
+
+    // The same holds when no client certificate is presented at all.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/oauth/userinfo")
+            .insert_header(("Host", "attacker.example"))
+            .insert_header(("Authorization", format!("Bearer {}", token.access_token)))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401, "missing client cert must be rejected");
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &config.issuer);
+    assert!(value.contains("error=\"invalid_token\""), "got: {value}");
+    assert!(!value.contains("attacker.example"));
+}
