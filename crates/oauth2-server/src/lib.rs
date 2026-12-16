@@ -4,7 +4,7 @@ use actix_files::Files;
 use actix_session::{config::PersistentSession, storage::CookieSessionStore, SessionMiddleware};
 use actix_web::body::MessageBody;
 use actix_web::cookie::{time::Duration as CookieDuration, SameSite};
-use actix_web::dev::{ServiceRequest, ServiceResponse};
+use actix_web::dev::{Service as _, ServiceRequest, ServiceResponse};
 use actix_web::middleware::Condition;
 use actix_web::{cookie::Key, middleware as actix_middleware, web, App, HttpResponse, HttpServer};
 use oauth2_core::models::key_set::{Algorithm as KeyAlgorithm, KeySet, SigningKey};
@@ -19,6 +19,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 pub mod conformance;
+pub mod conformance_mtls;
 
 /// The known-insecure default seed password shipped with the server.
 pub const INSECURE_DEFAULT_SEED_PASSWORD: &str = "changeme";
@@ -426,13 +427,39 @@ pub async fn run() -> std::io::Result<()> {
     // Conformance test mode (off by default). Every failure here aborts
     // startup: the guard and the seed parse run before any storage is opened.
     let conformance_seed = conformance_seed_from_env(&config)?;
-    if let Some(seed) = &conformance_seed {
+    let (conformance_mtls_listener, mtls_proxy_secret) = if let Some(seed) = &conformance_seed {
         // The seeded issuer is authoritative for `iss` and discovery.
         config.server.public_url = Some(seed.issuer.clone());
         tracing::warn!(
             "CONFORMANCE MODE ENABLED: seeded test credentials are active; never run this in production"
         );
-    }
+        let invalid = |e: String| {
+            tracing::error!("FATAL: {e}");
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+        };
+        if let Some(mtls_cfg) =
+            conformance_mtls::config_from_env(|k| std::env::var(k).ok(), seed).map_err(invalid)?
+        {
+            let token = conformance_mtls::generate_proxy_token().map_err(invalid)?;
+            let listener =
+                conformance_mtls::MtlsListener::bind(&mtls_cfg, token.clone()).map_err(invalid)?;
+            (Some(listener), Some(Arc::new(token)))
+        } else {
+            (None, None)
+        }
+    } else {
+        if std::env::var(conformance_mtls::MTLS_ADDR_ENV)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            tracing::warn!(
+                "{} is set but {} is off; conformance mTLS listener is ignored",
+                conformance_mtls::MTLS_ADDR_ENV,
+                conformance::MODE_ENV
+            );
+        }
+        (None, None)
+    };
 
     // Load social login configuration from the already-merged HOCON+env
     // startup config. Env-only fallback must also be checked so a bad override
@@ -1241,6 +1268,9 @@ pub async fn run() -> std::io::Result<()> {
         // than re-reading raw env vars or counting unused/dangling overrides.
         let has_override = social_config.has_effective_endpoint_override();
         controls.set_provider_base_url_configurable(has_override);
+        if let Some(ref listener) = conformance_mtls_listener {
+            controls.set_mtls_base_url(Some(listener.base_url.clone()));
+        }
         controls
     });
     let dpop_nonce_issuer =
@@ -1251,8 +1281,11 @@ pub async fn run() -> std::io::Result<()> {
         config.jwt.key_rotation_grace_hours,
     );
 
+    let mtls_proxy_secret_for_server = mtls_proxy_secret.clone();
+
     // Start HTTP server
     let mut server = HttpServer::new(move || {
+        let mtls_proxy_secret_for_app = mtls_proxy_secret_for_server.clone();
         let cors = {
             let origins = server_config.allowed_origins.clone();
             let mut cors_builder = Cors::default()
@@ -1380,6 +1413,27 @@ pub async fn run() -> std::io::Result<()> {
                 config.server.enforce_https,
                 config.server.trust_proxy_headers,
             ))
+            // When conformance mTLS proxy is active, strip client-cert headers on requests
+            // that did not pass through the local TLS-terminating mTLS listener.
+            .wrap_fn(move |mut req, srv| {
+                if let Some(ref secret) = mtls_proxy_secret_for_app {
+                    let valid = req
+                        .headers()
+                        .get(conformance_mtls::INTERNAL_PROXY_TOKEN_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v == secret.as_str());
+                    req.headers_mut().remove(actix_web::http::header::HeaderName::from_static(
+                        conformance_mtls::INTERNAL_PROXY_TOKEN_HEADER,
+                    ));
+                    if !valid {
+                        for hdr in conformance_mtls::CLIENT_CERT_HEADER_NAMES {
+                            req.headers_mut()
+                                .remove(actix_web::http::header::HeaderName::from_static(hdr));
+                        }
+                    }
+                }
+                srv.call(req)
+            })
             // Shared state
             .app_data(web::Data::new(token_pool.clone()))
             .app_data(web::Data::new(client_actor.clone()))
@@ -1941,7 +1995,33 @@ pub async fn run() -> std::io::Result<()> {
         server = server.workers(workers);
     }
 
-    let server = server.bind(&bind_addr)?.run();
+    let bound_server = server.bind(&bind_addr)?;
+    if let Some(mtls_listener) = conformance_mtls_listener {
+        let upstream_addr = bound_server
+            .addrs()
+            .first()
+            .map(|addr| {
+                let ip = match addr.ip() {
+                    std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    }
+                    std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                    }
+                    other => other,
+                };
+                std::net::SocketAddr::new(ip, addr.port()).to_string()
+            })
+            .unwrap_or_else(|| bind_addr.clone());
+        tracing::info!(
+            mtls_addr = %mtls_listener.local_addr,
+            mtls_base_url = %mtls_listener.base_url,
+            upstream_addr = %upstream_addr,
+            "Conformance RFC 8705 mTLS listener ready"
+        );
+        actix_web::rt::spawn(mtls_listener.serve(upstream_addr));
+    }
+    let server = bound_server.run();
 
     server.await?;
 

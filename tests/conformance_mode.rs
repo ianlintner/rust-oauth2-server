@@ -394,7 +394,26 @@ fn invalid_or_missing_seed_fails_closed() {
         ],
     ));
     assert!(!ok);
-    assert!(out.contains("seed schema violation"), "{out}");
+    assert!(
+        out.contains("clients must contain at least one client"),
+        "{out}"
+    );
+
+    let bad_ver = dir.path().join("bad-ver.yaml");
+    std::fs::write(
+        &bad_ver,
+        "seed_version: 2\nissuer: http://x\nclients: []\nusers: []\n",
+    )
+    .unwrap();
+    let (ok, out) = run_expecting_exit(command(
+        port,
+        &[
+            ("OAUTH2_CONFORMANCE_MODE", "1"),
+            ("OAUTH2_CONFORMANCE_SEED", bad_ver.to_str().unwrap()),
+        ],
+    ));
+    assert!(!ok);
+    assert!(out.contains("unsupported seed_version"), "{out}");
 }
 
 // ── SUT interface v2 (contract §7): capabilities + DPoP nonce mode ──────────
@@ -744,5 +763,304 @@ async fn v2_storage_fault_rejects_bad_bodies_without_changing_state() {
             .status(),
         200,
         "bad bodies must not toggle the fault"
+    );
+}
+
+// ── SUT interface v2 §7.6: conformance mTLS listener ─────────────────────────
+
+#[tokio::test]
+async fn v2_mtls_listener_enforces_client_certs_and_advertises_capability() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest, Sha256};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+
+    let run_openssl = |args: &[&str]| {
+        let out = Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("openssl binary available");
+        assert!(
+            out.status.success(),
+            "openssl {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // 1. CA key + self-signed CA cert
+    let ca_key = p.join("ca.key.pem");
+    let ca_cert = p.join("ca.pem");
+    run_openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_cert.to_str().unwrap(),
+        "-days",
+        "30",
+        "-subj",
+        "/CN=test-mtls-ca",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+
+    // 2. Server cert (SAN=IP:127.0.0.1,DNS:localhost) signed by CA
+    let srv_key = p.join("server.key.pem");
+    let srv_csr = p.join("server.csr");
+    let srv_ext = p.join("server.ext");
+    let srv_cert = p.join("server.pem");
+    std::fs::write(
+        &srv_ext,
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+    run_openssl(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        srv_key.to_str().unwrap(),
+        "-out",
+        srv_csr.to_str().unwrap(),
+        "-subj",
+        "/CN=localhost",
+    ]);
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        srv_csr.to_str().unwrap(),
+        "-CA",
+        ca_cert.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out",
+        srv_cert.to_str().unwrap(),
+        "-days",
+        "30",
+        "-extfile",
+        srv_ext.to_str().unwrap(),
+    ]);
+
+    // 3. Two CA-trusted client certs: matching DN and wrong DN
+    let cli_ext = p.join("client.ext");
+    std::fs::write(
+        &cli_ext,
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n",
+    )
+    .unwrap();
+    let issue_client = |name: &str, subj: &str| {
+        let key = p.join(format!("{name}.key.pem"));
+        let csr = p.join(format!("{name}.csr"));
+        let cert = p.join(format!("{name}.pem"));
+        let der = p.join(format!("{name}.der"));
+        run_openssl(&[
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            csr.to_str().unwrap(),
+            "-subj",
+            subj,
+        ]);
+        run_openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            csr.to_str().unwrap(),
+            "-CA",
+            ca_cert.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            cert.to_str().unwrap(),
+            "-days",
+            "30",
+            "-extfile",
+            cli_ext.to_str().unwrap(),
+        ]);
+        run_openssl(&[
+            "x509",
+            "-in",
+            cert.to_str().unwrap(),
+            "-outform",
+            "DER",
+            "-out",
+            der.to_str().unwrap(),
+        ]);
+        (cert, key, der)
+    };
+    let (cert_a, key_a, der_a) = issue_client("client-a", "/O=oauth2-conformance/CN=client-mtls");
+    let (cert_wrong, key_wrong, _) =
+        issue_client("client-wrong", "/O=oauth2-conformance/CN=client-wrong-dn");
+
+    let ca_pem = std::fs::read_to_string(&ca_cert).unwrap();
+    let indented_ca = ca_pem
+        .lines()
+        .map(|l| format!("    {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let http_port = free_port();
+    let mtls_port = free_port();
+    let base = format!("http://127.0.0.1:{http_port}");
+    let mtls_base = format!("https://127.0.0.1:{mtls_port}");
+    let mtls_addr = format!("127.0.0.1:{mtls_port}");
+    let seed_path = p.join("seed-mtls.yaml");
+    std::fs::write(
+        &seed_path,
+        format!(
+            "seed_version: 1
+issuer: {base}
+mtls:
+  client_ca: |
+{indented_ca}
+clients:
+  - client_id: client-mtls
+    token_endpoint_auth_method: tls_client_auth
+    tls_client_auth_subject_dn: \"CN=client-mtls,O=oauth2-conformance\"
+    tls_client_certificate_bound_access_tokens: true
+    redirect_uris: [https://client.example/callback]
+    grant_types: [authorization_code, client_credentials]
+    scopes: [openid, read]
+users:
+  - username: alice
+    password: test-only-password
+"
+        ),
+    )
+    .unwrap();
+
+    let mut server = Server(
+        command(
+            http_port,
+            &[
+                ("OAUTH2_CONFORMANCE_MODE", "1"),
+                ("OAUTH2_CONFORMANCE_SEED", seed_path.to_str().unwrap()),
+                ("OAUTH2_CONFORMANCE_MTLS_ADDR", &mtls_addr),
+                ("OAUTH2_CONFORMANCE_MTLS_CERT", srv_cert.to_str().unwrap()),
+                ("OAUTH2_CONFORMANCE_MTLS_KEY", srv_key.to_str().unwrap()),
+                ("OAUTH2_CONFORMANCE_MTLS_BASE_URL", &mtls_base),
+                ("OAUTH2_ENV", "test"),
+            ],
+        )
+        .spawn()
+        .unwrap(),
+    );
+    wait_ready(&base, &mut server).await;
+
+    // Capabilities advertises `mtls` and `mtls.base_url`.
+    let caps: serde_json::Value = http()
+        .get(format!("{base}/conformance/capabilities"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        caps["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "mtls"),
+        "expected mtls capability in {caps}"
+    );
+    assert_eq!(caps["mtls"]["base_url"], mtls_base);
+
+    let root_ca = reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap();
+    let build_mtls_client = |cert_path: Option<&std::path::Path>,
+                             key_path: Option<&std::path::Path>| {
+        let mut builder = reqwest::Client::builder()
+            .add_root_certificate(root_ca.clone())
+            .redirect(reqwest::redirect::Policy::none());
+        if let (Some(cp), Some(kp)) = (cert_path, key_path) {
+            let mut combined = std::fs::read(cp).unwrap();
+            combined.push(b'\n');
+            combined.extend_from_slice(&std::fs::read(kp).unwrap());
+            let ident = reqwest::Identity::from_pem(&combined).unwrap();
+            builder = builder.identity(ident);
+        }
+        builder.build().unwrap()
+    };
+
+    // Valid client cert A succeeds and returns a JWT with matching cnf.x5t#S256.
+    let cli_a = build_mtls_client(Some(&cert_a), Some(&key_a));
+    let ok_resp = cli_a
+        .post(format!("{mtls_base}/oauth/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("grant_type=client_credentials&client_id=client-mtls")
+        .send()
+        .await
+        .unwrap();
+    let ok_status = ok_resp.status();
+    let ok_json: serde_json::Value = ok_resp.json().await.unwrap();
+    assert_eq!(ok_status, 200, "mTLS token failed: {ok_json}");
+    let at = ok_json["access_token"].as_str().unwrap();
+    let payload_b64 = at.split('.').nth(1).unwrap();
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).unwrap();
+    let payload_json: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
+    let expected_x5t = URL_SAFE_NO_PAD.encode(Sha256::digest(std::fs::read(&der_a).unwrap()));
+    assert_eq!(payload_json["cnf"]["x5t#S256"], expected_x5t);
+
+    // Wrong Subject DN cert fails at app level with 401 invalid_client.
+    let cli_wrong = build_mtls_client(Some(&cert_wrong), Some(&key_wrong));
+    let wrong_resp = cli_wrong
+        .post(format!("{mtls_base}/oauth/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("grant_type=client_credentials&client_id=client-mtls")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_resp.status(), 401);
+    let wrong_json: serde_json::Value = wrong_resp.json().await.unwrap();
+    assert_eq!(wrong_json["error"], "invalid_client");
+
+    // No client cert completes TLS handshake (`allow_unauthenticated`) and fails cleanly (401).
+    let cli_none = build_mtls_client(None, None);
+    let no_cert_resp = cli_none
+        .post(format!("{mtls_base}/oauth/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("grant_type=client_credentials&client_id=client-mtls")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_cert_resp.status(), 401);
+
+    // Plain HTTP port strips spoofed X-Client-Cert-Thumbprint / X-SSL-Client-S-DN headers.
+    let spoof_resp = http()
+        .post(format!("{base}/oauth/token"))
+        .header("X-Client-Cert-Thumbprint", &expected_x5t)
+        .header("X-SSL-Client-S-DN", "CN=client-mtls,O=oauth2-conformance")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("grant_type=client_credentials&client_id=client-mtls")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        spoof_resp.status(),
+        401,
+        "spoofed client cert headers on plain HTTP must be stripped when mTLS proxy is active"
     );
 }

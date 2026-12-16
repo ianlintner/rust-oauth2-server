@@ -860,7 +860,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ianlintner/oauth2-conformance
-          ref: c10e6d15c9d3f5fd666d847365a3d97c7cb0c463 # contract main (keep in sync with conformance.yaml)
+          ref: d033aeb5e9c000a143511317d9306d419a8252a3 # contract main (keep in sync with conformance.yaml)
           path: .conformance-contract
           persist-credentials: false
 
@@ -878,8 +878,15 @@ jobs:
       - name: Build server
         run: cargo build --locked
 
-      - name: Start server in conformance mode
+      - name: Generate mTLS fixtures and start server in conformance mode
         run: |
+          mkdir -p "$RUNNER_TEMP/mtls-fixtures"
+          python3 "$GITHUB_WORKSPACE/.conformance-contract/examples/mtls/generate.py" \
+            --out "$RUNNER_TEMP/mtls-fixtures" \
+            --seed "$GITHUB_WORKSPACE/.conformance-contract/examples/seed.yaml" \
+            --base-url "https://127.0.0.1:8443"
+          cat "$GITHUB_WORKSPACE/conformance/sut-config.operations.yaml" >> "$RUNNER_TEMP/mtls-fixtures/sut-config.yaml"
+
           # The social-login harness needs google configured and github known
           # but unconfigured. Start from a scratch cwd with no application.conf:
           # the HOCON provider stubs otherwise make an unconfigured github
@@ -887,14 +894,19 @@ jobs:
           mkdir -p "$RUNNER_TEMP/conformance-server"
           cd "$RUNNER_TEMP/conformance-server"
           OAUTH2_CONFORMANCE_SEED="$GITHUB_WORKSPACE/.conformance-contract/examples/seed.yaml" \
+          OAUTH2_CONFORMANCE_MTLS_ADDR="127.0.0.1:8443" \
+          OAUTH2_CONFORMANCE_MTLS_CERT="$RUNNER_TEMP/mtls-fixtures/server.pem" \
+          OAUTH2_CONFORMANCE_MTLS_KEY="$RUNNER_TEMP/mtls-fixtures/server.key.pem" \
+          OAUTH2_CONFORMANCE_MTLS_BASE_URL="https://127.0.0.1:8443" \
           OAUTH2_GOOGLE_CLIENT_ID=conformance-dummy-client \
           OAUTH2_GOOGLE_CLIENT_SECRET=conformance-dummy-secret \
           OAUTH2_GOOGLE_BASE_URL=http://127.0.0.1:8098 \
             "$GITHUB_WORKSPACE/target/debug/rust_oauth2_server" > "$RUNNER_TEMP/server.log" 2>&1 &
           echo $! > "$GITHUB_WORKSPACE/server.pid"
-          # Wait for readiness (/health is 200 only after the seed is applied).
+          # Wait for readiness on both HTTP and mTLS listeners (/health is 200 only after the seed is applied).
           for _ in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:8080/health > /dev/null; then
+            if curl -sf http://127.0.0.1:8080/health > /dev/null && \
+               curl -sf --cacert "$RUNNER_TEMP/mtls-fixtures/ca.pem" https://127.0.0.1:8443/health > /dev/null; then
               echo "server ready"
               exit 0
             fi
@@ -924,7 +936,7 @@ jobs:
               --scenarios ../scenarios \
               --profile "$profile" \
               --implementation rust-oauth2-server \
-              --sut-config "$GITHUB_WORKSPACE/conformance/sut-config.operations.yaml" \
+              --sut-config "$RUNNER_TEMP/mtls-fixtures/sut-config.yaml" \
               --report "$report" || fail=1
             # The runner records a failing `reference-deviation` scenario as
             # deferred, not failed. conformance.yaml accepts no deviations, so
