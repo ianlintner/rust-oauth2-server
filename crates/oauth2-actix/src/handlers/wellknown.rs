@@ -38,6 +38,7 @@ pub async fn openid_configuration(
     config: Option<web::Data<oauth2_config::Config>>,
     agent: Option<web::Data<oauth2_config::AgentConfig>>,
     storage: Option<web::Data<DynStorage>>,
+    keyset: Option<web::Data<Arc<RwLock<KeySet>>>>,
 ) -> Result<HttpResponse> {
     let base = oidc.issuer.trim_end_matches('/');
     let public_introspection = config
@@ -51,11 +52,38 @@ pub async fn openid_configuration(
     } else {
         ["HS256"]
     };
-    let introspection_auth_methods = if public_introspection {
-        vec!["none", "client_secret_basic", "client_secret_post"]
-    } else {
-        vec!["client_secret_basic", "client_secret_post"]
+
+    // RFC 9701 §7 (SHOULD): advertise the algorithms the AS can use to sign
+    // introspection-JWT responses. The endpoint signs only with the current
+    // asymmetric key (see `handlers::token::build_introspection_response`), so
+    // this is non-empty exactly when a current RS256 key is present. When it is
+    // absent the endpoint serves the plain JSON form instead, and we advertise
+    // nothing rather than an algorithm we would not sign with.
+    let introspection_signing_algs: Vec<&str> = match keyset.as_ref() {
+        Some(ks) => {
+            let guard = ks.read().await;
+            if guard.current_for_alg(KeyAlgorithm::RS256).is_some() {
+                vec!["RS256"]
+            } else {
+                Vec::new()
+            }
+        }
+        // No KeySet wired (e.g. legacy inline test apps): the signer cannot
+        // produce a verifiable introspection JWT without a current asymmetric
+        // key, so advertise nothing rather than an algorithm we would not sign
+        // with (mirrors build_introspection_response's 406 refusal).
+        None => Vec::new(),
     };
+    // RFC 9701 §8.2: once a current asymmetric introspection signing key is
+    // published, every introspection request MUST be authenticated, even if
+    // `public_introspection` is set. Legacy anonymous JSON (`none`) is only
+    // advertised when `public_introspection` is on and no signing key is active.
+    let introspection_auth_methods =
+        if public_introspection && introspection_signing_algs.is_empty() {
+            vec!["none", "client_secret_basic", "client_secret_post"]
+        } else {
+            vec!["client_secret_basic", "client_secret_post"]
+        };
 
     // RFC 8693 token-exchange + agent/A2A (Phase 7) grant types.
     let mut grant_types_supported: Vec<&str> = vec![
@@ -108,6 +136,7 @@ pub async fn openid_configuration(
         "grant_types_supported": grant_types_supported,
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": id_token_algs,
+        "introspection_signing_alg_values_supported": introspection_signing_algs,
         "token_endpoint_auth_methods_supported": [
             "client_secret_basic",
             "client_secret_post",

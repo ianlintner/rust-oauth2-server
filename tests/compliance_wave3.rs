@@ -15,8 +15,35 @@ use actix_web::{
 
 use oauth2_actix::actors::{CreateToken, TokenActorPool};
 use oauth2_actix::handlers::wellknown::OidcConfig;
+use oauth2_core::models::key_set::{Algorithm as KeyAlgorithm, KeySet, SigningKey};
 use oauth2_core::{Client, IntrospectionResponse, User};
 use oauth2_observability::Metrics;
+use rsa::pkcs1::EncodeRsaPrivateKey;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+const RS256_KID: &str = "seed-rs256";
+
+/// Generate an RS256 key pair and a `KeySet` with the private key as the current
+/// signing key. RFC 9701 introspection JWTs are signed with this key (never the
+/// shared HS256 secret), so the RS256 JWT tests inject it into the app.
+fn rs256_keyset() -> Arc<RwLock<KeySet>> {
+    let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("gen rsa");
+    let pem = private
+        .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+        .expect("encode PEM")
+        .to_string();
+    let mut ks = KeySet::new();
+    ks.add(SigningKey {
+        kid: RS256_KID.to_string(),
+        algorithm: KeyAlgorithm::RS256,
+        key_material: pem.as_bytes().to_vec(),
+        is_current: true,
+        created_at: chrono::Utc::now(),
+        expires_at: None,
+    });
+    Arc::new(RwLock::new(ks))
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -482,6 +509,7 @@ async fn rfc9701_jwt_accept_header_returns_jwt_introspection_response() {
             .app_data(web::Data::new(jwt_secret))
             .app_data(web::Data::new(metrics))
             .app_data(web::Data::new(oidc_config))
+            .app_data(web::Data::new(rs256_keyset()))
             .app_data(web::Data::new(false)) // stateless_validation
             .service(web::scope("/oauth").route(
                 "/introspect",
@@ -643,7 +671,6 @@ async fn rfc9701_jwt_payload_contains_token_introspection_claim() {
         .expect("send")
         .expect("create token");
 
-    let jwt_secret_clone = jwt_secret.clone();
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(token_pool))
@@ -652,6 +679,7 @@ async fn rfc9701_jwt_payload_contains_token_introspection_claim() {
             .app_data(web::Data::new(jwt_secret))
             .app_data(web::Data::new(metrics))
             .app_data(web::Data::new(oidc_config))
+            .app_data(web::Data::new(rs256_keyset()))
             .app_data(web::Data::new(false)) // stateless_validation
             .service(web::scope("/oauth").route(
                 "/introspect",
@@ -672,22 +700,14 @@ async fn rfc9701_jwt_payload_contains_token_introspection_claim() {
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), 200);
 
-    // Decode the JWT and inspect the payload.
+    // Decode the JWT and inspect the payload. The signature is RS256 (RFC 9701)
+    // and verified in the dedicated signed-response test; here we need only the
+    // claims, so use the unverified decoder.
     let jwt_bytes = test::read_body(resp).await;
     let jwt_str = std::str::from_utf8(&jwt_bytes).expect("utf8");
 
-    // Decode without validation to inspect claims (we just issued it with a test secret).
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-    validation.validate_exp = false;
-    validation.validate_aud = false;
-    validation.set_required_spec_claims::<String>(&[]);
-
-    let decoded = jsonwebtoken::decode::<serde_json::Value>(
-        jwt_str,
-        &jsonwebtoken::DecodingKey::from_secret(jwt_secret_clone.as_bytes()),
-        &validation,
-    )
-    .expect("decodable JWT");
+    let decoded = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(jwt_str)
+        .expect("decodable JWT");
 
     let claims = &decoded.claims;
     assert!(
