@@ -7,9 +7,11 @@
 //! These tests verify that the discovery document and new well-known endpoints
 //! advertise the correct Wave 4 capabilities.
 
+use actix::Actor;
 use actix_web::{test, web, App};
 use serde_json::Value;
 
+use oauth2_actix::actors::TokenActorPool;
 use oauth2_actix::handlers::wellknown::OidcConfig;
 
 // ---------------------------------------------------------------------------
@@ -327,4 +329,463 @@ async fn wave4_oidc_claims_request_acr_auth_time_in_claims_supported() {
         claim_strs.contains(&"amr"),
         "claims_supported must include `amr` for Claims Request support"
     );
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9728 §5.1 — resource_metadata in the WWW-Authenticate challenge
+// ---------------------------------------------------------------------------
+
+async fn token_pool(config: &OidcConfig) -> TokenActorPool {
+    let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .expect("create storage");
+    storage.init().await.expect("init storage");
+    let actor = oauth2_actix::actors::TokenActor::new(
+        storage,
+        config.jwt_secret.clone(),
+        config.issuer.clone(),
+    )
+    .start();
+    TokenActorPool::new(vec![actor])
+}
+
+macro_rules! userinfo_app {
+    ($pool:expr, $config:expr) => {
+        test::init_service(
+            App::new()
+                .app_data(web::Data::new($pool))
+                .app_data(web::Data::new($config))
+                .service(web::scope("/oauth").route(
+                    "/userinfo",
+                    web::get().to(oauth2_actix::handlers::wellknown::userinfo),
+                )),
+        )
+        .await
+    };
+}
+
+fn assert_resource_metadata_challenge(value: &str, issuer: &str) {
+    assert!(
+        value.starts_with("Bearer"),
+        "WWW-Authenticate must use the Bearer scheme, got: {value}"
+    );
+    let expected = format!(
+        "resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+        issuer.trim_end_matches('/')
+    );
+    assert!(
+        value.contains(&expected),
+        "WWW-Authenticate must carry {expected}, got: {value}"
+    );
+}
+
+/// RFC 9728 §5.1: A 401 from a protected resource must point the client at
+/// its Protected Resource Metadata document via `resource_metadata`.
+///
+/// @rfc 9728
+/// @section 5.1
+/// @requirement 401 challenges include resource_metadata built from the issuer.
+/// @level MUST
+/// @url https://datatracker.ietf.org/doc/html/rfc9728#section-5.1
+#[actix_web::test]
+async fn wave4_rfc9728_missing_token_challenge_has_resource_metadata() {
+    let config = oidc_config();
+    let app = userinfo_app!(token_pool(&config).await, config.clone());
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/oauth/userinfo").to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &config.issuer);
+}
+
+/// RFC 9728 §5.1 + RFC 6750 §3.1: an invalid token keeps `error=invalid_token`
+/// in the challenge while adding `resource_metadata`.
+///
+/// @rfc 9728
+/// @section 5.1
+#[actix_web::test]
+async fn wave4_rfc9728_invalid_token_challenge_has_resource_metadata() {
+    let config = oidc_config();
+    let app = userinfo_app!(token_pool(&config).await, config.clone());
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/oauth/userinfo")
+            .insert_header(("Authorization", "Bearer not-a-real-token"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &config.issuer);
+    assert!(
+        value.contains("error=\"invalid_token\""),
+        "invalid-token challenge must keep error=invalid_token, got: {value}"
+    );
+}
+
+/// RFC 9728 §5.1: the challenge URL comes from the configured issuer, never
+/// from the request's Host header.
+#[actix_web::test]
+async fn wave4_rfc9728_challenge_ignores_request_host() {
+    let config = oidc_config();
+    let app = userinfo_app!(token_pool(&config).await, config.clone());
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/oauth/userinfo")
+            .insert_header(("Host", "attacker.example"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &config.issuer);
+    assert!(
+        !value.contains("attacker.example"),
+        "challenge must not use the request Host header, got: {value}"
+    );
+}
+
+#[actix_web::test]
+async fn wave4_rfc9728_events_ingest_challenges_have_resource_metadata() {
+    let oidc = oidc_config();
+    let mut cfg = oauth2_config::Config::default();
+    cfg.events.public_ingest = false;
+    cfg.events.ingest_bearer_token = Some("expected-events-token".to_string());
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(oidc.clone()))
+            .app_data(web::Data::new(
+                oauth2_actix::handlers::events::IdempotencyStore::new(
+                    std::time::Duration::from_secs(60),
+                ),
+            ))
+            .app_data(web::Data::new(cfg))
+            .service(web::scope("/events").route(
+                "/ingest",
+                web::post().to(oauth2_actix::handlers::events::ingest),
+            )),
+    )
+    .await;
+
+    let event = oauth2_events::AuthEvent::new(
+        oauth2_events::EventType::TokenCreated,
+        oauth2_events::EventSeverity::Info,
+        Some("user_123".to_string()),
+        Some("client_events".to_string()),
+    );
+    let envelope = oauth2_events::EventEnvelope::from_current_span(event, "compliance_wave4");
+
+    // Missing Bearer token: resource_metadata present, error param omitted.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/events/ingest")
+            .insert_header(("Host", "attacker.example"))
+            .set_json(&envelope)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &oidc.issuer);
+    assert!(
+        !value.contains("error="),
+        "missing-token challenge must omit error, got: {value}"
+    );
+    assert!(!value.contains("attacker.example"));
+
+    // Invalid Bearer token: error="invalid_token" + resource_metadata.
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/events/ingest")
+            .insert_header(("Authorization", "Bearer wrong-events-token"))
+            .set_json(&envelope)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &oidc.issuer);
+    assert!(value.contains("error=\"invalid_token\""), "got: {value}");
+}
+
+#[actix_web::test]
+async fn wave4_rfc9728_admin_guard_invalid_bearer_has_resource_metadata() {
+    let oidc = oidc_config();
+    let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .expect("create storage");
+    storage.init().await.expect("init storage");
+    let dyn_storage: oauth2_ports::storage::DynStorage = storage;
+
+    let session_key = actix_web::cookie::Key::generate();
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(oidc.clone()))
+            .app_data(web::Data::new(dyn_storage))
+            .wrap(actix_session::SessionMiddleware::new(
+                actix_session::storage::CookieSessionStore::default(),
+                session_key,
+            ))
+            .service(
+                web::scope("/admin")
+                    .wrap(oauth2_actix::middleware::admin_guard::AdminGuard)
+                    .route(
+                        "/ping",
+                        web::get().to(|| async { actix_web::HttpResponse::Ok().finish() }),
+                    ),
+            ),
+    )
+    .await;
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/admin/ping")
+            .insert_header(("Host", "attacker.example"))
+            .insert_header(("Authorization", "Bearer bogus-admin-token"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &oidc.issuer);
+    assert!(value.contains("error=\"invalid_token\""), "got: {value}");
+    assert!(!value.contains("attacker.example"));
+}
+
+#[actix_web::test]
+async fn wave4_rfc9728_client_registration_mgmt_challenges_have_resource_metadata() {
+    let oidc = oidc_config();
+    let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .expect("create storage");
+    storage.init().await.expect("init storage");
+    let mut existing = oauth2_core::Client::new(
+        "registered-client".to_string(),
+        "secret".to_string(),
+        vec!["https://client.example/cb".to_string()],
+        vec!["authorization_code".to_string()],
+        "openid".to_string(),
+        "Registered Client".to_string(),
+    );
+    existing.registration_access_token =
+        oauth2_core::at_rest::hash_bearer("real-registration-token");
+    storage
+        .save_client(&existing)
+        .await
+        .expect("seed registered client");
+    let client_actor = oauth2_actix::actors::ClientActor::new(storage).start();
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(oidc.clone()))
+            .app_data(web::Data::new(client_actor))
+            .service(
+                web::scope("/connect")
+                    .route(
+                        "/register/{client_id}",
+                        web::get().to(oauth2_actix::handlers::client::read_client_configuration),
+                    )
+                    .route(
+                        "/register/{client_id}",
+                        web::put().to(oauth2_actix::handlers::client::update_client_configuration),
+                    )
+                    .route(
+                        "/register/{client_id}",
+                        web::delete()
+                            .to(oauth2_actix::handlers::client::delete_client_configuration),
+                    ),
+            ),
+    )
+    .await;
+
+    // Missing token on GET, PUT, DELETE -> 401 with resource_metadata and no error=.
+    let missing_reqs = [
+        test::TestRequest::get()
+            .uri("/connect/register/some-client")
+            .insert_header(("Host", "attacker.example"))
+            .to_request(),
+        test::TestRequest::put()
+            .uri("/connect/register/some-client")
+            .insert_header(("Host", "attacker.example"))
+            .set_json(serde_json::json!({
+                "client_name": "updated-client",
+                "redirect_uris": ["https://client.example/cb"]
+            }))
+            .to_request(),
+        test::TestRequest::delete()
+            .uri("/connect/register/some-client")
+            .insert_header(("Host", "attacker.example"))
+            .to_request(),
+    ];
+    for req in missing_reqs {
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 401);
+        let value = resp
+            .headers()
+            .get("www-authenticate")
+            .expect("WWW-Authenticate header must be present")
+            .to_str()
+            .expect("header must be ASCII");
+        assert_resource_metadata_challenge(value, &oidc.issuer);
+        assert!(
+            !value.contains("error="),
+            "missing-token must omit error, got: {value}"
+        );
+        assert!(!value.contains("attacker.example"));
+    }
+
+    // Invalid token on GET, PUT, DELETE -> 401 with error="invalid_token" + resource_metadata.
+    let invalid_reqs = [
+        test::TestRequest::get()
+            .uri("/connect/register/some-client")
+            .insert_header(("Authorization", "Bearer wrong-rat"))
+            .to_request(),
+        test::TestRequest::put()
+            .uri("/connect/register/some-client")
+            .insert_header(("Authorization", "Bearer wrong-rat"))
+            .set_json(serde_json::json!({
+                "client_name": "updated-client",
+                "redirect_uris": ["https://client.example/cb"]
+            }))
+            .to_request(),
+        test::TestRequest::delete()
+            .uri("/connect/register/some-client")
+            .insert_header(("Authorization", "Bearer wrong-rat"))
+            .to_request(),
+        test::TestRequest::get()
+            .uri("/connect/register/registered-client")
+            .insert_header(("Authorization", "Bearer wrong-rat"))
+            .to_request(),
+        test::TestRequest::put()
+            .uri("/connect/register/registered-client")
+            .insert_header(("Authorization", "Bearer wrong-rat"))
+            .set_json(serde_json::json!({
+                "client_name": "updated-client",
+                "redirect_uris": ["https://client.example/cb"]
+            }))
+            .to_request(),
+        test::TestRequest::delete()
+            .uri("/connect/register/registered-client")
+            .insert_header(("Authorization", "Bearer wrong-rat"))
+            .to_request(),
+    ];
+    for req in invalid_reqs {
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 401);
+        let value = resp
+            .headers()
+            .get("www-authenticate")
+            .expect("WWW-Authenticate header must be present")
+            .to_str()
+            .expect("header must be ASCII");
+        assert_resource_metadata_challenge(value, &oidc.issuer);
+        assert!(value.contains("error=\"invalid_token\""), "got: {value}");
+    }
+}
+
+/// RFC 9728 §5.1 + RFC 6750 §3.1: a token without a user subject (such as a
+/// client_credentials token) rejected at `/oauth/userinfo` keeps
+/// `error="invalid_token"` and includes `resource_metadata` from `OidcConfig.issuer`.
+#[actix_web::test]
+async fn wave4_rfc9728_subjectless_token_challenge_has_resource_metadata() {
+    let config = oidc_config();
+    let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .expect("create storage");
+    storage.init().await.expect("init storage");
+    let client = oauth2_core::Client::new(
+        "cc-client".to_string(),
+        "secret".to_string(),
+        vec!["https://unused.example/cb".to_string()],
+        vec!["client_credentials".to_string()],
+        "openid".to_string(),
+        "CC Client".to_string(),
+    );
+    storage.save_client(&client).await.expect("save client");
+    let actor = oauth2_actix::actors::TokenActor::new(
+        storage,
+        config.jwt_secret.clone(),
+        config.issuer.clone(),
+    )
+    .start();
+    let pool = TokenActorPool::new(vec![actor]);
+    let token = pool
+        .route("cc-client")
+        .send(oauth2_actix::actors::CreateToken {
+            user_id: None,
+            client_id: "cc-client".to_string(),
+            scope: "openid".to_string(),
+            include_refresh: false,
+            token_family: None,
+            resources: Vec::new(),
+            cnf: None,
+            authorization_details: None,
+            act: None,
+            ttl_override_secs: None,
+            sub_profile: None,
+            txn: None,
+            span: tracing::Span::current(),
+        })
+        .await
+        .expect("send create token")
+        .expect("create token");
+    let app = userinfo_app!(pool, config.clone());
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/oauth/userinfo")
+            .insert_header(("Host", "attacker.example"))
+            .insert_header(("Authorization", format!("Bearer {}", token.access_token)))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
+    let value = resp
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate header must be present")
+        .to_str()
+        .expect("header must be ASCII");
+    assert_resource_metadata_challenge(value, &config.issuer);
+    assert!(value.contains("error=\"invalid_token\""), "got: {value}");
+    assert!(!value.contains("attacker.example"));
 }

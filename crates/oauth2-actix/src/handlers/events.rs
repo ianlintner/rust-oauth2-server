@@ -177,14 +177,25 @@ pub async fn ingest(
             })));
         };
 
-        let authorized = extract_bearer_token(&req)
+        let presented_token = extract_bearer_token(&req);
+        let authorized = presented_token
             .as_deref()
             .map(|presented| expected_token.as_bytes().ct_eq(presented.as_bytes()).into())
             .unwrap_or(false);
 
         if !authorized {
+            // RFC 9728 §5.1: point clients at the Protected Resource Metadata
+            // document when the server's issuer is available (production apps
+            // always register OidcConfig; minimal test apps may not).
+            // RFC 6750 §3.1: omit `error` when no Bearer token was supplied.
+            let error = presented_token.as_deref().map(|_| "invalid_token");
+            let issuer = req
+                .app_data::<web::Data<crate::handlers::wellknown::OidcConfig>>()
+                .map(|oidc| oidc.issuer.as_str());
+            let challenge =
+                crate::security::bearer_challenge::bearer_challenge_optional(issuer, error);
             return Ok(HttpResponse::Unauthorized()
-                .insert_header(("WWW-Authenticate", "Bearer"))
+                .insert_header(("WWW-Authenticate", challenge))
                 .json(serde_json::json!({
                     "error": "invalid_token",
                     "error_description": "Missing or invalid bearer token"
