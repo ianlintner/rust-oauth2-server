@@ -200,7 +200,8 @@ impl SqlxStorage {
                 tls_client_auth_san TEXT NOT NULL DEFAULT '',
                 software_id TEXT NOT NULL DEFAULT '',
                 software_version TEXT NOT NULL DEFAULT '',
-                cimd_managed BOOLEAN NOT NULL DEFAULT FALSE
+                cimd_managed BOOLEAN NOT NULL DEFAULT FALSE,
+                allow_unsigned_request_object BOOLEAN NOT NULL DEFAULT FALSE
             );
             "#,
         )
@@ -253,6 +254,14 @@ impl SqlxStorage {
         // `cimd_managed` column was added (Phase 7: agent/A2A OAuth).
         let _ = sqlx::query(
             "ALTER TABLE clients ADD COLUMN cimd_managed BOOLEAN NOT NULL DEFAULT FALSE",
+        )
+        .execute(pool)
+        .await;
+
+        // `allow_unsigned_request_object` column was added (D4: reject unsigned
+        // JARs by default; per-client opt-in).
+        let _ = sqlx::query(
+            "ALTER TABLE clients ADD COLUMN allow_unsigned_request_object BOOLEAN NOT NULL DEFAULT FALSE",
         )
         .execute(pool)
         .await;
@@ -666,8 +675,8 @@ impl Storage for SqlxStorage {
             DatabasePool::Sqlite(pool) => {
                 sqlx::query(
                     r#"
-                    INSERT INTO clients (id, client_id, client_secret, redirect_uris, grant_types, scope, name, created_at, updated_at, token_endpoint_auth_method, registration_access_token, response_types, contacts, logo_uri, client_uri, policy_uri, tos_uri, jwks, jwks_uri, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, post_logout_redirect_uris, enabled, require_state, tls_client_certificate_subject_dn, dpop_nonce_required, allowed_actors, tls_client_auth_san, software_id, software_version, cimd_managed)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO clients (id, client_id, client_secret, redirect_uris, grant_types, scope, name, created_at, updated_at, token_endpoint_auth_method, registration_access_token, response_types, contacts, logo_uri, client_uri, policy_uri, tos_uri, jwks, jwks_uri, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, post_logout_redirect_uris, enabled, require_state, tls_client_certificate_subject_dn, dpop_nonce_required, allowed_actors, tls_client_auth_san, software_id, software_version, cimd_managed, allow_unsigned_request_object)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(&client.id)
@@ -703,14 +712,15 @@ impl Storage for SqlxStorage {
                 .bind(&client.software_id)
                 .bind(&client.software_version)
                 .bind(client.cimd_managed)
+                .bind(client.allow_unsigned_request_object)
                 .execute(pool)
                 .await?;
             }
             DatabasePool::Postgres(pool) => {
                 sqlx::query(
                     r#"
-                    INSERT INTO clients (id, client_id, client_secret, redirect_uris, grant_types, scope, name, created_at, updated_at, token_endpoint_auth_method, registration_access_token, response_types, contacts, logo_uri, client_uri, policy_uri, tos_uri, jwks, jwks_uri, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, post_logout_redirect_uris, enabled, require_state, tls_client_certificate_subject_dn, dpop_nonce_required, allowed_actors, tls_client_auth_san, software_id, software_version, cimd_managed)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)
+                    INSERT INTO clients (id, client_id, client_secret, redirect_uris, grant_types, scope, name, created_at, updated_at, token_endpoint_auth_method, registration_access_token, response_types, contacts, logo_uri, client_uri, policy_uri, tos_uri, jwks, jwks_uri, backchannel_logout_uri, backchannel_logout_session_required, frontchannel_logout_uri, frontchannel_logout_session_required, post_logout_redirect_uris, enabled, require_state, tls_client_certificate_subject_dn, dpop_nonce_required, allowed_actors, tls_client_auth_san, software_id, software_version, cimd_managed, allow_unsigned_request_object)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)
                     "#,
                 )
                 .bind(&client.id)
@@ -746,6 +756,7 @@ impl Storage for SqlxStorage {
                 .bind(&client.software_id)
                 .bind(&client.software_version)
                 .bind(client.cimd_managed)
+                .bind(client.allow_unsigned_request_object)
                 .execute(pool)
                 .await?;
             }
@@ -841,7 +852,8 @@ impl Storage for SqlxStorage {
                         tls_client_auth_san = ?,
                         software_id = ?,
                         software_version = ?,
-                        cimd_managed = ?
+                        cimd_managed = ?,
+                        allow_unsigned_request_object = ?
                     WHERE client_id = ?
                     "#,
                 )
@@ -872,6 +884,7 @@ impl Storage for SqlxStorage {
                 .bind(&client.software_id)
                 .bind(&client.software_version)
                 .bind(client.cimd_managed)
+                .bind(client.allow_unsigned_request_object)
                 .bind(&client.client_id)
                 .execute(pool)
                 .await?;
@@ -899,8 +912,9 @@ impl Storage for SqlxStorage {
                         tls_client_auth_san = $24,
                         software_id = $25,
                         software_version = $26,
-                        cimd_managed = $27
-                    WHERE client_id = $28
+                        cimd_managed = $27,
+                        allow_unsigned_request_object = $28
+                    WHERE client_id = $29
                     "#,
                 )
                 .bind(&client.redirect_uris)
@@ -930,6 +944,7 @@ impl Storage for SqlxStorage {
                 .bind(&client.software_id)
                 .bind(&client.software_version)
                 .bind(client.cimd_managed)
+                .bind(client.allow_unsigned_request_object)
                 .bind(&client.client_id)
                 .execute(pool)
                 .await?;
@@ -963,7 +978,8 @@ impl Storage for SqlxStorage {
                         tls_client_auth_san = ?,
                         software_id = ?,
                         software_version = ?,
-                        cimd_managed = ?
+                        cimd_managed = ?,
+                        allow_unsigned_request_object = ?
                     WHERE client_id = ?
                     "#,
                 )
@@ -994,6 +1010,7 @@ impl Storage for SqlxStorage {
                 .bind(&client.software_id)
                 .bind(&client.software_version)
                 .bind(client.cimd_managed)
+                .bind(client.allow_unsigned_request_object)
                 .bind(&client.client_id)
                 .execute(pool)
                 .await?;
@@ -1021,8 +1038,9 @@ impl Storage for SqlxStorage {
                         tls_client_auth_san = $24,
                         software_id = $25,
                         software_version = $26,
-                        cimd_managed = $27
-                    WHERE client_id = $28
+                        cimd_managed = $27,
+                        allow_unsigned_request_object = $28
+                    WHERE client_id = $29
                     "#,
                 )
                 .bind(&client.redirect_uris)
@@ -1052,6 +1070,7 @@ impl Storage for SqlxStorage {
                 .bind(&client.software_id)
                 .bind(&client.software_version)
                 .bind(client.cimd_managed)
+                .bind(client.allow_unsigned_request_object)
                 .bind(&client.client_id)
                 .execute(pool)
                 .await?;

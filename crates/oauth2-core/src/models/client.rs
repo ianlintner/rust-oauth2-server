@@ -140,6 +140,14 @@ pub struct Client {
     #[serde(default)]
     #[cfg_attr(feature = "sqlx", sqlx(default))]
     pub cimd_managed: bool,
+    /// RFC 9101 §4: when `true`, this client may submit an unsigned
+    /// (`alg=none`) request object. Defaults to `false` (D4): unsigned JARs
+    /// are rejected unless the client or server policy explicitly opts in.
+    /// Only meaningful for public clients (`token_endpoint_auth_method =
+    /// "none"`); confidential clients always sign their request objects.
+    #[serde(default)]
+    #[cfg_attr(feature = "sqlx", sqlx(default))]
+    pub allow_unsigned_request_object: bool,
 }
 
 fn default_true() -> bool {
@@ -216,6 +224,7 @@ impl Client {
             software_id: String::new(),
             software_version: String::new(),
             cimd_managed: false,
+            allow_unsigned_request_object: false,
         }
     }
 

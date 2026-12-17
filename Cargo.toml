@@ -117,6 +117,11 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 rand_core = { version = "0.6", features = ["std"] }
 httpmock = "0.8"
 
+# EC (P-256) key generation for the ES256 `private_key_jwt` / JAR tests
+# (D5). Runtime keygen only — no literal private-key material is committed,
+# which keeps gitleaks quiet.
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+
 # Workspace crates used directly by root integration tests.
 oauth2-ratelimit = { path = "oauth2-ratelimit" }
 oauth2-storage-sqlx = { path = "crates/oauth2-storage-sqlx" }

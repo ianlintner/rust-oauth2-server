@@ -646,8 +646,11 @@ fn process_jar(
     }
 
     match client.token_endpoint_auth_method.as_str() {
-        // Public clients: the JWS must be structurally unsigned (alg=none + empty signature).
-        // Without this check, an attacker could submit any JWT-shaped string and the server
+        // Public clients: the JWS may be structurally unsigned (alg=none +
+        // empty signature). D4: unsigned request objects are rejected by
+        // default and only accepted when the client explicitly opts in via
+        // `allow_unsigned_request_object` (or server policy). Without this
+        // gate, an attacker could submit any JWT-shaped string and the server
         // would blindly extract payload claims — a signature-bypass primitive.
         "none" => {
             // Verify the JOSE header explicitly declares alg=none.
@@ -670,6 +673,14 @@ fn process_jar(
             if !parts[2].is_empty() {
                 return Err(OAuth2Error::invalid_request(
                     "JAR with alg=none must have an empty signature",
+                ));
+            }
+            // D4 (decision): unsigned request objects are rejected by default.
+            // The client (or server policy) must explicitly opt in.
+            if !client.allow_unsigned_request_object {
+                return Err(OAuth2Error::invalid_request_object(
+                    "Unsigned (alg=none) request objects are not allowed for this \
+                     client; enable allow_unsigned_request_object to opt in",
                 ));
             }
 
@@ -712,10 +723,21 @@ fn process_jar(
             }
             Ok(data.claims)
         }
-        // Asymmetric-key clients: verify RS256 with the client's registered JWKS.
+        // Asymmetric-key clients: verify RS256/PS256/ES256 with the client's
+        // registered JWKS (D5).
         "private_key_jwt" => {
             let header = jsonwebtoken::decode_header(jar_jwt)
                 .map_err(|_| OAuth2Error::invalid_request("JAR JWT header is malformed"))?;
+            let (expected_kty, validation_alg) = match header.alg {
+                Algorithm::RS256 => ("RSA", Algorithm::RS256),
+                Algorithm::PS256 => ("RSA", Algorithm::PS256),
+                Algorithm::ES256 => ("EC", Algorithm::ES256),
+                _ => {
+                    return Err(OAuth2Error::invalid_request(
+                        "private_key_jwt JAR requires RS256, PS256 or ES256 algorithm",
+                    ))
+                }
+            };
             // JWKS must have been pre-resolved by the caller via resolve_client_jwks().
             let jwks = resolved_jwks.ok_or_else(|| {
                 OAuth2Error::invalid_request(
@@ -734,27 +756,66 @@ fn process_jar(
                     })?
             } else {
                 keys.iter()
-                    .find(|k| k.get("kty").and_then(|v| v.as_str()) == Some("RSA"))
+                    .find(|k| k.get("kty").and_then(|v| v.as_str()) == Some(expected_kty))
                     .ok_or_else(|| {
-                        OAuth2Error::invalid_request("No RSA key found in client JWKS for JAR")
+                        OAuth2Error::invalid_request("No matching key found in client JWKS for JAR")
                     })?
             };
-            let n = key_json
-                .get("n")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| OAuth2Error::invalid_request("JWKS key missing 'n' component"))?;
-            let e = key_json
-                .get("e")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| OAuth2Error::invalid_request("JWKS key missing 'e' component"))?;
-            let dk = DecodingKey::from_rsa_components(n, e).map_err(|_| {
-                OAuth2Error::invalid_request("Failed to construct RSA key from client JWKS")
-            })?;
-            let mut validation = Validation::new(Algorithm::RS256);
+
+            // Enforce kty/alg consistency (D5).
+            let kty = key_json.get("kty").and_then(|v| v.as_str()).unwrap_or("");
+            if kty != expected_kty {
+                return Err(OAuth2Error::invalid_request(&format!(
+                    "Client JWKS key type '{kty}' does not match the '{expected_kty}' \
+                     required by the {validation_alg:?} algorithm"
+                )));
+            }
+            if let Some(declared_alg) = key_json.get("alg").and_then(|v| v.as_str()) {
+                let matches = match declared_alg {
+                    "RS256" => validation_alg == Algorithm::RS256,
+                    "PS256" => validation_alg == Algorithm::PS256,
+                    "ES256" => validation_alg == Algorithm::ES256,
+                    _ => false,
+                };
+                if !matches {
+                    return Err(OAuth2Error::invalid_request(&format!(
+                        "Client JWKS key 'alg' '{declared_alg}' is inconsistent with the \
+                         {validation_alg:?} algorithm"
+                    )));
+                }
+            }
+
+            let dk = match validation_alg {
+                Algorithm::ES256 => {
+                    let x = key_json.get("x").and_then(|v| v.as_str()).ok_or_else(|| {
+                        OAuth2Error::invalid_request("JWKS EC key missing 'x' component")
+                    })?;
+                    let y = key_json.get("y").and_then(|v| v.as_str()).ok_or_else(|| {
+                        OAuth2Error::invalid_request("JWKS EC key missing 'y' component")
+                    })?;
+                    DecodingKey::from_ec_components(x, y).map_err(|_| {
+                        OAuth2Error::invalid_request("Failed to construct EC key from client JWKS")
+                    })?
+                }
+                _ => {
+                    let n = key_json.get("n").and_then(|v| v.as_str()).ok_or_else(|| {
+                        OAuth2Error::invalid_request("JWKS RSA key missing 'n' component")
+                    })?;
+                    let e = key_json.get("e").and_then(|v| v.as_str()).ok_or_else(|| {
+                        OAuth2Error::invalid_request("JWKS RSA key missing 'e' component")
+                    })?;
+                    DecodingKey::from_rsa_components(n, e).map_err(|_| {
+                        OAuth2Error::invalid_request("Failed to construct RSA key from client JWKS")
+                    })?
+                }
+            };
+            let mut validation = Validation::new(validation_alg);
             validation.set_audience(&[authorization_endpoint_url]);
             validation.set_required_spec_claims(&["exp", "iss"]);
             let data = decode::<serde_json::Value>(jar_jwt, &dk, &validation).map_err(|e| {
-                OAuth2Error::invalid_request(&format!("JAR RS256 verification failed: {e}"))
+                OAuth2Error::invalid_request(&format!(
+                    "JAR {validation_alg:?} verification failed: {e}"
+                ))
             })?;
             let iss = data
                 .claims
@@ -917,9 +978,19 @@ pub async fn authorize(
         )
     };
 
-    // redirect_uri is required (supplied directly or via PAR).
-    let redirect_uri =
-        eff_redirect_uri.ok_or_else(|| OAuth2Error::invalid_request("Missing redirect_uri"))?;
+    // redirect_uri is required (supplied directly or via PAR). When a JAR
+    // `request` parameter is present the redirect_uri may be carried inside
+    // the unsigned/signed request object, so the missing-outer-parameter check
+    // is deferred until after `process_jar()` has overlayed the JWT payload
+    // (an invalid request object must surface as `invalid_request_object`,
+    // not the generic missing-`redirect_uri` `invalid_request`).
+    let redirect_uri = match eff_redirect_uri {
+        Some(uri) => Some(uri),
+        None if query.request.is_none() && query.request_uri.is_none() => {
+            return Err(OAuth2Error::invalid_request("Missing redirect_uri"))
+        }
+        None => None,
+    };
 
     // Authorization Code (RFC 6749 §4.1) and OIDC Hybrid Code/ID-Token (OIDC Core §3.3)
     // flows are supported.  When a JAR `request` parameter is present the response_type
@@ -1004,7 +1075,7 @@ pub async fn authorize(
             .get("redirect_uri")
             .and_then(|v| v.as_str())
             .map(str::to_owned)
-            .unwrap_or(redirect_uri);
+            .unwrap_or_else(|| redirect_uri.clone().unwrap_or_default());
         (
             jar_redirect_uri,
             jar_str("scope", eff_scope),
@@ -1024,6 +1095,7 @@ pub async fn authorize(
         )
     } else {
         let hybrid = query.response_type.as_deref() == Some("code id_token");
+        let redirect_uri = redirect_uri.unwrap_or_else(|| "".to_string());
         (
             redirect_uri,
             eff_scope,
@@ -1039,6 +1111,11 @@ pub async fn authorize(
             None::<String>,
         )
     };
+
+    // After the JAR overlay, the effective redirect_uri must be present.
+    if redirect_uri.is_empty() {
+        return Err(OAuth2Error::invalid_request("Missing redirect_uri"));
+    }
 
     if !client.validate_redirect_uri(&redirect_uri) {
         return Err(OAuth2Error::invalid_request("Invalid redirect_uri"));
@@ -1646,11 +1723,25 @@ async fn validate_jwt_client_assertion(
             Ok(())
         }
         "private_key_jwt" => {
-            if header.alg != Algorithm::RS256 {
-                return Err(OAuth2Error::invalid_client(
-                    "private_key_jwt requires RS256 algorithm",
-                ));
-            }
+            // D5 (decision): accept RS256, PS256 and ES256. The signature
+            // algorithm is selected by the client JWK's `kty`/`alg`, and the
+            // two must be consistent (RSA→RS256/PS256, EC→ES256).
+            let alg = match header.alg {
+                Algorithm::RS256 | Algorithm::PS256 => {
+                    if header.alg == Algorithm::RS256 {
+                        Some(("RSA", Algorithm::RS256))
+                    } else {
+                        Some(("RSA", Algorithm::PS256))
+                    }
+                }
+                Algorithm::ES256 => Some(("EC", Algorithm::ES256)),
+                _ => {
+                    return Err(OAuth2Error::invalid_client(
+                        "private_key_jwt requires RS256, PS256 or ES256 algorithm",
+                    ))
+                }
+            };
+            let (expected_kty, validation_alg) = alg.expect("checked above");
             // JWKS must have been pre-resolved by the caller via resolve_client_jwks().
             let jwks = resolved_jwks.ok_or_else(|| {
                 OAuth2Error::invalid_client(
@@ -1662,30 +1753,69 @@ async fn validate_jwt_client_assertion(
                 .and_then(|v| v.as_array())
                 .ok_or_else(|| OAuth2Error::invalid_client("Client JWKS missing 'keys' array"))?;
 
-            // Find matching key by kid (or use the first RSA key).
+            // Find matching key by kid (or the first key of the expected type).
             let key_json = if let Some(kid) = &header.kid {
                 keys.iter()
                     .find(|k| k.get("kid").and_then(|v| v.as_str()) == Some(kid))
                     .ok_or_else(|| OAuth2Error::invalid_client("No matching kid in client JWKS"))?
             } else {
                 keys.iter()
-                    .find(|k| k.get("kty").and_then(|v| v.as_str()) == Some("RSA"))
-                    .ok_or_else(|| OAuth2Error::invalid_client("No RSA key found in client JWKS"))?
+                    .find(|k| k.get("kty").and_then(|v| v.as_str()) == Some(expected_kty))
+                    .ok_or_else(|| {
+                        OAuth2Error::invalid_client("No matching key found in client JWKS")
+                    })?
             };
 
-            let n = key_json
-                .get("n")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| OAuth2Error::invalid_client("JWKS key missing 'n' component"))?;
-            let e = key_json
-                .get("e")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| OAuth2Error::invalid_client("JWKS key missing 'e' component"))?;
+            // D5: enforce kty/alg consistency. A JWK whose `kty` disagrees with
+            // the signing algorithm (or whose declared `alg` is a different
+            // asymmetric type) is rejected rather than silently coerced.
+            let kty = key_json.get("kty").and_then(|v| v.as_str()).unwrap_or("");
+            if kty != expected_kty {
+                return Err(OAuth2Error::invalid_client(&format!(
+                    "Client JWKS key type '{kty}' does not match the '{expected_kty}' \
+                     required by the {validation_alg:?} algorithm"
+                )));
+            }
+            if let Some(declared_alg) = key_json.get("alg").and_then(|v| v.as_str()) {
+                let matches = match declared_alg {
+                    "RS256" => validation_alg == Algorithm::RS256,
+                    "PS256" => validation_alg == Algorithm::PS256,
+                    "ES256" => validation_alg == Algorithm::ES256,
+                    _ => false,
+                };
+                if !matches {
+                    return Err(OAuth2Error::invalid_client(&format!(
+                        "Client JWKS key 'alg' '{declared_alg}' is inconsistent with the \
+                         {validation_alg:?} algorithm"
+                    )));
+                }
+            }
 
-            let decoding_key = DecodingKey::from_rsa_components(n, e).map_err(|_| {
-                OAuth2Error::invalid_client("Failed to construct RSA key from client JWKS")
-            })?;
-            let mut validation = Validation::new(Algorithm::RS256);
+            let decoding_key = match validation_alg {
+                Algorithm::ES256 => {
+                    let x = key_json.get("x").and_then(|v| v.as_str()).ok_or_else(|| {
+                        OAuth2Error::invalid_client("JWKS EC key missing 'x' component")
+                    })?;
+                    let y = key_json.get("y").and_then(|v| v.as_str()).ok_or_else(|| {
+                        OAuth2Error::invalid_client("JWKS EC key missing 'y' component")
+                    })?;
+                    DecodingKey::from_ec_components(x, y).map_err(|_| {
+                        OAuth2Error::invalid_client("Failed to construct EC key from client JWKS")
+                    })?
+                }
+                _ => {
+                    let n = key_json.get("n").and_then(|v| v.as_str()).ok_or_else(|| {
+                        OAuth2Error::invalid_client("JWKS RSA key missing 'n' component")
+                    })?;
+                    let e = key_json.get("e").and_then(|v| v.as_str()).ok_or_else(|| {
+                        OAuth2Error::invalid_client("JWKS RSA key missing 'e' component")
+                    })?;
+                    DecodingKey::from_rsa_components(n, e).map_err(|_| {
+                        OAuth2Error::invalid_client("Failed to construct RSA key from client JWKS")
+                    })?
+                }
+            };
+            let mut validation = Validation::new(validation_alg);
             // RFC 7523 §3 / RFC 7523bis: token endpoint URL or issuer.
             validation.set_audience(&[token_endpoint_url, issuer]);
             validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
