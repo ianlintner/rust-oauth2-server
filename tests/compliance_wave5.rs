@@ -710,7 +710,7 @@ async fn wave5_jar_tampered_hs256_is_rejected() {
 
     assert_eq!(resp.status(), 400, "tampered JAR must be rejected with 400");
     let body: OAuth2Error = test::read_body_json(resp).await;
-    assert_eq!(body.error, "invalid_request");
+    assert_eq!(body.error, "invalid_request_object");
 }
 
 // ---------------------------------------------------------------------------
@@ -788,7 +788,7 @@ async fn wave2_c1_public_client_jar_rejects_non_none_alg_header() {
         "public-client JAR with non-none alg header must be rejected"
     );
     let body: OAuth2Error = test::read_body_json(resp).await;
-    assert_eq!(body.error, "invalid_request");
+    assert_eq!(body.error, "invalid_request_object");
 }
 
 /// C1: A public client JAR whose header says `alg: "none"` but carries a
@@ -852,7 +852,7 @@ async fn wave2_c1_public_client_jar_rejects_nonempty_signature_with_alg_none() {
         "alg=none with non-empty signature must be rejected"
     );
     let body: OAuth2Error = test::read_body_json(resp).await;
-    assert_eq!(body.error, "invalid_request");
+    assert_eq!(body.error, "invalid_request_object");
 }
 
 // ---------------------------------------------------------------------------

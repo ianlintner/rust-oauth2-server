@@ -30,7 +30,7 @@ impl OAuth2Error {
         Self::new("invalid_request", Some(description))
     }
 
-    /// RFC 9101 §4.3: the `request` parameter was present but invalid (e.g.
+    /// RFC 9101 §§6–7: the `request` parameter was present but invalid (e.g.
     /// unsigned when the policy requires signing, or an unverifiable
     /// signature). Distinct from `invalid_request`, which covers the
     /// authorization request as a whole.
