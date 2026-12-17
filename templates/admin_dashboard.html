@@ -5,102 +5,22 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>OAuth2 Control Plane</title>
 
-  <!-- Fonts: Manrope (UI) + JetBrains Mono (numbers/IDs) -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <!-- Self-hosted, precompiled Tailwind CSS (see static/css/admin.css). -->
+  <link rel="stylesheet" href="/static/css/admin.css">
 
-  <!-- Tailwind CSS (Play CDN) — config MUST come after CDN load -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          fontFamily: {
-            sans: ['Manrope', 'system-ui', 'sans-serif'],
-            mono: ['"JetBrains Mono"', 'ui-monospace', 'monospace'],
-          },
-          colors: {
-            primary: {
-              50:'#eef2ff',100:'#e0e7ff',200:'#c7d2fe',300:'#a5b4fc',
-              400:'#818cf8',500:'#6366f1',600:'#4f46e5',700:'#4338ca',
-              800:'#3730a3',900:'#312e81',950:'#1e1b4b',
-            },
-            surface: {
-              light: '#fafbfc',
-              dark:  '#0b0f17',
-              card:  '#ffffff',
-              cardDark: '#10151f',
-              line:  '#e2e8f0',
-              lineDark: '#1e2636',
-            },
-          },
-          boxShadow: {
-            'soft':  '0 1px 2px 0 rgb(15 23 42 / 0.04), 0 1px 3px 0 rgb(15 23 42 / 0.06)',
-            'ring':  '0 0 0 1px rgb(99 102 241 / 0.18), 0 8px 28px -8px rgb(99 102 241 / 0.3)',
-          },
-        },
-      },
-    };
-  </script>
+  <!-- Alpine.js (vendored, MIT) -->
+  <script defer src="/static/vendor/alpine/alpine.cdn.min.js"></script>
 
-  <!-- Alpine.js -->
-  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"
-          integrity="sha384-l8f0VcPi/M1iHPv8egOnY/15TDwqgbOR1anMIJWvU6nLRgZVLTLSaNqi/TOoT5Fh"
-          crossorigin="anonymous"></script>
-
-  <!-- Chart.js -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"
-          integrity="sha384-e6nUZLBkQ86NJ6TVVKAeSaK8jWa3NhkYWZFomE39AvDbQWeie9PlQqM3pmYW5d1g"
-          crossorigin="anonymous"></script>
+  <!-- Chart.js (vendored, MIT) -->
+  <script src="/static/vendor/chart.js/chart.umd.min.js"></script>
 
   <!-- Admin JS (defines Alpine stores + page functions) -->
   <script src="/static/js/admin.js"></script>
 
-  <!-- Component layer compiled by Tailwind Play CDN -->
-  <style type="text/tailwindcss">
-    @layer components {
-      .btn      { @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-offset-white dark:focus:ring-offset-slate-900; }
-      .btn-primary   { @apply btn bg-primary-600 text-white hover:bg-primary-700 focus:ring-primary-500 shadow-sm; }
-      .btn-danger    { @apply btn bg-rose-600 text-white hover:bg-rose-700 focus:ring-rose-500 shadow-sm; }
-      .btn-secondary { @apply btn bg-slate-100 text-slate-700 hover:bg-slate-200 focus:ring-slate-400 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700; }
-      .btn-ghost     { @apply btn bg-transparent text-slate-600 hover:bg-slate-100 focus:ring-slate-400 dark:text-slate-300 dark:hover:bg-slate-800; }
-
-      .card       { @apply bg-white dark:bg-[#10151f] rounded-xl border border-slate-200/80 dark:border-slate-800 shadow-soft; }
-      .stat-card  { @apply card p-5 relative overflow-hidden; }
-
-      .badge      { @apply inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold tracking-wide; }
-      .badge-green  { @apply badge bg-emerald-50 text-emerald-700 border border-emerald-200/70 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/50; }
-      .badge-red    { @apply badge bg-rose-50 text-rose-700 border border-rose-200/70 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/50; }
-      .badge-yellow { @apply badge bg-amber-50 text-amber-700 border border-amber-200/70 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/50; }
-      .badge-blue   { @apply badge bg-indigo-50 text-indigo-700 border border-indigo-200/70 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-800/50; }
-      .badge-gray   { @apply badge bg-slate-100 text-slate-600 border border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700; }
-
-      .table-header { @apply px-4 py-2.5 text-left text-[11px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-[0.08em] bg-slate-50/60 dark:bg-slate-900/40; }
-      .table-cell   { @apply px-4 py-3 text-sm text-slate-700 dark:text-slate-300; }
-      .table-row    { @apply border-b border-slate-100 dark:border-slate-800/80 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors cursor-pointer; }
-
-      .input  { @apply block w-full rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/30; }
-      .select { @apply block rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-sm text-slate-900 dark:text-slate-100 focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/30; }
-
-      .nav-link   { @apply w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-medium transition-colors text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100; }
-      .nav-link-active { @apply bg-primary-50 dark:bg-primary-950/40 text-primary-700 dark:text-primary-300 hover:bg-primary-50 dark:hover:bg-primary-950/40 hover:text-primary-700 dark:hover:text-primary-300; }
-      .nav-section { @apply px-2.5 mb-1 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400 dark:text-slate-500; }
-
-      .stat-label { @apply text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-500 dark:text-slate-400; }
-      .stat-value { @apply text-[28px] leading-none font-bold tracking-tight font-sans; }
-      .stat-foot  { @apply text-[11px] text-slate-500 dark:text-slate-400 mt-1 font-mono; }
-
-      .chip      { @apply inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium; }
-      .chip-live { @apply chip bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300; }
-    }
-  </style>
-
   <style>
     /* Base typography */
-    body { font-family: 'Manrope', system-ui, sans-serif; font-feature-settings: 'ss01', 'cv11'; }
-    code, pre, .font-mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-feature-settings: 'zero', 'ss02'; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
 
     /* Sidebar scrollbar */
     #sidebar::-webkit-scrollbar { width: 4px; }

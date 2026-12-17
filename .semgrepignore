@@ -7,9 +7,12 @@
 #   benchmarks/, examples/ - sample Node servers, not production code
 #   .github/            - CI helper scripts (managed separately)
 #   tests/security-scan/ - intentional misconfiguration fixtures and scanner scripts
+#   static/vendor/       - vendored third-party minified JS (Alpine.js, Chart.js);
+#                          upstream patterns trip JS security rules, not our code
 #
 # Rust crates and integration tests remain fully scanned.
 templates/
+static/vendor/
 docker-compose.yml
 docker-compose.observability.yml
 k8s/

@@ -24,6 +24,17 @@ pub mod conformance_mtls;
 /// The known-insecure default seed password shipped with the server.
 pub const INSECURE_DEFAULT_SEED_PASSWORD: &str = "changeme";
 
+/// Default `Content-Security-Policy` header applied to every response.
+///
+/// RFC 9700 §4.2.4: authorization pages MUST NOT load third-party resources.
+/// Every fetch directive (`default-src`, `script-src`, `style-src`,
+/// `font-src`, `img-src`, `connect-src`, …) must therefore list only
+/// same-origin/inline sources — never an external URL or a wildcard. The
+/// `noThirdPartyFetch` semantic check in the oauth2-conformance runner fails
+/// closed on any non-`'self'`/keyword/`data:`/`blob:` source, so keep this
+/// value free of `http(s)://` origins.
+pub const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
 /// Redact the `user:password@` userinfo from a database URL so it is safe
 /// to emit in logs. Leaves the scheme, host, port, path, and query intact.
 pub fn redact_db_url(url: &str) -> String {
@@ -166,6 +177,67 @@ mod rate_limit_enablement_tests {
         let e = rate_limit_enablement(false, &rl(false, 0));
         assert!(!e.ip);
         assert!(!e.invalid_client);
+    }
+}
+
+#[cfg(test)]
+mod csp_tests {
+    use super::DEFAULT_CSP;
+
+    /// Fetch directives the oauth2-conformance runner's `noThirdPartyFetch`
+    /// check inspects (mirrors `runner/src/matchers.ts`).
+    const FETCH_DIRECTIVES: [&str; 12] = [
+        "default-src",
+        "script-src",
+        "style-src",
+        "img-src",
+        "font-src",
+        "connect-src",
+        "object-src",
+        "media-src",
+        "frame-src",
+        "child-src",
+        "worker-src",
+        "manifest-src",
+    ];
+
+    /// Benign (non-network) sources accepted by `noThirdPartyFetch`.
+    const BENIGN: [&str; 6] = [
+        "'self'",
+        "'none'",
+        "'unsafe-inline'",
+        "'unsafe-eval'",
+        "data:",
+        "blob:",
+    ];
+
+    fn third_party_sources(csp: &str) -> Vec<String> {
+        let mut offenders = Vec::new();
+        for directive in csp.split(';') {
+            let parts: Vec<&str> = directive.split_whitespace().collect();
+            if parts.is_empty() || !FETCH_DIRECTIVES.contains(&parts[0]) {
+                continue;
+            }
+            for source in &parts[1..] {
+                if !BENIGN.contains(source) {
+                    offenders.push(format!("{} {}", parts[0], source));
+                }
+            }
+        }
+        offenders
+    }
+
+    /// RFC 9700 §4.2.4 + the contract `noThirdPartyFetch` matcher: no fetch
+    /// directive may name an external URL or a wildcard source. This mirrors
+    /// `scenarios/hardening/holes/no-third-party-content-on-auth-pages.yaml`.
+    #[test]
+    fn default_csp_has_no_third_party_fetch_sources() {
+        let offenders = third_party_sources(DEFAULT_CSP);
+        assert!(
+            offenders.is_empty(),
+            "third-party sources in CSP: {}",
+            offenders.join(", ")
+        );
     }
 }
 
@@ -1374,13 +1446,14 @@ pub async fn run() -> std::io::Result<()> {
                         "Strict-Transport-Security",
                         "max-age=31536000; includeSubDomains",
                     ))
-                    // CSP: existing templates still include inline
-                    // `<script>` blocks, so `script-src` must retain
-                    // 'unsafe-inline' until those scripts are moved to
-                    // external files or converted to nonce/hash-based CSP.
-                    // `style-src` also retains 'unsafe-inline' for
-                    // Tailwind utility classes.
-                    .add(("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")),
+                    // CSP (RFC 9700 §4.2.4): authorization pages must not
+                    // load third-party resources. `script-src`/`style-src`
+                    // retain 'unsafe-inline' because the templates still use
+                    // inline `<script>`/`<style>` blocks; `script-src` also
+                    // retains 'unsafe-eval' for sites that need it. No
+                    // external URL or wildcard may appear in any fetch
+                    // directive — see `DEFAULT_CSP`.
+                    .add(("Content-Security-Policy", DEFAULT_CSP)),
             )
             .wrap(cors)
             .wrap(oauth2_observability::actix::MetricsMiddleware::new(
