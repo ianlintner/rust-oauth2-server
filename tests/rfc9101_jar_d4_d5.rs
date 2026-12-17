@@ -273,16 +273,21 @@ fn rsa_assertion(
     jsonwebtoken::encode(&header, &claims, &encoding_key).expect("encode JWT")
 }
 
-/// Build an ES256 assertion signed with a P-256 private key.
-fn es256_assertion(kid: &str, signing_key: &p256::ecdsa::SigningKey, client_id: &str) -> String {
-    use p256::pkcs8::EncodePrivateKey;
+fn es256_key() -> jsonwebtoken::EncodingKey {
+    use aws_lc_rs::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
+    let pair =
+        EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("generate P-256 key");
+    let der = pair.to_pkcs8v1().expect("encode PKCS#8");
+    jsonwebtoken::EncodingKey::from_ec_der(der.as_ref())
+}
+
+/// Build an ES256 assertion signed with a P-256 private key.
+fn es256_assertion(kid: &str, signing_key: &jsonwebtoken::EncodingKey, client_id: &str) -> String {
     let claims = assertion_claims(client_id);
-    let der = signing_key.to_pkcs8_der().expect("pkcs8 der");
-    let encoding_key = jsonwebtoken::EncodingKey::from_ec_der(der.as_bytes());
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
     header.kid = Some(kid.to_string());
-    jsonwebtoken::encode(&header, &claims, &encoding_key).expect("encode JWT")
+    jsonwebtoken::encode(&header, &claims, signing_key).expect("encode JWT")
 }
 
 /// D5: `private_key_jwt` accepts a PS256 client assertion.
@@ -349,25 +354,13 @@ async fn d5_private_key_jwt_ps256_accepted() {
 /// D5: `private_key_jwt` accepts an ES256 client assertion (P-256 key).
 #[actix_web::test]
 async fn d5_private_key_jwt_es256_accepted() {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-
-    let signing_key = p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
-    let verifying_key = signing_key.verifying_key();
-    let encoded = verifying_key.to_encoded_point(false);
-    let x = URL_SAFE_NO_PAD.encode(encoded.x().expect("x coord"));
-    let y = URL_SAFE_NO_PAD.encode(encoded.y().expect("y coord"));
-
-    let jwks = serde_json::json!({
-        "keys": [{
-            "kty": "EC",
-            "kid": "es256-kid",
-            "use": "sig",
-            "alg": "ES256",
-            "crv": "P-256",
-            "x": x,
-            "y": y,
-        }]
-    });
+    let signing_key = es256_key();
+    let mut jwk =
+        jsonwebtoken::jwk::Jwk::from_encoding_key(&signing_key, jsonwebtoken::Algorithm::ES256)
+            .expect("derive public P-256 JWK");
+    jwk.common.key_id = Some("es256-kid".to_string());
+    jwk.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Signature);
+    let jwks = serde_json::json!({"keys": [jwk]});
     let client = pkj_client("client_es256", jwks);
     let (token_pool, client_actor, auth_actor, jwt_secret, metrics, oidc_config) =
         setup_clients(vec![client]).await;
@@ -584,14 +577,7 @@ async fn d5_private_key_jwt_rejects_kty_alg_mismatch() {
     .await;
 
     // Sign with an unrelated EC key but present ES256 in the header.
-    use p256::pkcs8::EncodePrivateKey;
-    let signing_key = p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
-    let claims = assertion_claims("client_kty_mismatch");
-    let der = signing_key.to_pkcs8_der().expect("pkcs8 der");
-    let encoding_key = jsonwebtoken::EncodingKey::from_ec_der(der.as_bytes());
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
-    header.kid = Some("rsa-kid".to_string());
-    let assertion = jsonwebtoken::encode(&header, &claims, &encoding_key).expect("encode");
+    let assertion = es256_assertion("rsa-kid", &es256_key(), "client_kty_mismatch");
 
     let form_body = format!(
         "grant_type=client_credentials&client_id=client_kty_mismatch\
