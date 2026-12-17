@@ -590,7 +590,9 @@ async fn update_client_cache_ignores_lagging_read_replica_after_rotation() {
 mod redis_cache_eviction {
     use super::*;
     use actix::Actor;
-    use oauth2_actix::actors::token_actor::{ConsumeRefreshToken, TokenActor, ValidateToken};
+    use oauth2_actix::actors::token_actor::{
+        ConsumeRefreshToken, RevokeToken, TokenActor, ValidateToken,
+    };
     use oauth2_observability::TracedRedis;
 
     #[actix_web::test]
@@ -659,5 +661,142 @@ mod redis_cache_eviction {
             .unwrap();
         assert!(result.is_err(), "rotated access token still validates");
         let _ = shutdown.send(());
+    }
+
+    /// Revoking a refresh token must evict the linked access token from L2,
+    /// even when the revoke credential itself was never cached.
+    #[actix_web::test]
+    async fn revoke_refresh_token_evicts_hashed_redis_access_entry() {
+        let (storage, _raw, _dir) = setup().await;
+        storage.save_client(&client("c-revoke", "s")).await.unwrap();
+        let token = Token::new(
+            "revoke-access".to_string(),
+            Some("revoke-refresh".to_string()),
+            "c-revoke".to_string(),
+            None,
+            "read".to_string(),
+            3600,
+            Some("family-revoke".to_string()),
+        );
+        storage.save_token(&token).await.unwrap();
+
+        let (url, store, shutdown) = crate::fake_redis::start().await;
+        let redis_client = redis::Client::open(url.as_str()).unwrap();
+        let manager = redis::aio::ConnectionManager::new(redis_client)
+            .await
+            .unwrap();
+        let redis = TracedRedis::from_url(manager, &url);
+        let actor = TokenActor::new(
+            storage.clone(),
+            "synthetic-jwt-secret".into(),
+            "http://localhost".into(),
+        )
+        .with_redis(redis)
+        .start();
+
+        // Warm L1 + L2 with the access token.
+        assert!(actor
+            .send(ValidateToken {
+                token: "revoke-access".to_string(),
+                span: tracing::Span::none(),
+            })
+            .await
+            .unwrap()
+            .is_ok());
+        let hashed_key = format!("oauth2:token:{}", at_rest::hash_bearer("revoke-access"));
+        assert!(store.values.lock().unwrap().contains_key(&hashed_key));
+
+        actor
+            .send(RevokeToken {
+                token: "revoke-refresh".to_string(),
+                span: tracing::Span::none(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            store.values.lock().unwrap().get(&hashed_key).is_none(),
+            "revoke left the access token's Redis entry in place"
+        );
+        let result = actor
+            .send(ValidateToken {
+                token: "revoke-access".to_string(),
+                span: tracing::Span::none(),
+            })
+            .await
+            .unwrap();
+        assert!(result.is_err(), "revoked access token still validates");
+        let _ = shutdown.send(());
+    }
+}
+
+/// Revoking one token in a family must invalidate every sibling token in the
+/// L1 cache (the DB cascade alone cannot evict in-process entries).
+#[actix_web::test]
+async fn revoke_refresh_token_evicts_cached_family_siblings() {
+    use actix::Actor;
+    use oauth2_actix::actors::token_actor::{RevokeToken, TokenActor, ValidateToken};
+
+    let (storage, _raw, _dir) = setup().await;
+    storage.save_client(&client("c-family", "s")).await.unwrap();
+    let family = "family-siblings".to_string();
+    let t1 = Token::new(
+        "family-access-1".to_string(),
+        Some("family-refresh-1".to_string()),
+        "c-family".to_string(),
+        None,
+        "read".to_string(),
+        3600,
+        Some(family.clone()),
+    );
+    let mut t2 = Token::new(
+        "family-access-2".to_string(),
+        Some("family-refresh-2".to_string()),
+        "c-family".to_string(),
+        None,
+        "read".to_string(),
+        3600,
+        Some(family),
+    );
+    t2.id = uuid::Uuid::new_v4().to_string();
+    storage.save_token(&t1).await.unwrap();
+    storage.save_token(&t2).await.unwrap();
+
+    let actor = TokenActor::new(
+        storage.clone(),
+        "synthetic-jwt-secret".into(),
+        "http://localhost".into(),
+    )
+    .start();
+    let validate = |raw: &str| ValidateToken {
+        token: raw.to_string(),
+        span: tracing::Span::none(),
+    };
+    // Warm L1 with both sibling access tokens.
+    assert!(actor
+        .send(validate("family-access-1"))
+        .await
+        .unwrap()
+        .is_ok());
+    assert!(actor
+        .send(validate("family-access-2"))
+        .await
+        .unwrap()
+        .is_ok());
+
+    actor
+        .send(RevokeToken {
+            token: "family-refresh-1".to_string(),
+            span: tracing::Span::none(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Both cached siblings must now fail validation immediately.
+    for raw in ["family-access-1", "family-access-2"] {
+        let res = actor.send(validate(raw)).await.unwrap();
+        assert!(res.is_err(), "cached sibling {raw} still validates");
     }
 }

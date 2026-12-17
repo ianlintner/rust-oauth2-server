@@ -158,6 +158,16 @@ impl TokenActor {
         let key = Self::evict_key(access_token);
         self.token_cache.pop(&key);
     }
+
+    /// Drop every L1 entry, returning the hashed cache keys so the caller can
+    /// evict the matching L2 (Redis) entries. A revoke can cascade to tokens
+    /// whose verifiers we do not know (e.g. siblings in the same token
+    /// family), so the whole cache must go — see `RevokeTokenFamily`.
+    fn drain_cache_keys(&mut self) -> Vec<String> {
+        let keys: Vec<String> = self.token_cache.iter().map(|(k, _)| k.clone()).collect();
+        self.token_cache.clear();
+        keys
+    }
 }
 
 impl Actor for TokenActor {
@@ -621,27 +631,43 @@ impl Handler<RevokeToken> for TokenActor {
         annotate_span_with_trace_ids(&actor_span);
 
         // Evict from the validation cache immediately so subsequent
-        // ValidateToken requests won't return a stale cached result.
-        self.invalidate_cached_token(&normalized_token);
+        // ValidateToken requests won't return a stale cached result. A revoke
+        // cascades to the whole token family, so every cached token — not just
+        // the presented refresh token — must be dropped. Keep the hashed keys
+        // to evict the matching Redis L2 entries.
+        #[cfg(feature = "redis-cache")]
+        let evicted_cache_keys = self.drain_cache_keys();
+        #[cfg(not(feature = "redis-cache"))]
+        self.drain_cache_keys();
 
         // Clone Redis connection for async eviction.
         #[cfg(feature = "redis-cache")]
         let redis_conn = self.redis.clone();
         #[cfg(feature = "redis-cache")]
-        let redis_key = format!(
+        let mut redis_keys: Vec<String> = evicted_cache_keys
+            .into_iter()
+            .map(|key| format!("{REDIS_TOKEN_PREFIX}{key}"))
+            .collect();
+        // `ValidateToken` keys L2 with `hash_bearer` unconditionally; mirror
+        // that for the presented credential as well (evict_key also accepts
+        // an already-stored verifier). Redundant DELs are harmless.
+        #[cfg(feature = "redis-cache")]
+        redis_keys.push(format!(
             "{}{}",
             REDIS_TOKEN_PREFIX,
-            oauth2_core::at_rest::protect_bearer(&normalized_token)
-        );
+            Self::evict_key(&normalized_token)
+        ));
 
         let normalized_token_for_db = normalized_token.clone();
 
         Box::pin(
             async move {
-                // Evict from Redis L2.
+                // Evict from Redis L2 (hashed keys parity with ValidateToken).
                 #[cfg(feature = "redis-cache")]
                 if let Some(ref mut conn) = redis_conn.clone() {
-                    let _: Result<(), _> = conn.del(&redis_key).await;
+                    for redis_key in &redis_keys {
+                        let _: Result<(), _> = conn.del(redis_key).await;
+                    }
                 }
 
                 // Get token info before revoking for event + cascade revocation.

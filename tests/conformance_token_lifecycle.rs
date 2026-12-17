@@ -577,6 +577,26 @@ async fn revoke_refresh_token_cascades_to_access_token() {
     let access_token = body.access_token;
     let refresh_token = body.refresh_token.expect("refresh_token");
 
+    // Positive control from the pinned conformance contract: introspect the
+    // access token BEFORE revoking so `TokenActor` caches it in L1 (and L2
+    // with redis-cache). The post-revoke introspection below must not hit
+    // that warm cache.
+    let pre_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((
+                "authorization",
+                basic_auth_header("client-a", "test-only-secret"),
+            ))
+            .set_form([("token", access_token.as_str())])
+            .to_request(),
+    )
+    .await;
+    assert_eq!(pre_resp.status(), 200);
+    let pre: IntrospectionResponse = test::read_body_json(pre_resp).await;
+    assert!(pre.active, "access token must be active before revocation");
+
     let revoke_resp = test::call_service(
         &app,
         test::TestRequest::post()
