@@ -716,8 +716,11 @@ fn generate_signing_key(key: &SeedSigningKey) -> Result<SigningKey, String> {
         }
         KeyAlgorithm::RS256 => {
             use rsa::pkcs1::EncodeRsaPrivateKey;
-            let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048)
-                .map_err(|e| format!("RSA key generation failed for {:?}: {e}", key.kid))?;
+            let private = rsa::PrivateKey::new(
+                &mut getrandom::SysRng,
+                oauth2_core::models::key_set::DEFAULT_RSA_MODULUS_BITS,
+            )
+            .map_err(|e| format!("RSA key generation failed for {:?}: {e}", key.kid))?;
             // `oauth2-core` decodes/signs RS256 keys with jsonwebtoken's
             // `(En|De)codingKey::from_rsa_pem`, which expects PKCS#1 ("BEGIN
             // RSA PRIVATE KEY") — not PKCS#8. Emit PKCS#1 so the same key
@@ -856,6 +859,26 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn seeded_rsa_signing_keys_use_3072_bits() {
+        use rsa::traits::PublicKeyParts;
+
+        let key = generate_signing_key(&SeedSigningKey {
+            kid: "seed-rs256".into(),
+            alg: "RS256".into(),
+            key_use: Some("sig".into()),
+        })
+        .expect("generate RSA seed key");
+        let private: rsa::PrivateKey = rsa::pkcs1::DecodeRsaPrivateKey::from_pkcs1_pem(
+            std::str::from_utf8(&key.key_material).unwrap(),
+        )
+        .expect("PKCS#1 seed key PEM");
+        assert!(
+            private.n().bit_width() >= 3072,
+            "new seed RSA keys must be at least 3072 bits"
+        );
     }
 
     const VALID: &str = "

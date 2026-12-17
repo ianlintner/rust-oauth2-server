@@ -63,7 +63,11 @@ pub async fn rotate_key(
         Algorithm::RS256 => {
             use rsa::pkcs8::EncodePrivateKey;
             use rsa::PrivateKey;
-            let private_key = PrivateKey::new(&mut getrandom::SysRng, 2048).map_err(|e| {
+            let private_key = PrivateKey::new(
+                &mut getrandom::SysRng,
+                oauth2_core::models::key_set::DEFAULT_RSA_MODULUS_BITS,
+            )
+            .map_err(|e| {
                 tracing::error!(error = %e, "RSA key generation failed");
                 actix_web::error::ErrorInternalServerError("Key generation failed")
             })?;

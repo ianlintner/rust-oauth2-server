@@ -47,6 +47,9 @@ pub async fn openid_configuration(
         .unwrap_or(false);
     let agent = agent.as_deref().cloned().unwrap_or_default();
 
+    // RFC 8725 §3.1: advertise only the algorithm actually used to sign ID
+    // tokens. HMAC is listed only when explicitly configured (backwards
+    // compatibility); the default and conformance paths use RS256.
     let id_token_algs = if oidc.id_token_alg.eq_ignore_ascii_case("RS256") {
         ["RS256"]
     } else {
@@ -171,7 +174,9 @@ pub async fn openid_configuration(
         // RFC 9101: JWT-Secured Authorization Requests (JAR)
         "request_parameter_supported": true,
         "request_uri_parameter_supported": true,
-        "request_object_signing_alg_values_supported": ["RS256", "ES256", "HS256"],
+        // RFC 8725 §3.2: HS256 request objects are still verified for
+        // secret clients (legacy compatibility), but HMAC is not advertised.
+        "request_object_signing_alg_values_supported": ["RS256", "ES256"],
         // RFC 8707: Resource Indicators
         "resource_indicators_supported": true,
         "service_documentation": format!("{}/docs", base),
