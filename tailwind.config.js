@@ -3,6 +3,11 @@ module.exports = {
   content: [
     "./templates/**/*.html",
     "./static/js/**/*.js",
+    // Handlers emit Tailwind class strings from Rust (e.g. profile role badges,
+    // login error/notice banners), so the sources need to scan .rs files too,
+    // otherwise those utility classes are silently dropped from the build.
+    "./crates/**/*.rs",
+    "./crates/**/*.html",
   ],
   darkMode: "class",
   theme: {

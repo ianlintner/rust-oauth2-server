@@ -1933,7 +1933,7 @@ async fn security_headers_present_on_responses() {
                     .add(("X-Frame-Options", "DENY"))
                     .add(("X-Content-Type-Options", "nosniff"))
                     .add(("Referrer-Policy", "no-referrer"))
-                    .add(("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")),
+                    .add(("Content-Security-Policy", oauth2_server::DEFAULT_CSP)),
             )
             .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
     )
@@ -1964,8 +1964,10 @@ async fn security_headers_present_on_responses() {
         "Referrer-Policy: no-referrer must be present"
     );
     assert_eq!(
-        resp.headers().get("content-security-policy").and_then(|v| v.to_str().ok()),
-        Some("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"),
+        resp.headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some(oauth2_server::DEFAULT_CSP),
         "Content-Security-Policy must allow only self-hosted resources (no third-party CDNs)"
     );
 }
