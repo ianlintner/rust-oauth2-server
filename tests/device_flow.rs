@@ -119,7 +119,7 @@ async fn device_flow_pending_then_approved_returns_token() {
             .app_data(web::Data::new(token_actor))
             .app_data(web::Data::new(client_actor))
             .app_data(web::Data::new(auth_actor))
-            .app_data(web::Data::new(storage))
+            .app_data(web::Data::new(storage.clone()))
             .app_data(web::Data::new(jwt_secret))
             .app_data(web::Data::new(metrics))
             .app_data(web::Data::new(oidc_config))
@@ -204,6 +204,17 @@ async fn device_flow_pending_then_approved_returns_token() {
     .await;
     assert_eq!(approve.status(), 200);
 
+    // RFC 8628 §3.5: the next poll respects the 5-second interval. Move the
+    // stored server-clock timestamp back instead of sleeping in the test.
+    storage
+        .set_device_authorization_poll_state(
+            &device_code,
+            chrono::Utc::now() - chrono::Duration::seconds(6),
+            5,
+        )
+        .await
+        .expect("respect poll interval");
+
     let success = test::call_service(
         &app,
         test::TestRequest::post()
@@ -251,7 +262,7 @@ async fn device_flow_denied_returns_400_access_denied() {
             .app_data(web::Data::new(token_actor))
             .app_data(web::Data::new(client_actor))
             .app_data(web::Data::new(auth_actor))
-            .app_data(web::Data::new(storage))
+            .app_data(web::Data::new(storage.clone()))
             .app_data(web::Data::new(jwt_secret))
             .app_data(web::Data::new(metrics))
             .app_data(web::Data::new(oidc_config))

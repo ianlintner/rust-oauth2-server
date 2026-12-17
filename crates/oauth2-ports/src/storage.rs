@@ -203,6 +203,18 @@ pub trait Storage: Send + Sync {
         Ok(())
     }
 
+    /// Persist RFC 8628 §3.5 poll state for a device code: the server-clock
+    /// timestamp of this poll and the currently effective polling interval.
+    async fn set_device_authorization_poll_state(
+        &self,
+        device_code: &str,
+        last_polled_at: chrono::DateTime<chrono::Utc>,
+        interval_seconds: i32,
+    ) -> Result<(), OAuth2Error> {
+        let _ = (device_code, last_polled_at, interval_seconds);
+        Ok(())
+    }
+
     // --- Transaction Authorization Challenge
     //     (draft-rosomakho-oauth-txn-challenge-00) ---
     // Default implementations are no-ops so older backends stay source-compatible.

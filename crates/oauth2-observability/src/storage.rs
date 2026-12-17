@@ -535,6 +535,34 @@ impl Storage for ObservedStorage {
         .await
     }
 
+    async fn set_device_authorization_poll_state(
+        &self,
+        device_code: &str,
+        last_polled_at: chrono::DateTime<chrono::Utc>,
+        interval_seconds: i32,
+    ) -> Result<(), OAuth2Error> {
+        let code_prefix = device_code.chars().take(12).collect::<String>();
+        let span = tracing::info_span!(
+            "db.query",
+            trace_id = field::Empty,
+            span_id = field::Empty,
+            "db.system" = %self.db_system,
+            "db.operation" = "set_device_authorization_poll_state",
+            "db.name" = %self.db_name,
+            "net.peer.name" = %self.net_peer_name,
+            "otel.kind" = "client",
+            code_prefix = %code_prefix
+        );
+        annotate_span_with_trace_ids(&span);
+        async move {
+            self.inner
+                .set_device_authorization_poll_state(device_code, last_polled_at, interval_seconds)
+                .await
+        }
+        .instrument(span)
+        .await
+    }
+
     async fn get_device_authorization_by_user_code(
         &self,
         user_code: &str,

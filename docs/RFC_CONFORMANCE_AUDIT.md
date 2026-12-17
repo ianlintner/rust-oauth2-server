@@ -210,10 +210,10 @@ Minor gap: `scope` downscoping notification in token response is always present 
 | §3.1    | `verification_uri_complete`     | ✅ Done    |                                                  |
 | §3.2    | `authorization_pending` polling | ✅ Done    |                                                  |
 | §3.2    | `expired_token` handling        | ✅ Done    |                                                  |
-| §3.5    | `slow_down` enforcement         | ⚠️ Partial | Interval advertised; per-device rate not tracked |
+| §3.5    | `slow_down` enforcement         | ✅ Done    | Per-device `last_polled_at` + escalating interval (±5 s, capped) |
 | §6.1    | Client grant type check         | ✅ Done    |                                                  |
 
-**Conformance: ~90%** — `slow_down` not actively enforced per-device.
+**Conformance: ~100%** — `slow_down` enforced per-device with a bounded escalating interval.
 
 ---
 
@@ -502,7 +502,7 @@ Minor gap: `scope` downscoping notification in token response is always present 
 | 6   | **OIDC Front-Channel Logout**              | OIDC Front-Channel | Browser-based SSO logout propagation             | M      |
 | 7   | **`tls_client_auth` method**               | RFC 8705           | Direct TLS client cert auth (not proxy-based)    | L      |
 | 8   | **Remote JAR (`request_uri`)**             | RFC 9101           | Required by FAPI; intentionally omitted for SSRF | L      |
-| 9   | **`slow_down` enforcement in device flow** | RFC 8628 §3.5      | Prevent brute-force polling                      | S      |
+| 9   | **`slow_down` enforcement in device flow** | RFC 8628 §3.5      | Prevent brute-force polling                      | ✅ Done |
 | 10  | **Token Status List (real data)**          | Draft              | Efficient distributed revocation                 | M      |
 
 ### Nice-to-Have Gaps (Low Impact / Niche Use Cases)
@@ -605,7 +605,7 @@ The discovery document at `/.well-known/openid-configuration` advertises several
 | --- | ----------------------------------------------------- | ------ | ------------------------------------------------------------------------------ |
 | 5   | **OIDC Back-Channel Logout**                          | L      | Required for enterprise SSO; most important logout method for server-side apps |
 | 6   | **`jwks_uri` resolution for `private_key_jwt`**       | M      | Enterprise clients typically host keys at a URI, not inline                    |
-| 7   | **Device flow `slow_down` enforcement**               | S      | Per-device rate tracking prevents brute-force polling attacks                  |
+| 7   | **Device flow `slow_down` enforcement**               | ✅ Done | Per-device rate tracking prevents brute-force polling attacks              |
 | 8   | **OIDC Front-Channel Logout**                         | M      | Complement to back-channel; covers browser-based RPs                           |
 | 9   | **Connect Token Status List to real revocation data** | M      | Currently a stub; useful for distributed token validation                      |
 

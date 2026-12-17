@@ -485,6 +485,7 @@ impl SqlxStorage {
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
                 interval_seconds INTEGER NOT NULL,
+                last_polled_at TEXT,
                 approved INTEGER NOT NULL DEFAULT 0,
                 denied INTEGER NOT NULL DEFAULT 0,
                 used INTEGER NOT NULL DEFAULT 0,
@@ -496,6 +497,12 @@ impl SqlxStorage {
         )
         .execute(pool)
         .await?;
+
+        // Idempotent upgrade for databases bootstrapped before RFC 8628 §3.5
+        // poll tracking was added.
+        let _ = sqlx::query("ALTER TABLE device_authorizations ADD COLUMN last_polled_at TEXT")
+            .execute(pool)
+            .await;
 
         sqlx::query(
             r#"CREATE INDEX IF NOT EXISTS idx_device_authorizations_device_code ON device_authorizations(device_code);"#,
@@ -1558,8 +1565,8 @@ impl Storage for SqlxStorage {
             DatabasePool::Sqlite(pool) => {
                 sqlx::query(
                     r#"
-                    INSERT INTO device_authorizations (id, device_code, user_code, client_id, scope, created_at, expires_at, interval_seconds, approved, denied, used, user_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO device_authorizations (id, device_code, user_code, client_id, scope, created_at, expires_at, interval_seconds, last_polled_at, approved, denied, used, user_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(&device_auth.id)
@@ -1570,6 +1577,7 @@ impl Storage for SqlxStorage {
                 .bind(device_auth.created_at)
                 .bind(device_auth.expires_at)
                 .bind(device_auth.interval_seconds)
+                .bind(device_auth.last_polled_at)
                 .bind(device_auth.approved)
                 .bind(device_auth.denied)
                 .bind(device_auth.used)
@@ -1580,8 +1588,8 @@ impl Storage for SqlxStorage {
             DatabasePool::Postgres(pool) => {
                 sqlx::query(
                     r#"
-                    INSERT INTO device_authorizations (id, device_code, user_code, client_id, scope, created_at, expires_at, interval_seconds, approved, denied, used, user_id)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                    INSERT INTO device_authorizations (id, device_code, user_code, client_id, scope, created_at, expires_at, interval_seconds, last_polled_at, approved, denied, used, user_id)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                     "#,
                 )
                 .bind(&device_auth.id)
@@ -1592,6 +1600,7 @@ impl Storage for SqlxStorage {
                 .bind(device_auth.created_at)
                 .bind(device_auth.expires_at)
                 .bind(device_auth.interval_seconds)
+                .bind(device_auth.last_polled_at)
                 .bind(device_auth.approved)
                 .bind(device_auth.denied)
                 .bind(device_auth.used)
@@ -1726,6 +1735,39 @@ impl Storage for SqlxStorage {
                     .bind(device_code)
                     .execute(pool)
                     .await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn set_device_authorization_poll_state(
+        &self,
+        device_code: &str,
+        last_polled_at: chrono::DateTime<chrono::Utc>,
+        interval_seconds: i32,
+    ) -> Result<(), OAuth2Error> {
+        let device_code = &oauth2_core::at_rest::protect_bearer(device_code);
+        match &self.pool {
+            DatabasePool::Sqlite(pool) => {
+                sqlx::query(
+                    "UPDATE device_authorizations SET last_polled_at = ?, interval_seconds = ? WHERE device_code = ?",
+                )
+                .bind(last_polled_at)
+                .bind(interval_seconds)
+                .bind(device_code)
+                .execute(pool)
+                .await?;
+            }
+            DatabasePool::Postgres(pool) => {
+                sqlx::query(
+                    "UPDATE device_authorizations SET last_polled_at = $1, interval_seconds = $2 WHERE device_code = $3",
+                )
+                .bind(last_polled_at)
+                .bind(interval_seconds)
+                .bind(device_code)
+                .execute(pool)
+                .await?;
             }
         }
 
