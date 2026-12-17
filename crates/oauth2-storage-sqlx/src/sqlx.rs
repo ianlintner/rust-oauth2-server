@@ -1435,6 +1435,29 @@ impl Storage for SqlxStorage {
         Ok(rows)
     }
 
+    async fn list_token_family_access_tokens(
+        &self,
+        family: &str,
+    ) -> Result<Vec<String>, OAuth2Error> {
+        // The `access_token` column stores the at-rest verifier (`h1$…`), which
+        // is exactly the L1/L2 cache key for that token — no raw value needed.
+        let rows: Vec<(String,)> = match &self.pool {
+            DatabasePool::Sqlite(pool) => {
+                sqlx::query_as("SELECT access_token FROM tokens WHERE token_family = ?")
+                    .bind(family)
+                    .fetch_all(pool)
+                    .await?
+            }
+            DatabasePool::Postgres(pool) => {
+                sqlx::query_as("SELECT access_token FROM tokens WHERE token_family = $1")
+                    .bind(family)
+                    .fetch_all(pool)
+                    .await?
+            }
+        };
+        Ok(rows.into_iter().map(|(v,)| v).collect())
+    }
+
     async fn revoke_tokens_by_user_id(&self, user_id: &str) -> Result<u64, OAuth2Error> {
         let rows = match &self.pool {
             DatabasePool::Sqlite(pool) => {
