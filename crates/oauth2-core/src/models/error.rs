@@ -57,6 +57,11 @@ impl OAuth2Error {
     pub fn too_many_requests(description: &str) -> Self {
         Self::new("too_many_requests", Some(description))
     }
+
+    /// RFC 8628 §3.5: client polled faster than the advertised interval.
+    pub fn slow_down(description: &str) -> Self {
+        Self::new("slow_down", Some(description))
+    }
 }
 
 impl fmt::Display for OAuth2Error {

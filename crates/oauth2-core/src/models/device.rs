@@ -15,6 +15,10 @@ pub struct DeviceAuthorization {
     #[serde(deserialize_with = "crate::chrono_serde::deserialize")]
     pub expires_at: DateTime<Utc>,
     pub interval_seconds: i32,
+    /// Last time the token endpoint was polled with this device code
+    /// (RFC 8628 §3.5). `None` until the first poll.
+    #[serde(default)]
+    pub last_polled_at: Option<DateTime<Utc>>,
     pub approved: bool,
     pub denied: bool,
     pub used: bool,
@@ -48,6 +52,7 @@ impl DeviceAuthorization {
             created_at: now,
             expires_at: now + Duration::seconds(expires_in_seconds),
             interval_seconds,
+            last_polled_at: None,
             approved: false,
             denied: false,
             used: false,
@@ -57,6 +62,19 @@ impl DeviceAuthorization {
 
     pub fn is_expired(&self) -> bool {
         Utc::now() > self.expires_at
+    }
+
+    /// RFC 8628 §3.5: a poll is too fast when the previous poll happened
+    /// less than the current (possibly escalated) interval ago.
+    pub fn is_polling_too_fast(&self, now: DateTime<Utc>) -> bool {
+        self.last_polled_at
+            .map(|last| now < last + Duration::seconds(i64::from(self.interval_seconds)))
+            .unwrap_or(false)
+    }
+
+    /// RFC 8628 §3.5: each too-fast poll increases the interval by 5 seconds.
+    pub fn slow_down_interval(&self) -> i32 {
+        self.interval_seconds + 5
     }
 }
 

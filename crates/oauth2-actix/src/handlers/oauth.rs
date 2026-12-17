@@ -2376,6 +2376,27 @@ async fn handle_device_code_grant(
             "End-user denied device authorization",
         )));
     }
+
+    // RFC 8628 §3.5: track polls per device code using the server clock.
+    // A poll sooner than the current interval returns `slow_down` and grows
+    // that code's interval by five seconds. The stored interval is never
+    // reset, so a client that keeps polling fast keeps paying the penalty.
+    let now = chrono::Utc::now();
+    let too_fast = device_auth.is_polling_too_fast(now);
+    let effective_interval = if too_fast {
+        device_auth.slow_down_interval()
+    } else {
+        device_auth.interval_seconds
+    };
+    storage
+        .set_device_authorization_poll_state(&device_code, now, effective_interval)
+        .await?;
+    if too_fast {
+        return Err(OAuth2Error::slow_down(&format!(
+            "Poll interval increased to {effective_interval} seconds"
+        )));
+    }
+
     if !device_auth.approved {
         return Err(OAuth2Error::new(
             "authorization_pending",

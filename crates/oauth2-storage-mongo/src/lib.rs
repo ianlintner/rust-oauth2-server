@@ -624,6 +624,23 @@ impl Storage for MongoStorage {
             }))
     }
 
+    async fn set_device_authorization_poll_state(
+        &self,
+        device_code: &str,
+        last_polled_at: chrono::DateTime<chrono::Utc>,
+        interval_seconds: i32,
+    ) -> Result<(), OAuth2Error> {
+        let lookup = oauth2_core::at_rest::hash_bearer(device_code);
+        self.device_authorizations
+            .update_one(
+                doc! { "device_code": lookup },
+                doc! { "$set": { "last_polled_at": last_polled_at.to_rfc3339(), "interval_seconds": interval_seconds } },
+            )
+            .await
+            .map(|_| ())
+            .map_err(Self::mongo_err_to_oauth)
+    }
+
     async fn get_device_authorization_by_user_code(
         &self,
         user_code: &str,
