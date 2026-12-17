@@ -5047,6 +5047,7 @@ dependencies = [
  "actix-session",
  "actix-web",
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "chrono",
  "cucumber",

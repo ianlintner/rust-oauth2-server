@@ -806,6 +806,7 @@ fn preserve_operator_state(doc: &mut Client, existing: &Client) {
     doc.dpop_nonce_required = existing.dpop_nonce_required;
     doc.registration_access_token = existing.registration_access_token.clone();
     doc.require_state = existing.require_state;
+    doc.allow_unsigned_request_object = existing.allow_unsigned_request_object;
     doc.tls_client_auth_san = existing.tls_client_auth_san.clone();
     doc.tls_client_certificate_subject_dn = existing.tls_client_certificate_subject_dn.clone();
     doc.software_id = existing.software_id.clone();
@@ -915,6 +916,25 @@ fn generate_secret_of_length(len: usize) -> String {
             }
         })
         .collect()
+}
+
+#[test]
+fn cimd_refresh_preserves_unsigned_request_object_policy() {
+    let mut doc = Client::new(
+        "https://client.example/metadata".into(),
+        String::new(),
+        vec![],
+        vec!["authorization_code".into()],
+        "read".into(),
+        "client".into(),
+    );
+    doc.token_endpoint_auth_method = "none".into();
+    doc.cimd_managed = true;
+    let mut existing = doc.clone();
+    existing.allow_unsigned_request_object = true;
+
+    preserve_operator_state(&mut doc, &existing);
+    assert!(doc.allow_unsigned_request_object);
 }
 
 #[cfg(all(test, feature = "redis-cache"))]

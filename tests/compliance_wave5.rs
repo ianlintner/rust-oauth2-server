@@ -503,15 +503,17 @@ async fn wave5_hybrid_no_openid_scope_omits_id_token() {
 // ---------------------------------------------------------------------------
 
 /// RFC 9101 §4: A public client (token_endpoint_auth_method=none) may send an
-/// unsigned (alg=none) JAR.  The JWT payload claims override the query parameters.
+/// unsigned (alg=none) JAR only when it has explicitly opted in via
+/// `allow_unsigned_request_object` (D4).  The JWT payload claims override the
+/// query parameters.
 ///
 /// @rfc 9101
 /// @section 4
-/// @requirement A public client may submit an unsigned (alg=none) JAR via the `request` parameter.
+/// @requirement A public client that opts in (`allow_unsigned_request_object`) may submit an unsigned (alg=none) JAR via the `request` parameter.
 /// @level MAY
 /// @url https://datatracker.ietf.org/doc/html/rfc9101#section-4
 #[actix_web::test]
-async fn wave5_jar_public_client_unsigned_succeeds() {
+async fn wave5_jar_public_client_unsigned_succeeds_when_opted_in() {
     let mut client = Client::new(
         "client_jar_pub".to_string(),
         "".to_string(), // public — no secret
@@ -521,6 +523,8 @@ async fn wave5_jar_public_client_unsigned_succeeds() {
         "test".to_string(),
     );
     client.token_endpoint_auth_method = "none".to_string();
+    // D4: unsigned JARs are rejected by default; this client opts in.
+    client.allow_unsigned_request_object = true;
 
     let (token_actor, client_actor, auth_actor, jwt_secret, metrics, oidc_config) =
         setup_context(client).await;
@@ -706,7 +710,7 @@ async fn wave5_jar_tampered_hs256_is_rejected() {
 
     assert_eq!(resp.status(), 400, "tampered JAR must be rejected with 400");
     let body: OAuth2Error = test::read_body_json(resp).await;
-    assert_eq!(body.error, "invalid_request");
+    assert_eq!(body.error, "invalid_request_object");
 }
 
 // ---------------------------------------------------------------------------
@@ -784,7 +788,7 @@ async fn wave2_c1_public_client_jar_rejects_non_none_alg_header() {
         "public-client JAR with non-none alg header must be rejected"
     );
     let body: OAuth2Error = test::read_body_json(resp).await;
-    assert_eq!(body.error, "invalid_request");
+    assert_eq!(body.error, "invalid_request_object");
 }
 
 /// C1: A public client JAR whose header says `alg: "none"` but carries a
@@ -848,7 +852,7 @@ async fn wave2_c1_public_client_jar_rejects_nonempty_signature_with_alg_none() {
         "alg=none with non-empty signature must be rejected"
     );
     let body: OAuth2Error = test::read_body_json(resp).await;
-    assert_eq!(body.error, "invalid_request");
+    assert_eq!(body.error, "invalid_request_object");
 }
 
 // ---------------------------------------------------------------------------

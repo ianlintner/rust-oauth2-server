@@ -151,6 +151,10 @@ pub async fn openid_configuration(
             "tls_client_auth_san_dns",
             "none"
         ],
+        // D5 (decision): the algorithms accepted for `private_key_jwt` client
+        // assertions, published verbatim (RFC 8414 §2 /
+        // OIDC Discovery §2 `token_endpoint_auth_signing_alg_values_supported`).
+        "token_endpoint_auth_signing_alg_values_supported": ["RS256", "PS256", "ES256"],
         "claims_supported": [
             "sub", "iss", "aud", "exp", "iat", "nonce", "at_hash", "c_hash",
             "email", "preferred_username", "acr", "amr", "auth_time"
@@ -176,7 +180,10 @@ pub async fn openid_configuration(
         "request_uri_parameter_supported": true,
         // RFC 8725 §3.2: HS256 request objects are still verified for
         // secret clients (legacy compatibility), but HMAC is not advertised.
-        "request_object_signing_alg_values_supported": ["RS256", "ES256"],
+        // D4: unsigned (alg=none) request objects are rejected by default, so
+        // `none` is not advertised either. D5 adds PS256 for
+        // `private_key_jwt` request objects.
+        "request_object_signing_alg_values_supported": ["RS256", "PS256", "ES256"],
         // RFC 8707: Resource Indicators
         "resource_indicators_supported": true,
         "service_documentation": format!("{}/docs", base),

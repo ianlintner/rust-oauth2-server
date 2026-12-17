@@ -117,6 +117,9 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 rand_core = { version = "0.6", features = ["std"] }
 httpmock = "0.8"
 
+# Generate ephemeral ES256 test keys with jsonwebtoken's existing provider.
+aws-lc-rs = "1.18"
+
 # Workspace crates used directly by root integration tests.
 oauth2-ratelimit = { path = "oauth2-ratelimit" }
 oauth2-storage-sqlx = { path = "crates/oauth2-storage-sqlx" }
