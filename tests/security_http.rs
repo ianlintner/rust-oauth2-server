@@ -1933,7 +1933,7 @@ async fn security_headers_present_on_responses() {
                     .add(("X-Frame-Options", "DENY"))
                     .add(("X-Content-Type-Options", "nosniff"))
                     .add(("Referrer-Policy", "no-referrer"))
-                    .add(("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:")),
+                    .add(("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")),
             )
             .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
     )
@@ -1965,8 +1965,8 @@ async fn security_headers_present_on_responses() {
     );
     assert_eq!(
         resp.headers().get("content-security-policy").and_then(|v| v.to_str().ok()),
-        Some("default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:"),
-        "Content-Security-Policy must allow CDN resources used by templates"
+        Some("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"),
+        "Content-Security-Policy must allow only self-hosted resources (no third-party CDNs)"
     );
 }
 
