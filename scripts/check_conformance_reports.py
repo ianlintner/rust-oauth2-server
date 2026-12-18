@@ -68,8 +68,13 @@ def read_report(path):
 
 def check_reports(manifest, directory):
     errors = []
-    declared = {(d["requirement"], d.get("profile")) for d in manifest.get("deviations", [])}
-    for requirement, scope in declared:
+    declared = set()
+    for deviation in manifest.get("deviations", []):
+        requirement, scope = deviation["requirement"], deviation.get("profile")
+        if any(req == requirement and (scope is None or other in (None, scope))
+               for req, other in declared):
+            errors.append(f"overlapping deviation {requirement}: keep only disjoint profile scopes")
+        declared.add((requirement, scope))
         if scope is not None and scope not in manifest["profiles"]:
             errors.append(f"{requirement}: unclaimed profile {scope}")
     unused = declared.copy()

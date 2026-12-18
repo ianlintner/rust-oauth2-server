@@ -862,6 +862,7 @@ jobs:
           install-system-deps: "true"
 
       - name: Checkout conformance contract (pinned)
+        id: contract
         if: needs.changes.outputs.code == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -929,12 +930,19 @@ jobs:
       - name: Run conformance scenarios (every claimed profile)
         if: needs.changes.outputs.code == 'true'
         working-directory: .conformance-contract/runner
+        env:
+          CHECKED_OUT_CONTRACT: ${{ steps.contract.outputs.commit }}
         run: |
           pnpm install --frozen-lockfile
-          # Parse once with the runner's yaml dependency for both the runner and the gate.
-          node -e 'const y=require("yaml"),fs=require("fs");fs.writeFileSync(process.argv[2],JSON.stringify(y.parse(fs.readFileSync(process.argv[1],"utf8"))))' "$GITHUB_WORKSPACE/conformance.yaml" "$RUNNER_TEMP/conformance-manifest.json"
-          profiles="$(jq -r '.profiles | join(" ")' "$RUNNER_TEMP/conformance-manifest.json")"
-          contract="$(jq -r '.contract' "$RUNNER_TEMP/conformance-manifest.json")"
+          # Keep the parsed manifest outside the conformance-*.json report upload.
+          manifest="$RUNNER_TEMP/manifest.json"
+          node -e 'const y=require("yaml"),fs=require("fs");fs.writeFileSync(process.argv[2],JSON.stringify(y.parse(fs.readFileSync(process.argv[1],"utf8"))))' "$GITHUB_WORKSPACE/conformance.yaml" "$manifest"
+          profiles="$(jq -r '.profiles | join(" ")' "$manifest")"
+          contract="$(jq -r '.contract' "$manifest")"
+          if [[ "$contract" =~ ^[0-9a-f]{40}$ && "$contract" != "$CHECKED_OUT_CONTRACT" ]]; then
+            echo "conformance.yaml pins $contract but checkout resolved to $CHECKED_OUT_CONTRACT" >&2
+            exit 1
+          fi
           if [ -z "$profiles" ]; then
             echo "conformance.yaml claims no profiles" >&2
             exit 1
@@ -955,7 +963,7 @@ jobs:
           done
           gate_fail=0
           python3 "$GITHUB_WORKSPACE/scripts/check_conformance_reports.py" \
-            --manifest-json "$RUNNER_TEMP/conformance-manifest.json" \
+            --manifest-json "$manifest" \
             --reports-dir "$RUNNER_TEMP" || gate_fail=1
           if [ "$runner_fail" -ne 0 ] || [ "$gate_fail" -ne 0 ]; then exit 1; fi
 

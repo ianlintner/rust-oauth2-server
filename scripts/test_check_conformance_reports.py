@@ -92,6 +92,23 @@ class ReportGateTest(unittest.TestCase):
         self.reports["core"]["results"].append(dict(self.preference, profile="core", outcome="pass"))
         self.check(0)
 
+    def test_overlapping_deviation_scopes_fail_in_either_order(self):
+        scoped = self.deviation
+        global_entry = scoped.copy()
+        global_entry.pop("profile")
+        for first, second in (
+            (scoped, scoped), (global_entry, global_entry),
+            (global_entry, scoped), (scoped, global_entry),
+        ):
+            with self.subTest(first=first, second=second):
+                self.manifest["deviations"] = [first, dict(second, reason="Another justification")]
+                self.assertIn(f"overlapping deviation {REQUIREMENT}", self.check(1))
+
+    def test_same_requirement_in_distinct_profiles_is_not_redundant(self):
+        self.manifest["deviations"].append(dict(self.deviation, profile="core"))
+        self.reports["core"]["results"].append(dict(self.preference, profile="core"))
+        self.check(0)
+
     def test_pass_without_deviations(self):
         self.manifest.pop("deviations")
         self.preference["outcome"] = "pass"
