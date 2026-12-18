@@ -185,6 +185,10 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         run: cargo test --doc --workspace --all-features --locked
 
+      - name: Test conformance report gate
+        if: needs.changes.outputs.code == 'true'
+        run: python3 scripts/test_check_conformance_reports.py
+
       # Compliance matrix is only published by the (main-only) docs job, so the
       # re-run + report + upload only need to happen on push events.
       - name: Compliance test results capture
@@ -835,7 +839,6 @@ jobs:
     name: OAuth2 conformance (claimed profiles)
     runs-on: ubuntu-latest
     needs: [changes]
-    if: needs.changes.outputs.code == 'true'
     timeout-minutes: 30
     env:
       OAUTH2_CONFORMANCE_MODE: "1"
@@ -846,10 +849,12 @@ jobs:
       OAUTH2_SERVER_PORT: "8080"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.code == 'true'
         with:
           persist-credentials: false
 
       - name: Rust toolchain + cache
+        if: needs.changes.outputs.code == 'true'
         uses: ./.github/actions/rust-setup
         with:
           toolchain: stable
@@ -857,28 +862,34 @@ jobs:
           install-system-deps: "true"
 
       - name: Checkout conformance contract (pinned)
+        id: contract
+        if: needs.changes.outputs.code == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ianlintner/oauth2-conformance
-          ref: d033aeb5e9c000a143511317d9306d419a8252a3 # contract main (keep in sync with conformance.yaml)
+          ref: bfb458548d51f820c877aaad6e572628476a9503 # contract main (keep in sync with conformance.yaml)
           path: .conformance-contract
           persist-credentials: false
 
       - name: Setup pnpm
+        if: needs.changes.outputs.code == 'true'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10.29.3
 
       - name: Setup Node
+        if: needs.changes.outputs.code == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
 
       - name: Build server
+        if: needs.changes.outputs.code == 'true'
         run: cargo build --locked
 
       - name: Generate mTLS fixtures and start server in conformance mode
+        if: needs.changes.outputs.code == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/mtls-fixtures"
           python3 "$GITHUB_WORKSPACE/.conformance-contract/examples/mtls/generate.py" \
@@ -917,17 +928,26 @@ jobs:
           exit 1
 
       - name: Run conformance scenarios (every claimed profile)
+        if: needs.changes.outputs.code == 'true'
         working-directory: .conformance-contract/runner
+        env:
+          CHECKED_OUT_CONTRACT: ${{ steps.contract.outputs.commit }}
         run: |
           pnpm install --frozen-lockfile
-          # Read the claimed profiles from the manifest using the runner's own
-          # `yaml` dependency (already in node_modules after install).
-          profiles="$(node -e 'const y=require("yaml");const fs=require("fs");process.stdout.write(y.parse(fs.readFileSync(process.argv[1],"utf8")).profiles.join(" "))' "$GITHUB_WORKSPACE/conformance.yaml")"
+          # Keep the parsed manifest outside the conformance-*.json report upload.
+          manifest="$RUNNER_TEMP/manifest.json"
+          node -e 'const y=require("yaml"),fs=require("fs");fs.writeFileSync(process.argv[2],JSON.stringify(y.parse(fs.readFileSync(process.argv[1],"utf8"))))' "$GITHUB_WORKSPACE/conformance.yaml" "$manifest"
+          profiles="$(jq -r '.profiles | join(" ")' "$manifest")"
+          contract="$(jq -r '.contract' "$manifest")"
+          if [[ "$contract" =~ ^[0-9a-f]{40}$ && "$contract" != "$CHECKED_OUT_CONTRACT" ]]; then
+            echo "conformance.yaml pins $contract but checkout resolved to $CHECKED_OUT_CONTRACT" >&2
+            exit 1
+          fi
           if [ -z "$profiles" ]; then
             echo "conformance.yaml claims no profiles" >&2
             exit 1
           fi
-          fail=0
+          runner_fail=0
           for profile in $profiles; do
             echo "::group::profile ${profile}"
             report="$RUNNER_TEMP/conformance-${profile}.json"
@@ -936,36 +956,36 @@ jobs:
               --scenarios ../scenarios \
               --profile "$profile" \
               --implementation rust-oauth2-server \
+              --contract "$contract" \
               --sut-config "$RUNNER_TEMP/mtls-fixtures/sut-config.yaml" \
-              --report "$report" || fail=1
-            # The runner records a failing `reference-deviation` scenario as
-            # deferred, not failed. conformance.yaml accepts no deviations, so
-            # any such scenario that does not pass is a regression here.
-            bad="$(jq -r '.results[] | select(.status == "reference-deviation" and .outcome != "pass") | .id' "$report")"
-            if [ -n "$bad" ]; then
-              echo "::error::unaccepted reference-deviation scenarios not passing in profile ${profile}:"
-              echo "$bad"
-              fail=1
-            fi
+              --report "$report" || runner_fail=1
             echo "::endgroup::"
           done
-          exit "$fail"
+          gate_fail=0
+          python3 "$GITHUB_WORKSPACE/scripts/check_conformance_reports.py" \
+            --manifest-json "$manifest" \
+            --reports-dir "$RUNNER_TEMP" || gate_fail=1
+          if [ "$runner_fail" -ne 0 ] || [ "$gate_fail" -ne 0 ]; then exit 1; fi
 
       - name: Server log (on failure)
-        if: failure()
+        if: failure() && needs.changes.outputs.code == 'true'
         run: cat "$RUNNER_TEMP/server.log"
 
       - name: Upload conformance reports
-        if: always()
+        if: always() && needs.changes.outputs.code == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: conformance-reports
           path: ${{ runner.temp }}/conformance-*.json
           if-no-files-found: ignore
       - name: Stop server
-        if: always()
+        if: always() && needs.changes.outputs.code == 'true'
         run: |
           if [ -f server.pid ]; then kill "$(cat server.pid)" || true; fi
+
+      - name: Docs-only skip notice
+        if: needs.changes.outputs.code != 'true'
+        run: echo "No code changes; conformance skipped"
 
   # Quality Gate
   gate:

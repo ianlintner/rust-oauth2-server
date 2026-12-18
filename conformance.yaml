@@ -2,14 +2,17 @@
 # `oauth2-conformance` runner contract
 # (https://github.com/ianlintner/oauth2-conformance).
 #
-# Pinned contract commit: d033aeb5e9c000a143511317d9306d419a8252a3
-# (also pinned in the `conformance` job of .github/workflows/ci.yml; the
-# manifest schema has no field for a commit, so the two are kept in sync by
-# hand).
+# Pinned contract commit: bfb458548d51f820c877aaad6e572628476a9503
+# Keep in sync with the `conformance` job of .github/workflows/ci.yml.
 #
 # Every profile listed under `profiles` MUST pass in the `conformance` CI job,
 # which starts the server in conformance mode and runs the contract runner
-# against it. A failing scenario in a claimed profile fails CI.
+# against it. Deviations can never excuse a stable scenario failure.
 implementation: rust-oauth2-server
-contract: d033aeb5e9c000a143511317d9306d419a8252a3
-profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations]
+contract: bfb458548d51f820c877aaad6e572628476a9503
+profiles: [core, token-lifecycle, oidc-basic, extended-grants, sender-constrained, operations, resource, hardening]
+deviations:
+  - requirement: HARD-KEY-prefer-ec-eddsa
+    profile: hardening
+    until: "2.0.0"
+    reason: "SHOULD preference for EC/EdDSA signing keys; owned by parallel crypto lane R-ALG (target before v2.0.0, Ian-approved 2026-12-17)."
