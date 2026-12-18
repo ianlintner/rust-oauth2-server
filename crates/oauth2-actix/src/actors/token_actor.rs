@@ -58,6 +58,12 @@ pub struct TokenActor {
     access_token_ttl_secs: i64,
     /// Refresh token lifetime in seconds.
     refresh_token_ttl_secs: i64,
+    /// Sibling shards this actor must fan cache evictions out to. A revoke or
+    /// refresh rotation may warm an access token on a *different* shard than the
+    /// one the revoke/rotation routes to (messages key on the presented token or
+    /// client_id), so cache eviction must reach every shard, not just the local
+    /// LRU. Populated by [`TokenActorPool::new`] via `RegisterEvictionPeers`.
+    eviction_peers: Vec<actix::Addr<TokenActor>>,
 }
 
 impl TokenActor {
@@ -74,6 +80,7 @@ impl TokenActor {
             redis: Default::default(),
             access_token_ttl_secs: DEFAULT_ACCESS_TOKEN_TTL_SECS,
             refresh_token_ttl_secs: DEFAULT_REFRESH_TOKEN_TTL_SECS,
+            eviction_peers: Vec::new(),
         }
     }
 
@@ -95,6 +102,7 @@ impl TokenActor {
             redis: Default::default(),
             access_token_ttl_secs: DEFAULT_ACCESS_TOKEN_TTL_SECS,
             refresh_token_ttl_secs: DEFAULT_REFRESH_TOKEN_TTL_SECS,
+            eviction_peers: Vec::new(),
         }
     }
 
@@ -151,12 +159,6 @@ impl TokenActor {
     /// verifier, because revoke callers may pass a value loaded from storage.
     fn evict_key(token: &str) -> String {
         oauth2_core::at_rest::protect_bearer(&Self::normalize_token_key(token))
-    }
-
-    /// Invalidate a cached token (called on revoke).
-    fn invalidate_cached_token(&mut self, access_token: &str) {
-        let key = Self::evict_key(access_token);
-        self.token_cache.pop(&key);
     }
 }
 
@@ -593,6 +595,46 @@ impl Handler<CacheValidatedToken> for TokenActor {
     }
 }
 
+/// Register the sibling shards this actor must broadcast cache evictions to.
+/// Sent once by [`TokenActorPool::new`] before any traffic flows, so delivery
+/// order is guaranteed ahead of every `RevokeToken`/`ConsumeRefreshToken`/
+/// `RevokeTokenFamily` message.
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct RegisterEvictionPeers {
+    pub peers: Vec<actix::Addr<TokenActor>>,
+}
+
+impl Handler<RegisterEvictionPeers> for TokenActor {
+    type Result = ();
+
+    fn handle(&mut self, msg: RegisterEvictionPeers, _: &mut Self::Context) {
+        self.eviction_peers = msg.peers;
+    }
+}
+
+/// Evict a precise set of validation-cache keys from the local L1 LRU.
+/// `keys` are at-rest verifiers (`h1$…`), the exact values the L1 cache is
+/// keyed by. Broadcast by the revocation/rotation shard to every sibling so a
+/// token warmed on shard N is dropped even though the revoke routed to shard
+/// M. (Redis L2 is shared across shards/instances, so the origination shard
+/// DELs it directly; this broadcast only handles the per-shard in-process LRU.)
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct EvictTokenCacheKeys {
+    pub keys: Arc<Vec<String>>,
+}
+
+impl Handler<EvictTokenCacheKeys> for TokenActor {
+    type Result = ();
+
+    fn handle(&mut self, msg: EvictTokenCacheKeys, _: &mut Self::Context) {
+        for key in msg.keys.iter() {
+            self.token_cache.pop(key);
+        }
+    }
+}
+
 #[derive(Message)]
 #[rtype(result = "Result<(), OAuth2Error>")]
 pub struct RevokeToken {
@@ -603,10 +645,17 @@ pub struct RevokeToken {
 impl Handler<RevokeToken> for TokenActor {
     type Result = ResponseFuture<Result<(), OAuth2Error>>;
 
-    fn handle(&mut self, msg: RevokeToken, _: &mut Self::Context) -> Self::Result {
+    fn handle(&mut self, msg: RevokeToken, ctx: &mut Self::Context) -> Self::Result {
         let db = self.db.clone();
         let event_bus = self.event_bus.clone();
         let normalized_token = Self::normalize_token_key(&msg.token);
+        // Capture the peers and local address so the async block can fan the
+        // cache eviction out to every shard (including this one) once it knows
+        // the precise key set.
+        let eviction_peers = self.eviction_peers.clone();
+        let self_addr = ctx.address();
+        #[cfg(feature = "redis-cache")]
+        let redis_conn = self.redis.clone();
 
         let parent_span = msg.span.clone();
         let token_prefix = normalized_token.chars().take(12).collect::<String>();
@@ -620,30 +669,10 @@ impl Handler<RevokeToken> for TokenActor {
         );
         annotate_span_with_trace_ids(&actor_span);
 
-        // Evict from the validation cache immediately so subsequent
-        // ValidateToken requests won't return a stale cached result.
-        self.invalidate_cached_token(&normalized_token);
-
-        // Clone Redis connection for async eviction.
-        #[cfg(feature = "redis-cache")]
-        let redis_conn = self.redis.clone();
-        #[cfg(feature = "redis-cache")]
-        let redis_key = format!(
-            "{}{}",
-            REDIS_TOKEN_PREFIX,
-            oauth2_core::at_rest::protect_bearer(&normalized_token)
-        );
-
         let normalized_token_for_db = normalized_token.clone();
 
         Box::pin(
             async move {
-                // Evict from Redis L2.
-                #[cfg(feature = "redis-cache")]
-                if let Some(ref mut conn) = redis_conn.clone() {
-                    let _: Result<(), _> = conn.del(&redis_key).await;
-                }
-
                 // Get token info before revoking for event + cascade revocation.
                 let token_info = db
                     .get_token_by_access_token(&normalized_token_for_db)
@@ -666,6 +695,54 @@ impl Handler<RevokeToken> for TokenActor {
                     if let Some(ref family) = token.token_family {
                         let _ = db.revoke_token_family(family).await;
                     }
+                }
+
+                // Compute the precise eviction key set (at-rest verifiers): the
+                // presented credential (a raw access token may revoke itself),
+                // the resolved row's access verifier, and every family sibling's
+                // access verifier. A cascade revokes tokens whose raw values we
+                // cannot recover, so enumerate the stored verifiers instead —
+                // they are exactly what L1 and Redis L2 are keyed by.
+                let mut keys: Vec<String> = Vec::new();
+                keys.push(Self::evict_key(&normalized_token_for_db));
+                if let Some(ref token) = resolved {
+                    keys.push(Self::evict_key(&token.access_token));
+                    if let Some(ref family) = token.token_family {
+                        if let Ok(siblings) = db.list_token_family_access_tokens(family).await {
+                            keys.extend(siblings);
+                        }
+                    }
+                }
+                keys.sort();
+                keys.dedup();
+
+                // DEL the matching Redis L2 entries before returning, so the
+                // revocation is durable across shards/instances even when the
+                // entry was written by another worker or already evicted from
+                // this process's L1. Redis L2 is shared, so once the primary
+                // shard DELs the precise keys, no instance can serve a stale
+                // result.
+                #[cfg(feature = "redis-cache")]
+                if let Some(ref mut conn) = redis_conn.clone() {
+                    for key in &keys {
+                        let redis_key = format!("{REDIS_TOKEN_PREFIX}{key}");
+                        let _: Result<(), _> = conn.del(&redis_key).await;
+                    }
+                }
+
+                // Pop the local L1 entry(ies) here and on every sibling shard
+                // (which key their own per-shard LRU by the same verifiers).
+                // The local shard's mailbox is FIFO and this runs before the
+                // HTTP response is released, so eviction lands before any
+                // subsequent introspection of the same access token.
+                let keys = Arc::new(keys);
+                self_addr.do_send(EvictTokenCacheKeys {
+                    keys: Arc::clone(&keys),
+                });
+                for peer in &eviction_peers {
+                    peer.do_send(EvictTokenCacheKeys {
+                        keys: Arc::clone(&keys),
+                    });
                 }
 
                 // Emit revoked event
@@ -703,8 +780,12 @@ pub struct RevokeTokenFamily {
 impl Handler<RevokeTokenFamily> for TokenActor {
     type Result = ResponseFuture<Result<u64, OAuth2Error>>;
 
-    fn handle(&mut self, msg: RevokeTokenFamily, _: &mut Self::Context) -> Self::Result {
+    fn handle(&mut self, msg: RevokeTokenFamily, ctx: &mut Self::Context) -> Self::Result {
         let db = self.db.clone();
+        let eviction_peers = self.eviction_peers.clone();
+        let self_addr = ctx.address();
+        #[cfg(feature = "redis-cache")]
+        let redis_conn = self.redis.clone();
         let actor_span = tracing::info_span!(
             parent: &msg.span,
             "actor.token.revoke_family",
@@ -714,16 +795,42 @@ impl Handler<RevokeTokenFamily> for TokenActor {
         );
         annotate_span_with_trace_ids(&actor_span);
 
-        // A family revocation may invalidate many tokens whose access_token
-        // strings we do not know without a query. Dropping the whole LRU
-        // is the simplest correct answer — the cache is a TTL-bounded
-        // performance aid, not a source of truth. Repopulation happens
-        // lazily on subsequent ValidateToken calls.
-        self.token_cache.clear();
-
         Box::pin(
             async move {
+                // Enumerate the family's access-token verifiers BEFORE revoking
+                // so the cache-eviction key set is precise. The stored verifier
+                // is exactly what L1 and Redis L2 are keyed by, so we can drop
+                // every member's cache entry without recovering the raw tokens
+                // (and without clearing the whole shared LRU).
+                let mut keys: Vec<String> = db
+                    .list_token_family_access_tokens(&msg.family)
+                    .await
+                    .unwrap_or_default();
+                keys.sort();
+                keys.dedup();
+
                 let revoked = db.revoke_token_family(&msg.family).await?;
+
+                // DEL the matching shared Redis L2 entries (idempotent; the
+                // family members' verifiers are the L2 keys).
+                #[cfg(feature = "redis-cache")]
+                if let Some(ref mut conn) = redis_conn.clone() {
+                    for key in &keys {
+                        let redis_key = format!("{REDIS_TOKEN_PREFIX}{key}");
+                        let _: Result<(), _> = conn.del(&redis_key).await;
+                    }
+                }
+
+                let keys = Arc::new(keys);
+                self_addr.do_send(EvictTokenCacheKeys {
+                    keys: Arc::clone(&keys),
+                });
+                for peer in &eviction_peers {
+                    peer.do_send(EvictTokenCacheKeys {
+                        keys: Arc::clone(&keys),
+                    });
+                }
+
                 tracing::info!(
                     token_family = %msg.family,
                     revoked_count = revoked,
@@ -790,19 +897,13 @@ pub struct ConsumeRefreshToken {
 impl Handler<ConsumeRefreshToken> for TokenActor {
     type Result = ResponseFuture<Result<bool, OAuth2Error>>;
 
-    fn handle(&mut self, msg: ConsumeRefreshToken, _: &mut Self::Context) -> Self::Result {
+    fn handle(&mut self, msg: ConsumeRefreshToken, ctx: &mut Self::Context) -> Self::Result {
         let db = self.db.clone();
         let normalized_access = Self::normalize_token_key(&msg.access_token);
-        self.invalidate_cached_token(&normalized_access);
-
+        let eviction_peers = self.eviction_peers.clone();
+        let self_addr = ctx.address();
         #[cfg(feature = "redis-cache")]
         let redis_conn = self.redis.clone();
-        #[cfg(feature = "redis-cache")]
-        let redis_key = format!(
-            "{}{}",
-            REDIS_TOKEN_PREFIX,
-            oauth2_core::at_rest::protect_bearer(&normalized_access)
-        );
 
         let actor_span = tracing::info_span!(
             parent: &msg.span,
@@ -814,9 +915,26 @@ impl Handler<ConsumeRefreshToken> for TokenActor {
 
         Box::pin(
             async move {
+                // Evict the replaced access token's cache entry on this shard and
+                // every sibling. Rotation routes on the client_id while
+                // introspection routes on the access token, so the two can land
+                // on different shards; broadcast makes the eviction unconditional.
+                let keys: Arc<Vec<String>> = Arc::new(vec![Self::evict_key(&normalized_access)]);
+
+                // DEL the matching shared Redis L2 entry before returning.
                 #[cfg(feature = "redis-cache")]
                 if let Some(ref mut conn) = redis_conn.clone() {
+                    let redis_key = format!("{REDIS_TOKEN_PREFIX}{}", keys[0]);
                     let _: Result<(), _> = conn.del(&redis_key).await;
+                }
+
+                self_addr.do_send(EvictTokenCacheKeys {
+                    keys: Arc::clone(&keys),
+                });
+                for peer in &eviction_peers {
+                    peer.do_send(EvictTokenCacheKeys {
+                        keys: Arc::clone(&keys),
+                    });
                 }
                 db.consume_refresh_token(&msg.refresh_token).await
             }

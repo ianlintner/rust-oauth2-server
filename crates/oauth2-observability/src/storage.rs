@@ -403,6 +403,27 @@ impl Storage for ObservedStorage {
             .await
     }
 
+    async fn list_token_family_access_tokens(
+        &self,
+        family: &str,
+    ) -> Result<Vec<String>, OAuth2Error> {
+        let span = tracing::info_span!(
+            "db.query",
+            trace_id = field::Empty,
+            span_id = field::Empty,
+            "db.system" = %self.db_system,
+            "db.operation" = "list_token_family_access_tokens",
+            "db.name" = %self.db_name,
+            "net.peer.name" = %self.net_peer_name,
+            "otel.kind" = "client",
+            token_family = %family
+        );
+        annotate_span_with_trace_ids(&span);
+        async move { self.inner.list_token_family_access_tokens(family).await }
+            .instrument(span)
+            .await
+    }
+
     async fn revoke_tokens_by_user_id(&self, user_id: &str) -> Result<u64, OAuth2Error> {
         let span = tracing::info_span!(
             "db.query",

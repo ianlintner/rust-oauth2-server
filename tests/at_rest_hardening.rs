@@ -590,7 +590,9 @@ async fn update_client_cache_ignores_lagging_read_replica_after_rotation() {
 mod redis_cache_eviction {
     use super::*;
     use actix::Actor;
-    use oauth2_actix::actors::token_actor::{ConsumeRefreshToken, TokenActor, ValidateToken};
+    use oauth2_actix::actors::token_actor::{
+        ConsumeRefreshToken, RevokeToken, TokenActor, ValidateToken,
+    };
     use oauth2_observability::TracedRedis;
 
     #[actix_web::test]
@@ -660,4 +662,294 @@ mod redis_cache_eviction {
         assert!(result.is_err(), "rotated access token still validates");
         let _ = shutdown.send(());
     }
+
+    /// Revoking a refresh token must evict the linked access token from L2,
+    /// even when the revoke credential itself was never cached.
+    #[actix_web::test]
+    async fn revoke_refresh_token_evicts_hashed_redis_access_entry() {
+        let (storage, _raw, _dir) = setup().await;
+        storage.save_client(&client("c-revoke", "s")).await.unwrap();
+        let token = Token::new(
+            "revoke-access".to_string(),
+            Some("revoke-refresh".to_string()),
+            "c-revoke".to_string(),
+            None,
+            "read".to_string(),
+            3600,
+            Some("family-revoke".to_string()),
+        );
+        storage.save_token(&token).await.unwrap();
+
+        let (url, store, shutdown) = crate::fake_redis::start().await;
+        let redis_client = redis::Client::open(url.as_str()).unwrap();
+        let manager = redis::aio::ConnectionManager::new(redis_client)
+            .await
+            .unwrap();
+        let redis = TracedRedis::from_url(manager, &url);
+        let actor = TokenActor::new(
+            storage.clone(),
+            "synthetic-jwt-secret".into(),
+            "http://localhost".into(),
+        )
+        .with_redis(redis)
+        .start();
+
+        // Warm L1 + L2 with the access token.
+        assert!(actor
+            .send(ValidateToken {
+                token: "revoke-access".to_string(),
+                span: tracing::Span::none(),
+            })
+            .await
+            .unwrap()
+            .is_ok());
+        let hashed_key = format!("oauth2:token:{}", at_rest::hash_bearer("revoke-access"));
+        assert!(store.values.lock().unwrap().contains_key(&hashed_key));
+
+        actor
+            .send(RevokeToken {
+                token: "revoke-refresh".to_string(),
+                span: tracing::Span::none(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            store.values.lock().unwrap().get(&hashed_key).is_none(),
+            "revoke left the access token's Redis entry in place"
+        );
+        let result = actor
+            .send(ValidateToken {
+                token: "revoke-access".to_string(),
+                span: tracing::Span::none(),
+            })
+            .await
+            .unwrap();
+        assert!(result.is_err(), "revoked access token still validates");
+        let _ = shutdown.send(());
+    }
+}
+
+/// A Redis L2 entry written by *another instance* (so it is absent from this
+/// process's L1 LRU, or has already been evicted from the LRU) must still be
+/// DELed on revoke. The eviction key is derived from the resolved token's
+/// stored verifier, not from the local L1 drain, so cross-instance entries
+/// are covered.
+#[cfg(feature = "redis-cache")]
+#[actix_web::test]
+async fn revoke_evicts_cross_instance_redis_entry_absent_from_l1() {
+    use actix::Actor;
+    use oauth2_actix::actors::token_actor::{RevokeToken, TokenActor};
+    use oauth2_observability::TracedRedis;
+
+    let (storage, _raw, _dir) = setup().await;
+    storage
+        .save_client(&client("c-xinstance", "s"))
+        .await
+        .unwrap();
+    let token = Token::new(
+        "xinstance-access".to_string(),
+        Some("xinstance-refresh".to_string()),
+        "c-xinstance".to_string(),
+        None,
+        "read".to_string(),
+        3600,
+        Some("family-xinstance".to_string()),
+    );
+    storage.save_token(&token).await.unwrap();
+
+    let (url, store, shutdown) = crate::fake_redis::start().await;
+    let redis_client = redis::Client::open(url.as_str()).unwrap();
+    let manager = redis::aio::ConnectionManager::new(redis_client)
+        .await
+        .unwrap();
+    let redis = TracedRedis::from_url(manager, &url);
+    let actor = TokenActor::new(
+        storage.clone(),
+        "synthetic-jwt-secret".into(),
+        "http://localhost".into(),
+    )
+    .with_redis(redis)
+    .start();
+
+    // Simulate another process having warmed the *shared* Redis L2, keyed by
+    // the access token's verifier, while this process's L1 never saw it.
+    let hashed_key = format!("oauth2:token:{}", at_rest::hash_bearer("xinstance-access"));
+    store
+        .values
+        .lock()
+        .unwrap()
+        .insert(hashed_key.clone(), serde_json::to_string(&token).unwrap());
+
+    // Revoke the refresh token on this instance; it must DEL the L2 entry
+    // even though it is not in this instance's L1.
+    actor
+        .send(RevokeToken {
+            token: "xinstance-refresh".to_string(),
+            span: tracing::Span::none(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        store.values.lock().unwrap().get(&hashed_key).is_none(),
+        "cross-instance Redis entry survived a revoke that never saw it in L1"
+    );
+    let _ = shutdown.send(());
+}
+
+/// Revoking one token in a family must invalidate every sibling token in the
+/// L1 cache (the DB cascade alone cannot evict in-process entries).
+#[actix_web::test]
+async fn revoke_refresh_token_evicts_cached_family_siblings() {
+    use actix::Actor;
+    use oauth2_actix::actors::token_actor::{RevokeToken, TokenActor, ValidateToken};
+
+    let (storage, _raw, _dir) = setup().await;
+    storage.save_client(&client("c-family", "s")).await.unwrap();
+    let family = "family-siblings".to_string();
+    let t1 = Token::new(
+        "family-access-1".to_string(),
+        Some("family-refresh-1".to_string()),
+        "c-family".to_string(),
+        None,
+        "read".to_string(),
+        3600,
+        Some(family.clone()),
+    );
+    let mut t2 = Token::new(
+        "family-access-2".to_string(),
+        Some("family-refresh-2".to_string()),
+        "c-family".to_string(),
+        None,
+        "read".to_string(),
+        3600,
+        Some(family),
+    );
+    t2.id = uuid::Uuid::new_v4().to_string();
+    storage.save_token(&t1).await.unwrap();
+    storage.save_token(&t2).await.unwrap();
+
+    let actor = TokenActor::new(
+        storage.clone(),
+        "synthetic-jwt-secret".into(),
+        "http://localhost".into(),
+    )
+    .start();
+    let validate = |raw: &str| ValidateToken {
+        token: raw.to_string(),
+        span: tracing::Span::none(),
+    };
+    // Warm L1 with both sibling access tokens.
+    assert!(actor
+        .send(validate("family-access-1"))
+        .await
+        .unwrap()
+        .is_ok());
+    assert!(actor
+        .send(validate("family-access-2"))
+        .await
+        .unwrap()
+        .is_ok());
+
+    actor
+        .send(RevokeToken {
+            token: "family-refresh-1".to_string(),
+            span: tracing::Span::none(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Both cached siblings must now fail validation immediately.
+    for raw in ["family-access-1", "family-access-2"] {
+        let res = actor.send(validate(raw)).await.unwrap();
+        assert!(res.is_err(), "cached sibling {raw} still validates");
+    }
+}
+
+/// With `token_actor_shards > 1`, a revocation routed to one shard must still
+/// evict a token warmed on a *different* shard (introspection routes on the
+/// access token, revocation routes on the refresh token). Verify the pool
+/// broadcasts the precise cache eviction to every shard.
+#[actix_web::test]
+async fn revoke_refresh_token_evicts_access_token_on_another_shard() {
+    use actix::Actor;
+    use oauth2_actix::actors::token_actor::{RevokeToken, TokenActor, ValidateToken};
+    use oauth2_actix::actors::TokenActorPool;
+
+    let (storage, _raw, _dir) = setup().await;
+    storage.save_client(&client("c-shards", "s")).await.unwrap();
+    let token = Token::new(
+        "shard-access".to_string(),
+        Some("shard-refresh".to_string()),
+        "c-shards".to_string(),
+        None,
+        "read".to_string(),
+        3600,
+        Some("shard-family".to_string()),
+    );
+    storage.save_token(&token).await.unwrap();
+
+    // Two independent shards sharing the same storage/Redis-less cache.
+    let mk = || {
+        TokenActor::new(
+            storage.clone(),
+            "synthetic-jwt-secret".into(),
+            "http://localhost".into(),
+        )
+        .start()
+    };
+    let pool = TokenActorPool::new(vec![mk(), mk()]);
+
+    // Pick an access token and its refresh token; the two must hash to
+    // *different* shards, otherwise the regression is not exercised.
+    let access = "shard-access";
+    let refresh = "shard-refresh";
+    let a = pool.route(access).clone();
+    let r = pool.route(refresh).clone();
+    assert_ne!(
+        a, r,
+        "test setup: access and refresh must route to different shards"
+    );
+
+    // Warm the access token's shard via the same route the introspection
+    // handler uses (the raw access token).
+    assert!(pool
+        .route(access)
+        .send(ValidateToken {
+            token: access.to_string(),
+            span: tracing::Span::none(),
+        })
+        .await
+        .unwrap()
+        .is_ok());
+
+    // Revoke the refresh token on its shard (the revoke handler routes on the
+    // presented refresh token).
+    pool.route(refresh)
+        .send(RevokeToken {
+            token: refresh.to_string(),
+            span: tracing::Span::none(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The access token must no longer validate on its own shard, even though
+    // the revocation landed on the other shard.
+    let res: Result<oauth2_core::Token, oauth2_core::OAuth2Error> = pool
+        .route(access)
+        .send(ValidateToken {
+            token: access.to_string(),
+            span: tracing::Span::none(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        res.is_err(),
+        "access token still validates on shard {access:?} after cross-shard revoke"
+    );
 }

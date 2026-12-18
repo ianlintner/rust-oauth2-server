@@ -135,6 +135,22 @@ pub trait Storage: Send + Sync {
         Ok(0)
     }
 
+    /// Return the at-rest access-token verifiers for every token in `family`.
+    ///
+    /// Used to evict the L1/L2 validation caches on a family (cascade)
+    /// revocation. The cache keys are the stored verifiers (`h1$…`), which are
+    /// the only thing a cascade can enumerate — the raw access tokens are not
+    /// recoverable from storage. Default impl returns an empty list so older
+    /// backends stay source-compatible (a missing listing only degrades cache
+    /// eviction to a TTL-bounded window, not correctness of the DB revocation).
+    async fn list_token_family_access_tokens(
+        &self,
+        family: &str,
+    ) -> Result<Vec<String>, OAuth2Error> {
+        let _ = family;
+        Ok(Vec::new())
+    }
+
     /// Revoke all tokens belonging to a specific user.
     /// Used by OIDC logout when `id_token_hint` identifies a user.
     /// Returns number of rows affected. Default impl is a no-op.
