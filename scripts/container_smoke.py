@@ -6,7 +6,6 @@ from contextlib import closing, contextmanager
 from http.client import HTTPConnection, HTTPException
 import json
 import os
-from pathlib import Path
 import secrets
 import sqlite3
 import subprocess
@@ -15,12 +14,11 @@ import time
 
 BINARY = "/app/rust_oauth2_server"
 DB = "/app/data/smoke.db"
+MONGO = "mongo:7@sha256:2e7d41a1f44c2298ee549ab9be485f1e09fc80864b39d55b2a738d7bd8651208"
 
 
 def docker(*args, timeout=45, **kwargs):
-    return subprocess.check_output(
-        ["docker", *args], timeout=timeout, text=True, **kwargs
-    ).strip()
+    return subprocess.check_output(["docker", *args], timeout=timeout, text=True, **kwargs).strip()
 
 
 def check(condition, message):
@@ -41,44 +39,83 @@ def server(image, *options):
         docker("rm", "-f", "-v", cid)
 
 
-def expect_failure(image, reason, *options):
+def expect_failure(image, reason, *options, before_wait=None):
     with server(image, *options) as cid:
+        if before_wait:
+            before_wait()
         status = int(docker("wait", cid))
         logs = docker("logs", cid, stderr=subprocess.STDOUT)
         check(status != 0 and reason in logs, f"Expected rejection: {reason} (exit {status})")
 
 
-def expect_ok(port, path):
-    deadline = time.monotonic() + 30
-    while True:
+def expect_status(cid, path, expected=200):
+    port = int(docker("port", cid, "8080/tcp").rsplit(":", 1)[1])
+    for _ in range(30):
         try:
             with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as conn:
                 conn.request("GET", path)
                 status = conn.getresponse().status
-                if status == 200:
+                if status == expected:
                     return
                 error = f"HTTP {status}"
         except (OSError, HTTPException) as exc:
             error = str(exc)
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"{path}: {error}")
-        time.sleep(0.5)
+        time.sleep(1)
+    raise RuntimeError(f"{path}: {error}")
 
 
 def smoke_sqlite(image):
-    with server(image, "-p", "127.0.0.1::8080", "-e", "OAUTH2_JWT_SECRET",
-                "-e", f"OAUTH2_DATABASE_URL=sqlite:{DB}") as cid:
-        port = int(docker("port", cid, "8080/tcp").rsplit(":", 1)[1])
+    opts = ("-p", "127.0.0.1::8080", "-e", "OAUTH2_JWT_SECRET", "-e", f"OAUTH2_DATABASE_URL=sqlite:{DB}")
+    with server(image, *opts) as cid:
         for path in ("/health", "/ready", "/.well-known/openid-configuration"):
-            expect_ok(port, path)
+            expect_status(cid, path)
         docker("exec", cid, BINARY, "--healthcheck", timeout=5)
         docker("stop", cid)
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "smoke.db"
-            docker("cp", f"{cid}:{DB}", str(db))
-            with closing(sqlite3.connect(db)) as conn:
+        with tempfile.NamedTemporaryFile() as db:
+            docker("cp", f"{cid}:{DB}", db.name)
+            with closing(sqlite3.connect(db.name)) as conn:
                 rows = conn.execute("SELECT version, name FROM schema_migrations").fetchall()
                 check(rows == [(1, "0001_v2_baseline")], "Missing SQLite baseline")
+    # A TLS-terminating proxy is trusted, but unforwarded HTTP must still redirect.
+    with server(image, *opts, "-e", "OAUTH2_SERVER_ENFORCE_HTTPS=true",
+                "-e", "OAUTH2_SERVER_TRUST_PROXY_HEADERS=true") as cid:
+        expect_status(cid, "/health", 308)
+        docker("exec", cid, BINARY, "--healthcheck", timeout=5)
+
+
+def smoke_mongo(image):
+    mid = docker("run", "-d", "-p", "127.0.0.1::8080", MONGO, "--bind_ip", "127.0.0.1",
+                 "--setParameter", "enableTestCommands=1", timeout=180)
+    try:
+        opts = ("--network", f"container:{mid}", "-e", "OAUTH2_JWT_SECRET",
+                "-e", "OAUTH2_DATABASE_URL=mongodb://127.0.0.1/test")
+        def mongo(js):
+            return docker("exec", mid, "mongosh", "--quiet", "test", "--eval",
+                          'const l=db.getCollection("_schema_migrations");' + js)
+
+        with server(image, *opts):
+            expect_status(mid, "/health")
+        mongo('assert(l.countDocuments({})===1); const v=l.findOne({version:{$type:"int"}});'
+              'assert(v.version===1 && v.name==="0001_v2_indexes" && Date.parse(v.applied_at));'
+              'assert(/^[a-f0-9]{64}$/.test(v.checksum));'
+              'assert(l.getIndexes().some(i=>i.key.version===1 && i.unique)); db.saved.insertOne(v)')
+        with server(image, *opts):
+            expect_status(mid, "/health")
+        mongo('assert.deepStrictEqual(l.find().toArray(),db.saved.find().toArray());'
+              'l.updateOne({},{$set:{checksum:"drift"}})')
+        reason = "Unsupported or changed MongoDB migration"
+        expect_failure(image, reason, *opts)
+        # Pause the server's first insert so another initializer can win and advance to v2.
+        mongo('l.deleteMany({}); assert(db.adminCommand({configureFailPoint:"failCommand",'
+              'mode:{times:1},data:{failCommands:["insert"],appName:"oauth2-storage-mongo",'
+              'blockConnection:true,blockTimeMS:5000}}).ok)')
+        def advance():
+            mongo('assert(db.adminCommand({waitForFailPoint:"failCommand",timesEntered:1,'
+                  'maxTimeMS:15000}).ok); l.insertMany([db.saved.findOne(),{version:2}])')
+        expect_failure(image, reason, *opts, before_wait=advance)
+        expect_failure(image, reason, *opts)
+    finally:
+        docker("rm", "-f", "-v", mid)
 
 
 def main():
@@ -89,20 +126,19 @@ def main():
     image = args.image
     config = json.loads(docker("image", "inspect", image))[0]["Config"]
     check(docker("run", "--rm", "--entrypoint", "id", image, "-u") == "1000", "Expected UID 1000")
-    probe = config.get("Healthcheck") or {}
-    check(probe.get("Test") == ["CMD", BINARY, "--healthcheck"], "Invalid HEALTHCHECK")
+    check(config["Healthcheck"]["Test"] == ["CMD", BINARY, "--healthcheck"], "Invalid HEALTHCHECK")
     for label in ("title", "description", "source", "licenses"):
-        check((config.get("Labels") or {}).get(f"org.opencontainers.image.{label}"),
-              f"Missing OCI label: {label}")
+        check(config["Labels"].get(f"org.opencontainers.image.{label}"), f"Missing OCI label: {label}")
     expect_failure(image, "OAUTH2_JWT_SECRET must be explicitly set")
     if args.variant == "mongo-only":
-        for url in ("OAUTH2_DATABASE_URL",
-                    "OAUTH2_DATABASE_URL=mongodb://127.0.0.1:1/test?serverSelectionTimeoutMS=1000"):
-            expect_failure(image, "storage backend", "-e", "OAUTH2_JWT_SECRET", "-e", url)
+        options = ("-e", "OAUTH2_JWT_SECRET", "-e")
+        expect_failure(image, "feature `sqlx` disabled", *options, "OAUTH2_DATABASE_URL")
+        expect_failure(image, "Server selection timeout", *options,
+                       "OAUTH2_DATABASE_URL=mongodb://127.0.0.1:1/test?serverSelectionTimeoutMS=1000")
+        smoke_mongo(image)
     else:
         smoke_sqlite(image)
     print(f"Container smoke passed: {image} ({args.variant})")
-
 
 if __name__ == "__main__":
     main()

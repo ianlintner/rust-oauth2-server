@@ -75,6 +75,22 @@ impl MongoStorage {
         Ok(())
     }
 
+    async fn check_ledger(
+        ledger: &mongodb::Collection<Document>,
+        checksum: &str,
+    ) -> Result<bool, OAuth2Error> {
+        let mut rows = ledger
+            .find(doc! {})
+            .await
+            .map_err(Self::mongo_err_to_oauth)?;
+        let mut applied = false;
+        while let Some(row) = rows.try_next().await.map_err(Self::mongo_err_to_oauth)? {
+            validate(&row, checksum)?;
+            applied = true;
+        }
+        Ok(applied)
+    }
+
     pub(super) async fn migrate_indexes(&self) -> Result<(), OAuth2Error> {
         let ledger = self.db.collection::<Document>("_schema_migrations");
         ledger
@@ -82,34 +98,25 @@ impl MongoStorage {
             .await
             .map_err(Self::mongo_err_to_oauth)?;
         let checksum = index_checksum();
-        let mut rows = ledger
-            .find(doc! {})
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-        let mut applied = false;
-        while let Some(row) = rows.try_next().await.map_err(Self::mongo_err_to_oauth)? {
-            validate(&row, &checksum)?;
-            applied = true;
-        }
+        let applied = Self::check_ledger(&ledger, &checksum).await?;
         self.ensure_indexes().await?;
-        if applied {
-            return Ok(());
-        }
-        let row = doc! { "version": 1, "name": NAME, "checksum": &checksum,
-        "applied_at": chrono::Utc::now().to_rfc3339() };
-        match ledger.insert_one(row).await {
-            Ok(_) => Ok(()),
-            Err(err) if Self::duplicate_key_error(&err) => {
-                // Only accept a concurrent winner that ran the same migration.
-                let winner = ledger
-                    .find_one(doc! { "version": 1 })
-                    .await
-                    .map_err(Self::mongo_err_to_oauth)?
-                    .ok_or_else(|| Self::mongo_err_to_oauth(err))?;
-                validate(&winner, &checksum)
+        if !applied {
+            let row = doc! { "version": 1, "name": NAME, "checksum": &checksum,
+            "applied_at": chrono::Utc::now().to_rfc3339() };
+            if let Err(err) = ledger.insert_one(row).await {
+                if !Self::duplicate_key_error(&err) {
+                    return Err(Self::mongo_err_to_oauth(err));
+                }
             }
-            Err(err) => Err(Self::mongo_err_to_oauth(err)),
         }
+        // A concurrent initializer may have recorded both the baseline and a newer version.
+        if !Self::check_ledger(&ledger, &checksum).await? {
+            return Err(OAuth2Error::new(
+                "server_error",
+                Some("Missing MongoDB migration baseline"),
+            ));
+        }
+        Ok(())
     }
 }
 

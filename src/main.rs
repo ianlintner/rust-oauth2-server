@@ -16,7 +16,8 @@ async fn main() -> io::Result<()> {
     let mut socket = TcpStream::connect_timeout(&addr, timeout)?;
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
-    socket.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+    // Match a TLS-terminating proxy on loopback; ignored unless proxy headers are trusted.
+    socket.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n")?;
     const OK: &[u8] = b"HTTP/1.1 200 OK\r\n";
     let mut status = [0; OK.len()];
     socket.read_exact(&mut status)?;
