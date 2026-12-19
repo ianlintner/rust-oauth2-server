@@ -5,6 +5,11 @@
 # Digest-pinned for supply-chain integrity; refresh deliberately via Dependabot.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
+LABEL org.opencontainers.image.title="Rust OAuth2 Server" \
+      org.opencontainers.image.description="OAuth2 and OpenID Connect authorization server" \
+      org.opencontainers.image.source="https://github.com/ianlintner/rust-oauth2-server" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+
 WORKDIR /app
 
 # Provided by BuildKit/buildx when building multi-platform images.
@@ -17,6 +22,7 @@ ARG BINARY_SUFFIX=""
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     libssl3 \
+    adduser \
     && rm -rf /var/lib/apt/lists/*
 
 COPY target/release/rust_oauth2_server${BINARY_SUFFIX}-${TARGETARCH} /app/rust_oauth2_server
@@ -25,7 +31,11 @@ RUN chmod +x /app/rust_oauth2_server
 COPY templates ./templates
 COPY static ./static
 
-RUN mkdir -p /app/data
+RUN addgroup --gid 1000 appuser \
+    && adduser --disabled-password --gecos '' --uid 1000 --gid 1000 appuser \
+    && install -d -o appuser -g appuser /app/data
+
+USER appuser
 
 EXPOSE 8080
 
@@ -34,4 +44,5 @@ ENV OAUTH2_SERVER_PORT=8080
 ENV OAUTH2_DATABASE_URL=sqlite:/app/data/oauth2.db
 ENV RUST_LOG=info
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/app/rust_oauth2_server", "--healthcheck"]
 CMD ["/app/rust_oauth2_server"]

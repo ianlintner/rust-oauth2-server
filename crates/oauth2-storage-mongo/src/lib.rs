@@ -1,3 +1,5 @@
+mod migrations;
+
 use async_trait::async_trait;
 use mongodb::{
     bson::doc,
@@ -82,181 +84,6 @@ impl MongoStorage {
             trusted_issuers,
             dpop_jtis,
         })
-    }
-
-    async fn ensure_indexes(&self) -> Result<(), OAuth2Error> {
-        // clients.client_id unique
-        self.clients
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "client_id": 1 })
-                    .options(IndexOptions::builder().unique(true).build())
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // users.username unique
-        self.users
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "username": 1 })
-                    .options(IndexOptions::builder().unique(true).build())
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // users.email non-unique index
-        self.users
-            .create_index(IndexModel::builder().keys(doc! { "email": 1 }).build())
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // tokens.access_token unique
-        self.tokens
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "access_token": 1 })
-                    .options(IndexOptions::builder().unique(true).build())
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // tokens.refresh_token non-unique index for lookups.
-        // NOTE: sparse+unique is unsupported by Azure Cosmos DB for MongoDB —
-        // Cosmos silently drops the sparse flag, causing E11000 when multiple
-        // tokens have no refresh_token.  Use a plain (non-unique) index instead
-        // and rely on application-level uniqueness of non-null refresh tokens.
-        self.tokens
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "refresh_token": 1 })
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // tokens.id index: single-token admin revocation looks tokens up by
-        // the storage id (not Mongo's `_id`), so without this a revoke of an
-        // unknown/already-revoked id scans the whole collection. Kept
-        // non-unique so index creation cannot fail at startup on existing data.
-        self.tokens
-            .create_index(IndexModel::builder().keys(doc! { "id": 1 }).build())
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // created_at indexes — CosmosDB for MongoDB rejects sorts on un-indexed
-        // fields with BadValue (error code 2); all list_all_* queries sort by this.
-        self.clients
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "created_at": -1 })
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-        self.users
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "created_at": -1 })
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-        self.tokens
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "created_at": -1 })
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // authorization_codes.code unique
-        self.authorization_codes
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "code": 1 })
-                    .options(IndexOptions::builder().unique(true).build())
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // device_authorizations.device_code unique
-        self.device_authorizations
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "device_code": 1 })
-                    .options(IndexOptions::builder().unique(true).build())
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // device_authorizations.user_code unique
-        self.device_authorizations
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "user_code": 1 })
-                    .options(IndexOptions::builder().unique(true).build())
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        self.device_authorizations
-            .create_index(IndexModel::builder().keys(doc! { "client_id": 1 }).build())
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // resources.resource_uri unique
-        self.resources
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "resource_uri": 1 })
-                    .options(IndexOptions::builder().unique(true).build())
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // transaction_authorizations.transaction_authorization_id unique
-        self.transaction_authorizations
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "transaction_authorization_id": 1 })
-                    .options(IndexOptions::builder().unique(true).build())
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // trusted_issuers.issuer unique
-        self.trusted_issuers
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "issuer": 1 })
-                    .options(IndexOptions::builder().unique(true).build())
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        // dpop_jtis.jti unique — the uniqueness violation *is* the replay check.
-        self.dpop_jtis
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! { "jti": 1 })
-                    .options(IndexOptions::builder().unique(true).build())
-                    .build(),
-            )
-            .await
-            .map_err(Self::mongo_err_to_oauth)?;
-
-        Ok(())
     }
 
     /// Heal legacy documents across every collection whose timestamp fields
@@ -369,7 +196,7 @@ impl Storage for MongoStorage {
             .run_command(doc! { "ping": 1 })
             .await
             .map_err(Self::mongo_err_to_oauth)?;
-        self.ensure_indexes().await?;
+        self.migrate_indexes().await?;
         self.normalize_legacy_timestamps().await?;
         Ok(())
     }
