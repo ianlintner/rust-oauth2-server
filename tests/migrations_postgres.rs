@@ -1,5 +1,5 @@
 use sqlx::{postgres::PgPoolOptions, Executor};
-use std::{fs, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fs, time::Duration};
 use testcontainers::{core::IntoContainerPort, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres as TcPostgres;
 
@@ -45,15 +45,25 @@ async fn migrations_apply_successfully_on_postgres() -> Result<(), Box<dyn std::
     };
 
     // Apply Flyway-style migrations manually to avoid sqlx filename parsing expectations
-    let mut entries: Vec<PathBuf> = fs::read_dir("./migrations/sql")?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("sql"))
-        .collect();
+    let mut entries = BTreeMap::new();
+    for entry in fs::read_dir("./migrations/sql")? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("sql") {
+            continue;
+        }
+        let (number, _) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix('V'))
+            .and_then(|s| s.split_once("__"))
+            .ok_or_else(|| format!("invalid migration filename: {}", path.display()))?;
+        let version = number.parse::<u32>()?;
+        if entries.insert(version, path).is_some() {
+            return Err(format!("duplicate migration V{version}").into());
+        }
+    }
 
-    entries.sort();
-
-    for path in entries {
+    for path in entries.into_values() {
         let sql = fs::read_to_string(&path)?;
         pool.execute(sql.as_str()).await?;
     }

@@ -24,6 +24,16 @@ use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use subtle::ConstantTimeEq;
 
+/// Lowercase SHA-256 checksum of canonical migration bytes (not a token digest).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
 /// Prefix of a bearer verifier.
 pub const BEARER_PREFIX: &str = "h1$";
 /// Prefix of a client secret record.

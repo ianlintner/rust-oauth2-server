@@ -56,8 +56,9 @@ RUN cargo install cargo-chef --version 0.1.77 --locked
 
 FROM chef AS planner
 
-# Only copy the manifests first so changes to app source don't bust the dependency cache.
+# Include the root binary so cargo-chef discovers its dependencies.
 COPY Cargo.toml Cargo.lock ./
+COPY src ./src
 COPY crates ./crates
 COPY oauth2-ratelimit ./oauth2-ratelimit
 COPY oauth2-resilience ./oauth2-resilience
@@ -71,6 +72,8 @@ ARG CARGO_FEATURES=""
 ARG CARGO_NO_DEFAULT_FEATURES="false"
 
 COPY --from=planner /app/recipe.json recipe.json
+# Cargo must resolve the workspace's local [patch.crates-io] overrides here too.
+COPY vendor ./vendor
 RUN if [ -n "$CARGO_FEATURES" ]; then \
             if [ "$CARGO_NO_DEFAULT_FEATURES" = "true" ]; then \
                 cargo chef cook --release --locked --recipe-path recipe.json --no-default-features --features "$CARGO_FEATURES"; \
@@ -121,6 +124,11 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 
 WORKDIR /app
 
+LABEL org.opencontainers.image.title="Rust OAuth2 Server" \
+      org.opencontainers.image.description="OAuth2 and OpenID Connect authorization server" \
+      org.opencontainers.image.source="https://github.com/ianlintner/rust-oauth2-server" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \
     ca-certificates \
@@ -147,7 +155,7 @@ RUN mkdir -p /app/data
 # Create a non-root user for security
 RUN addgroup --gid 1000 appuser \
     && adduser --disabled-password --gecos '' --uid 1000 --gid 1000 appuser \
-    && chown -R appuser:appuser /app
+    && chown appuser:appuser /app/data
 
 # Expose port
 EXPOSE 8080
@@ -161,5 +169,8 @@ ENV RUST_LOG=info
 # Run as non-root user
 USER appuser
 
-# Run the binary
+# OAUTH2_SERVER_ENFORCE_HTTPS=true redirects all HTTP requests (including /health)
+# unless OAUTH2_SERVER_TRUST_PROXY_HEADERS=true. Enable proxy trust only behind
+# a TLS proxy that overwrites forwarded headers and prevents direct access.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/app/rust_oauth2_server", "--healthcheck"]
 CMD ["/app/rust_oauth2_server"]

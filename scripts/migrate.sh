@@ -7,7 +7,7 @@ echo "Running Flyway migrations..."
 
 # Pin Flyway Docker image to specific digest for security
 # Update this digest when intentionally upgrading Flyway
-FLYWAY_IMAGE="flyway/flyway:10-alpine@sha256:8c2e1e9ad14d0d1b24ab3026cc6a64e6dd0c45c8e2e5ee3c4e1f9e8d4f2a5b6c"
+FLYWAY_IMAGE="flyway/flyway:10@sha256:43592cc125eb0594d9b013e8dced2fa67d473c091abaa5dec03b22f49e682949"
 
 # Check if Flyway is available
 if ! command -v flyway &> /dev/null; then

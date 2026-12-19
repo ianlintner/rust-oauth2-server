@@ -42,6 +42,9 @@ async fn sqlx_init_upgrades_legacy_authorization_codes() -> Result<(), Box<dyn s
 
     // Simulate a pre-V22 database: strip the newest columns.
     let pool = sqlx::SqlitePool::connect(&url).await?;
+    sqlx::query("DROP TABLE schema_migrations")
+        .execute(&pool)
+        .await?;
     for column in ["dpop_jkt", "token_family", "claims_request"] {
         sqlx::query(&format!(
             "ALTER TABLE authorization_codes DROP COLUMN {column}"
