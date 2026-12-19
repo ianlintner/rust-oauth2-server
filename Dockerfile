@@ -169,5 +169,8 @@ ENV RUST_LOG=info
 # Run as non-root user
 USER appuser
 
+# OAUTH2_SERVER_ENFORCE_HTTPS=true redirects all HTTP requests (including /health)
+# unless OAUTH2_SERVER_TRUST_PROXY_HEADERS=true. Enable proxy trust only behind
+# a TLS proxy that overwrites forwarded headers and prevents direct access.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/app/rust_oauth2_server", "--healthcheck"]
 CMD ["/app/rust_oauth2_server"]

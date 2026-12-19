@@ -16,15 +16,12 @@ BINARY = "/app/rust_oauth2_server"
 DB = "/app/data/smoke.db"
 MONGO = "mongo:7@sha256:2e7d41a1f44c2298ee549ab9be485f1e09fc80864b39d55b2a738d7bd8651208"
 
-
 def docker(*args, timeout=45, **kwargs):
     return subprocess.check_output(["docker", *args], timeout=timeout, text=True, **kwargs).strip()
-
 
 def check(condition, message):
     if not condition:
         raise RuntimeError(message)
-
 
 @contextmanager
 def server(image, *options):
@@ -38,7 +35,6 @@ def server(image, *options):
     finally:
         docker("rm", "-f", "-v", cid)
 
-
 def expect_failure(image, reason, *options, before_wait=None):
     with server(image, *options) as cid:
         if before_wait:
@@ -46,7 +42,6 @@ def expect_failure(image, reason, *options, before_wait=None):
         status = int(docker("wait", cid))
         logs = docker("logs", cid, stderr=subprocess.STDOUT)
         check(status != 0 and reason in logs, f"Expected rejection: {reason} (exit {status})")
-
 
 def expect_status(cid, path, expected=200):
     port = int(docker("port", cid, "8080/tcp").rsplit(":", 1)[1])
@@ -76,9 +71,15 @@ def smoke_sqlite(image):
             with closing(sqlite3.connect(db.name)) as conn:
                 rows = conn.execute("SELECT version, name FROM schema_migrations").fetchall()
                 check(rows == [(1, "0001_v2_baseline")], "Missing SQLite baseline")
-    # A TLS-terminating proxy is trusted, but unforwarded HTTP must still redirect.
-    with server(image, *opts, "-e", "OAUTH2_SERVER_ENFORCE_HTTPS=true",
-                "-e", "OAUTH2_SERVER_TRUST_PROXY_HEADERS=true") as cid:
+    # With HTTPS enforced, the HTTP listener redirects even probes unless a TLS proxy is trusted.
+    opts += ("-e", "OAUTH2_SERVER_ENFORCE_HTTPS=true")
+    with server(image, *opts) as cid:
+        expect_status(cid, "/health", 308)
+        probe = subprocess.run(["docker", "exec", cid, BINARY, "--healthcheck"], timeout=5,
+                               capture_output=True, text=True)
+        check(probe.returncode == 1 and "308" in probe.stderr and "TRUST_PROXY_HEADERS" in probe.stderr,
+              f"Expected proxy configuration diagnostic: {probe}")
+    with server(image, *opts, "-e", "OAUTH2_SERVER_TRUST_PROXY_HEADERS=true") as cid:
         expect_status(cid, "/health", 308)
         docker("exec", cid, BINARY, "--healthcheck", timeout=5)
 
@@ -116,7 +117,6 @@ def smoke_mongo(image):
         expect_failure(image, reason, *opts)
     finally:
         docker("rm", "-f", "-v", mid)
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
