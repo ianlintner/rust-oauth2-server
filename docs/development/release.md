@@ -19,8 +19,11 @@ the exact commit. This workflow does not publish to crates.io.
 4. After merge, record the **main push SHA**, not the PR head. Wait for both
    `ci.yml` and `supply-chain-scan.yml` on that commit. Security (audit,
    deny, vet), Checks (fmt, clippy, test), OAuth2 conformance (claimed
-   profiles) and Gitleaks (blocking) must succeed. PR checks, dispatches,
-   skipped jobs and same-name checks from other runs cannot substitute.
+   profiles), Database Tests (postgres, mongo) and Gitleaks (blocking) must
+   succeed. The database job proves CI took the code path: a docs-only push
+   can report green checks while skipping Rust, audit and conformance steps.
+   Such a push is ineligible, even for rehearsal. PR checks, dispatches and
+   scheduled scans on the same SHA neither qualify nor invalidate a push.
 
 ## Rehearse without publishing
 
@@ -35,7 +38,7 @@ gh run view "$RUN_ID" --json headSha,event,conclusion,jobs
 
 Confirm `headSha` is the intended commit. Dispatch always means `dry_run=true`;
 it can use `[Unreleased]` and does not require a new tag or unused version.
-The two main-push checks above still apply. Only `verify`, `build-binaries`
+Both main-push workflows and all five checks still apply. Only `verify`, `build-binaries`
 and `publish-dry-run` should run. Confirm **both `publish` and `release` are
 skipped**, no environment approvals requested and no registry, release, tag
 or attestation writes. Save the run URL, SHA and job outcomes as evidence.

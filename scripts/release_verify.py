@@ -10,6 +10,8 @@ CI_CHECKS = (
     "Security (audit, deny, vet)",
     "Checks (fmt, clippy, test)",
     "OAuth2 conformance (claimed profiles)",
+    # Unlike the step-gated checks above, this job is skipped on code=false.
+    "Database Tests (postgres, mongo)",
 )
 SCAN_CHECKS = ("Gitleaks (blocking)",)
 REQUIRED_CHECKS = CI_CHECKS + SCAN_CHECKS
@@ -73,9 +75,11 @@ def find_check_conclusions(pages: list[dict], sha: str, repo: str,
             if item.get("head_sha") != sha:
                 raise InvalidRelease(f"required check {name!r} reported unexpected head_sha")
             run = ci if name in CI_CHECKS else scan
+            # The commit endpoint also returns scheduled, PR and manual suites.
+            if (item.get("check_suite") or {}).get("id") != run["check_suite_id"]:
+                continue
             prefix = f"https://github.com/{repo}/actions/runs/{run['id']}/job/"
             if ((item.get("app") or {}).get("id") != 15368
-                    or (item.get("check_suite") or {}).get("id") != run["check_suite_id"]
                     or not re.fullmatch(re.escape(prefix) + r"[0-9]+", item.get("details_url") or "")):
                 raise InvalidRelease(f"{name!r} is not bound to {run['path']} on {sha}")
             conclusion = item.get("conclusion")

@@ -39,7 +39,7 @@ def write(path: Path, text: str) -> Path:
 
 REPO = "ianlintner/rust-oauth2-server"
 CI = ("Security (audit, deny, vet)", "Checks (fmt, clippy, test)",
-      "OAuth2 conformance (claimed profiles)")
+      "OAuth2 conformance (claimed profiles)", "Database Tests (postgres, mongo)")
 SCAN = "Gitleaks (blocking)"
 
 
@@ -86,6 +86,24 @@ class CheckRunTests(unittest.TestCase):
         found = conclusions(success_pages(sha), sha)
         for name in REQUIRED_CHECKS:
             self.assertEqual(found[name], "success")
+
+    def test_unrelated_suites_neither_block_nor_satisfy_push_checks(self):
+        sha = "a" * 40
+        for i, name in enumerate((*CI, SCAN)):
+            other = check_runs(sha=sha, name=name, conclusion="failure")
+            item = other["check_runs"][0]
+            item.update(check_suite={"id": 99}, details_url=f"https://github.com/{REPO}/actions/runs/90/job/1")
+            bound = success_pages(sha)
+            with self.subTest(name=name):
+                self.assertEqual(conclusions([other, *bound], sha)[name], "success")
+                item["conclusion"] = "success"
+                current = bound.pop(i)
+                with self.assertRaisesRegex(InvalidRelease, "missing required check"):
+                    conclusions([*bound, other], sha)
+                for change in ({"status": "queued"}, {"conclusion": "failure"}, {"head_sha": "b" * 40}):
+                    bad = {"check_runs": [dict(current["check_runs"][0], **change)]}
+                    with self.assertRaises(InvalidRelease):
+                        conclusions([*bound, current, bad, other], sha)
 
     def test_missing_required_check_fails_closed(self):
         sha = "a" * 40
@@ -197,14 +215,24 @@ class VerifyReleaseTests(unittest.TestCase):
             with self.assertRaises(InvalidRelease):
                 self.verify(sha=self.sha, ci=payload)
 
+    def test_step_gated_success_without_database_tests_is_not_a_code_run(self):
+        pages = success_pages(self.sha)
+        db = pages.pop(CI.index("Database Tests (postgres, mongo)"))
+        db["check_runs"][0]["conclusion"] = "skipped"
+        for dry in (True, False):
+            for evidence in (pages, [*pages, db]):
+                with self.subTest(dry=dry, jobs=len(evidence)):
+                    with self.assertRaisesRegex(InvalidRelease, "Database Tests"):
+                        self.verify(sha=self.sha, pages=evidence, dry=dry)
+
     def test_named_checks_cannot_come_from_another_run_or_app(self):
-        for i in range(4):
+        for i, name in enumerate((*CI, SCAN)):
             for key, value in (("app", {"id": 1}), ("check_suite", {"id": 99}),
                                ("details_url", f"https://github.com/{REPO}/actions/runs/100/job/1"),
                                ("status", "queued")):
                 pages = success_pages(self.sha)
                 pages[i]["check_runs"][0][key] = value
-                with self.subTest(i=i, key=key), self.assertRaises(InvalidRelease):
+                with self.subTest(name=name, key=key), self.assertRaises(InvalidRelease):
                     self.verify(sha=self.sha, pages=pages)
 
     def test_rc_classification(self):
