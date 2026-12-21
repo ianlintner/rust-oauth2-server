@@ -5,7 +5,7 @@ edition = "2021"
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 description = "Observability helpers (metrics + telemetry) for rust-oauth2-server"
-repository = "https://github.com/ianlintner/rust_oauth2_server"
+repository.workspace = true
 
 [features]
 default = []

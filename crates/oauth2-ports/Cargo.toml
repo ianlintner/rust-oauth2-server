@@ -5,7 +5,7 @@ edition = "2021"
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 description = "Ports (traits) for integrating rust-oauth2-server core with custom adapters (storage, etc.)"
-repository = "https://github.com/ianlintner/rust_oauth2_server"
+repository.workspace = true
 
 [dependencies]
 async-trait = "0.1"

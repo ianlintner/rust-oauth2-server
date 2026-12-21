@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
 use actix_web::{web, HttpResponse};
-use serde_json::{json, Value};
+use serde_json::json;
 
 /// Process-local conformance state (contract §7: resets on restart).
 #[derive(Debug, Default)]
@@ -108,20 +108,24 @@ pub async fn capabilities(controls: web::Data<ConformanceControls>) -> HttpRespo
     HttpResponse::Ok().json(body)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DpopNonceBody {
+    required: bool,
+}
+
 /// `POST /conformance/dpop-nonce` with `{"required": true|false}`.
 pub async fn set_dpop_nonce(
     controls: web::Data<ConformanceControls>,
     body: web::Bytes,
 ) -> HttpResponse {
-    let required = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| v.get("required").and_then(Value::as_bool));
-    match required {
-        Some(required) => {
+    match serde_json::from_slice::<DpopNonceBody>(&body) {
+        // Serde also accepts positional arrays for structs; require a JSON object.
+        Ok(DpopNonceBody { required }) if body.trim_ascii_start().starts_with(b"{") => {
             controls.set_dpop_nonce_required(required);
             HttpResponse::Ok().json(json!({ "required": required }))
         }
-        None => HttpResponse::BadRequest()
+        _ => HttpResponse::BadRequest()
             .json(json!({ "error": "invalid_request", "error_description": "body must be {\"required\": true|false}" })),
     }
 }
@@ -149,6 +153,28 @@ pub async fn set_storage_fault(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[actix_web::test]
+    async fn nonce_requires_one_boolean_field() {
+        let c = web::Data::new(ConformanceControls::default());
+        for body in [
+            r#"{"required":true,"extra":1}"#,
+            r#"{"required":false,"required":true}"#,
+            r#"{"required":"true"}"#,
+            "[true]",
+            "{}",
+        ] {
+            let resp = set_dpop_nonce(c.clone(), body.into()).await;
+            assert_eq!(resp.status(), 400, "{body}");
+            let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+            let expected = json!({"error":"invalid_request","error_description":"body must be {\"required\": true|false}"});
+            assert_eq!(bytes, expected.to_string());
+            assert!(!c.dpop_nonce_required());
+        }
+        let resp = set_dpop_nonce(c.clone(), r#" {"required":true}"#.into()).await;
+        assert_eq!(resp.status(), 200);
+        assert!(c.dpop_nonce_required());
+    }
 
     #[test]
     fn toggle_defaults_off_and_flips() {
