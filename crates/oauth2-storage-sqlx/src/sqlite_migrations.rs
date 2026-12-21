@@ -329,6 +329,7 @@ pub async fn apply_sqlite_migrations(pool: &SqlitePool) -> Result<(), sqlx::Erro
 
 #[cfg(test)]
 mod tests {
+    use sqlx::sqlite::SqlitePoolOptions;
     use sqlx::{Executor, SqlitePool};
 
     use super::apply_sqlite_migrations;
@@ -342,7 +343,11 @@ mod tests {
     }
 
     async fn database() -> SqlitePool {
-        SqlitePool::connect("sqlite::memory:").await.unwrap()
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap()
     }
 
     async fn ledger(pool: &SqlitePool) -> Vec<(i64, String, String, String)> {
