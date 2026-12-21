@@ -1,116 +1,125 @@
-# Release flow (PR-gated, no admin bypass)
+# Rust release runbook
 
-Releases have two separate owner-dispatched phases. Neither phase writes to
-protected `main` from a workflow, uses a PAT, or bypasses a branch rule.
+Release preparation, rehearsal and publication are separate operations. Merging a
+PR does not publish. Only the owner creates the release tag, after approval of
+the exact commit. This workflow does not publish to crates.io.
 
-## Phase 1 — version bump PR (`release-pr.yml`)
+## Prepare a candidate
 
-Dispatch `.github/workflows/release-pr.yml` with:
+1. Review the [Unreleased changes](../../CHANGELOG.md), migration impact and
+   [security policy](../../SECURITY.md). Choose `X.Y.Z` or `X.Y.Z-rc.N`.
+2. Run `release-pr.yml` from `main` with the version and `dry_run=true`
+   (default). Inspect the proposed diff. With `dry_run=false` it refuses an
+   existing tag, updates the root `rust_oauth2_server` version, refreshes the
+   workspace lockfile and promotes the changelog section. Reject unrelated
+   dependency changes. This creates a `release/v…` PR, not a release.
+3. Check the CI dispatch for the preparation branch: a PR created with
+   `GITHUB_TOKEN` does not itself trigger normal PR workflows. Require the
+   repository checks, independent review and owner approval on the exact head.
+4. After merge, record the **main push SHA**, not the PR head. Wait for both
+   `ci.yml` and `supply-chain-scan.yml` on that commit. Security (audit,
+   deny, vet), Checks (fmt, clippy, test), OAuth2 conformance (claimed
+   profiles), Database Tests (postgres, mongo) and Gitleaks (blocking) must
+   succeed. The database job proves CI took the code path: a docs-only push
+   can report green checks while skipping Rust, audit and conformance steps.
+   Such a push is ineligible, even for rehearsal. PR checks, dispatches and
+   scheduled scans on the same SHA neither qualify nor invalidate a push.
 
-- `version`: `X.Y.Z` (optional `-pre`; a leading `v` is normalized).
-- `dry_run`: `true` by default. It validates the input, bumps the version and
-  changelog and prints the diff to the job summary. Nothing is pushed.
+## Rehearse without publishing
 
-With `dry_run: false` the job:
-
-1. checks out the default branch and refuses an existing `vX.Y.Z` tag;
-2. bumps the root `rust_oauth2_server` version in `Cargo.toml`, refreshes the
-   workspace members' own lock entries with `cargo update --workspace`, and
-   verifies that the only `Cargo.lock` change is that package's `version` line;
-3. promotes `## [Unreleased]` to `## [X.Y.Z] — YYYY-MM-DD` while opening a fresh
-   empty `## [Unreleased]` section;
-4. creates and pushes **only** `release/vX.Y.Z`, opens a PR to the default
-   branch, and dispatches `ci.yml` on that exact head.
-
-`GITHUB_TOKEN`-created PRs do not start `pull_request` workflows. The explicit
-`ci.yml` dispatch is therefore required: on `workflow_dispatch`, `changes`
-reports `code=true`, the full checks/security/conformance pipeline runs, and
-the `docker`, `docker-publish`, `docs-build` and `docs` jobs stay skipped
-(they require a `push` event). The two ruleset-required checks,
-`Checks (fmt, clippy, test)` and `Security (audit, deny, vet)`, report on that
-head just as they do for a normal PR.
-
-Merge the PR only through the normal path: green required checks, independent
-review on the exact head, and the owner's exact-head approval.
-
-## Phase 2 — tag and publish (`release.yml`)
-
-After the bump PR has merged, the owner dispatches `release.yml` with the same
-`version` and optionally the exact merged commit `sha` (default: current
-`main` HEAD). The workflow never writes to `main` and uses only `GITHUB_TOKEN`.
-
-It runs four jobs:
-
-1. **`verify`** (`contents: read`) fails closed unless the root `Cargo.toml`
-   version at that SHA equals the requested version, the tag `vX.Y.Z` and
-   GitHub Release do not exist, both required checks
-   (`Security (audit, deny, vet)` and `Checks (fmt, clippy, test)`) report
-   `success` on that exact SHA, and `CHANGELOG.md` has a `## [X.Y.Z]`
-   section. It outputs the verified `sha`, `sha_short`, `version` and `tag`.
-2. **`build-binaries`** (`contents: read`, no secrets) checks out the verified
-   SHA and compiles the amd64/arm64 variants with
-   `build_release_binaries.sh --include-mongo-variants`.
-3. **`publish`** (`packages: write`, no compilation) assembles the images from
-   the prebuilt binaries with `Dockerfile.prebuilt`, publishes GHCR (and Docker
-   Hub when `DOCKER_USERNAME`/`DOCKER_TOKEN` are configured), validates each
-   multi-arch manifest with `validate_multiarch_manifest.sh`, and captures the
-   digest of every versioned image ref.
-4. **`release`** (`contents: write`) builds release notes from the CHANGELOG
-   section plus an Artifacts table (image refs with `@sha256:` digests, source
-   SHA, workflow-run link) and calls `gh release create vX.Y.Z --target <sha>`
-   — the annotated tag is created server-side, never pushed from a job. It
-   reads back both `gh release view` and `git ls-remote --tags` into the job
-   summary.
-
-Because the build jobs take roughly an hour, the `release` job re-checks the
-tag immediately before creation: a `git ls-remote --exit-code --tags` lookup
-and a `gh release view` both fail the job if someone created `vX.Y.Z` by hand
-during the build window (in that case `gh release create --target` silently
-attaches to the existing tag and ignores `--target`). After creation, the job
-fails closed unless `gh release view --json targetCommitish` and the peeled
-commit from `git ls-remote` (the `^{}` entry of an annotated tag) both equal
-the verified SHA. The read-back summary retains both outputs for audit.
-
-Tags created with `GITHUB_TOKEN` do not trigger the `ci.yml` tag-push
-`docker-publish` path, so there is no duplicate publish. Do not dispatch this
-workflow until phase 1's release PR has merged with green checks.
-
-### Verify a published image
+An authorized operator can also rehearse an unreleased `main` commit before
+preparation. Select **Release → Run workflow → main**, or run:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/ianlintner/oauth2-server:1.2.0
+gh workflow run release.yml --ref main
+gh run list --workflow release.yml --event workflow_dispatch --limit 5
+gh run view "$RUN_ID" --json headSha,event,conclusion,jobs
 ```
 
-The output must list both `linux/amd64` and `linux/arm64` and its manifest
-digest must match the digest in the GitHub Release's Artifacts table.
+Confirm `headSha` is the intended commit. Dispatch always means `dry_run=true`;
+it can use `[Unreleased]` and does not require a new tag or unused version.
+Both main-push workflows and all five checks still apply. Only `verify`, `build-binaries`
+and `publish-dry-run` should run. Confirm **both `publish` and `release` are
+skipped**, no environment approvals requested and no registry, release, tag
+or attestation writes. Save the run URL, SHA and job outcomes as evidence.
 
-## Manual fallback
+Inspect the `release-binaries-*` artifacts for three Linux variants per
+architecture (amd64 and arm64), checksums and SPDX inventories. The
+`rehearsal-*` artifacts contain SPDX documents from the non-pushing
+multi-platform image builds. Actions artifacts are temporary, not releases.
+A failed rehearsal is a stop signal: fix on a reviewed PR and repeat.
 
-If Actions cannot create the PR (for example, the repository setting is
-disabled), run the same preparation locally against a clean checkout of the
-default branch:
+## Owner-only publication
+
+Before tagging, the owner must protect `v*` tags against unauthorized creation,
+changes and deletion, and configure required reviewers and tag restrictions on
+the `release` environment. Referencing an environment in YAML alone does not
+configure protection. Confirm GHCR package access and, if publishing to Docker
+Hub, both `DOCKER_USERNAME` and `DOCKER_TOKEN`. Never put tokens in a tag or log.
+
+After explicit release authorization, the owner creates and pushes one new
+`v<version>` tag at the rehearsed, approved main commit. Check the peeled tag
+commit, root package version and matching nonempty versioned changelog section.
+An existing GitHub Release or an inconclusive lookup blocks publication. Do not
+move or reuse a tag. `ci.yml` has no independent tag publisher.
+
+Review the protected `publish` and `release` jobs against that SHA before
+approval. Publication checks the tag again, pushes multi-architecture indexes
+for the default, `-mongo` and `-mongo-only` variants, and attests their digests.
+Use `ghcr.io/ianlintner/oauth2-server` or the configured Docker Hub mirror.
+Release candidates (`-rc.N`) must not update any floating `latest*` tag and
+must be marked prerelease, not latest. Check the release notes for immutable
+image digests and the binary and SPDX checksums.
+
+## Verify before deployment
+
+Use a recent GitHub CLI. Set `TAG` and `SHA` to the approved tag and full
+commit, and `DIGEST` to the complete `sha256:…` index digest from the notes.
+Download into an empty directory. Verify the checksum list itself as well as
+each file, and repeat image verification for every deployed variant/registry.
 
 ```sh
-python3 scripts/prepare_release.py prepare \
-  --repo . --version 1.2.0 --date "$(date -u +%F)" --local
-git diff -- Cargo.toml Cargo.lock CHANGELOG.md
+set -eu
+repo=ianlintner/rust-oauth2-server
+workflow="$repo/.github/workflows/release.yml"
+gh release download "$TAG" --repo "$repo"
+for asset in SHA256SUMS.txt rust_oauth2_server* *.spdx.json; do
+  gh attestation verify "$asset" --repo "$repo" \
+    --signer-workflow "$workflow" --source-digest "$SHA"
+done
+sha256sum -c SHA256SUMS.txt
+image="ghcr.io/ianlintner/oauth2-server@$DIGEST"
+gh attestation verify "oci://$image" --repo "$repo" \
+  --signer-workflow "$workflow" --source-digest "$SHA"
+docker buildx imagetools inspect "$image"
 ```
 
-Then create a branch, commit those three files and open the PR with the
-IkitClaw App. App-authored PRs trigger `pull_request` workflows normally, so
-no manual CI dispatch is needed in that path. Never push the bump directly to
-`main`, and never use a PAT or admin bypass to get around the ruleset.
+Expect six Linux binaries, two binary inventories and six image inventories,
+plus `SHA256SUMS.txt`. Confirm both `linux/amd64` and `linux/arm64`. Verify
+SPDX content against the selected build and review dependencies; provenance
+establishes origin, not absence of vulnerabilities. Deploy by digest.
 
-## Guards
+## Upgrade and rollback
 
-`python3 scripts/test_release_prep.py` covers version validation (including
-non-advancing versions and existing tags), changelog promotion, the lock-diff
-guard, and the static `ci.yml`/`release-pr.yml` audit.
-`python3 scripts/test_release_verify.py` covers the exact-SHA check gates
-(missing/failure/neutral/wrong-SHA/success), version-at-SHA mismatch, existing
-tag/release, missing changelog section, non-ancestor SHA, notes generation
-including the artifacts table and digest validation, the static
-`release.yml` no-bypass audit, and the static `release.yml` tag-SHA guard
-audit (pre-create re-check, post-create `targetCommitish`/peeled-commit
-assertion). Both run unconditionally in the `security` job
-of `ci.yml`.
+- Rehearse a restore first. Drain traffic and stop all writers. Snapshot the
+  database, configuration, keys and current image digest as a single recovery
+  point. Follow the [deployment guide](../operations/deployment.md) for the
+  backend: apply PostgreSQL migrations in order without demo data; check the
+  SQLite or MongoDB startup migration ledger on a restored copy. Do not mix
+  old and new writers during a storage-format change.
+- For the v1.1.0 upgrade, follow the [credential cutover](../security/at-rest-hardening.md)
+  before serving traffic. Run `scripts/at_rest_cutover.sql` (SQLite/PostgreSQL)
+  or `scripts/at_rest_cutover.mongo.js` (MongoDB) against the intended database.
+  Rotate confidential client secrets and reissue grants. Preserve `jwt.secret`
+  for sealed credentials. Database cleanup does not revoke stateless JWTs;
+  plan expiry, key rotation or denylisting separately.
+- Check migrations, discovery, authorization, token exchange, refresh and
+  revocation on a canary. On failure, stop new writers and restore the entire
+  recovery point before routing traffic to the previous digest. Reconcile
+  revocations since backup; newly issued credentials may be lost and restored
+  credentials may regain validity. Never assume a binary downgrade undoes a
+  schema change.
+- If publication fails partway, record pushed digests and check for a draft
+  or public release before any retry. Keep deployments on the known-good
+  digest. Escalate partial publication to the owner; do not retag, overwrite
+  assets or bypass an environment gate to make a rerun succeed.

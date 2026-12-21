@@ -1,6 +1,22 @@
-# Security Configuration Guide
+# Security Policy
 
-This document outlines the required security configurations for deploying the OAuth2 server.
+## Reporting a vulnerability
+
+Use [GitHub Private Vulnerability Reporting](https://github.com/ianlintner/rust-oauth2-server/security/advisories/new).
+Do not open a public issue. Include the affected commit or version, configuration,
+impact and minimal reproduction. Redact keys, credentials and personal data.
+We aim to acknowledge reports within 3 business days and provide an initial
+assessment within 10 business days. We will coordinate disclosure and publication
+of an advisory with the reporter once a fix or mitigation is available.
+
+## Supported versions
+
+| Period | Security fixes |
+| --- | --- |
+| Today, before the planned 2.0 release | `main` only; no backports to 1.x |
+| After 2.0 ships | Best-effort security patches for the latest minor release line only (`2.0.x` until superseded) |
+
+## Deployment checklist and configuration
 
 ## Required Environment Variables
 
@@ -113,7 +129,7 @@ Before deploying to production:
 - [ ] Set up proper database with authentication
 - [ ] Configure CORS appropriately for your domains
 - [ ] Review and update redirect URIs for OAuth clients
-- [ ] Set up rate limiting (see TODO.md)
+- [ ] Set up rate limiting
 - [ ] Enable audit logging
 - [ ] Configure monitoring and alerting
 - [ ] Rotate secrets regularly (implement key rotation)
@@ -156,7 +172,7 @@ If credentials are compromised:
 3. **Post-incident:**
    - Conduct security review
    - Update security procedures
-   - Consider implementing 2FA (see TODO.md)
+   - Consider implementing 2FA
 
 ## References
 
@@ -165,24 +181,12 @@ If credentials are compromised:
 - [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)
 - [NIST Password Guidelines](https://pages.nist.gov/800-63-3/sp800-63b.html)
 
-## Known Dependency Vulnerabilities
+## Dependency advisories
 
-### RSA Timing Attack (RUSTSEC-2023-0071)
-
-**Status:** No fix available  
-**Severity:** Medium (5.9)  
-**Affected:** rsa 0.9.9 (transitive dependency via sqlx-mysql)  
-**Description:** Marvin Attack - potential key recovery through timing sidechannels
-**Last Updated:** 2025-12-26
-
-**Mitigation:**
-
-- This is a transitive dependency from sqlx-mysql via sqlx-macros
-- The server primarily uses SQLite and PostgreSQL, not MySQL
-- The mysql feature is pulled in by sqlx's "macros" feature which requires "any" database support
-- The vulnerability affects RSA PKCS#1 v1.5 decryption operations
-- This server does not use RSA encryption/decryption operations in its code
-- Monitor for updates to sqlx or rsa that include a patched version
+Review [cargo-audit exceptions](.cargo/audit.toml) and [cargo-deny policy](deny.toml)
+at the deployed commit for scope, rationale and review dates. Exceptions are not
+patches. Use `Cargo.lock` and the enabled feature graph to distinguish first-party
+use from transitive dependencies when assessing exposure.
 
 ### Previously Resolved Vulnerabilities
 

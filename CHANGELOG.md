@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Breaking changes (R-10 / R-11)
+
+- **Credential storage cutover required** ([#488](https://github.com/ianlintner/rust-oauth2-server/pull/488)).
+  SQLx and MongoDB now store versioned verifiers rather than bearer credentials.
+  Access and refresh tokens, authorization codes, device codes and registration
+  access tokens use `h1$` lookups. Confidential client secrets use `c1$`
+  verifiers; methods that require HMAC key material use sealed secrets tied to
+  `jwt.secret`. Legacy plaintext values no longer authenticate. Startup does
+  not rotate them or purge old records.
+- Unsigned authorization request objects are rejected by default. Sign JARs
+  and check client algorithm registrations before upgrading. Check registered
+  redirect URI schemes against the allowlist and update clients relying on
+  previously accepted schemes. Discovery reflects the actual ID token signing
+  algorithm; validate it rather than assuming a fixed value.
+- Device authorization clients must respect per-code `slow_down` escalation.
+  Refresh revocation cascades now evict cached token state. Review trust and
+  signing-key configuration for mTLS and signed introspection responses.
+
+### Upgrade guide: v1.1.0 → v2.0.0 (planned)
+
+1. Rehearse on a restored backup. Inventory confidential clients, plan a
+   maintenance window and notify users that sessions and grants will reset.
+   Save the old image digest, database, configuration and signing keys together.
+2. Stop all old writers. Apply the production schema migrations (exclude demo
+   seeds), then run `scripts/at_rest_cutover.sql` for SQLite/PostgreSQL or
+   `scripts/at_rest_cutover.mongo.js` for MongoDB. These scripts invalidate
+   legacy tokens, codes, registration tokens and confidential client secrets.
+3. Start the new build, rotate secrets through the admin path, re-register
+   clients as needed and require fresh authorization. Stateless JWTs can
+   remain valid until expiry; plan key rotation or denylisting separately.
+4. Verify discovery, login, refresh and revocation before opening traffic.
+   To roll back, stop the new build and restore the matching database, keys,
+   configuration and previous build. Credentials issued since backup are lost.
+   See [cutover details](docs/security/at-rest-hardening.md) and the
+   [release runbook](docs/development/release.md).
+
 ### Docs
 
 - Janitorial pass: README/CLAUDE/TODO/testing/configuration/admin/deployment

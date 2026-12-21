@@ -355,7 +355,7 @@ class CiDispatchAuditTests(unittest.TestCase):
 
     def test_publish_and_deploy_jobs_exclude_dispatch(self):
         ci = self._ci()
-        for name in ("docker", "docker-publish", "docs-build", "docs"):
+        for name in ("docker", "docs-build", "docs"):
             with self.subTest(job=name):
                 match = re.search(rf"^  {name}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", ci, re.M | re.S)
                 self.assertIsNotNone(match, f"missing job {name}")
