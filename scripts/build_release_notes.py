@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build GitHub Release notes from a CHANGELOG section plus image digests."""
+"""Build release notes from a CHANGELOG section, image digests and SHA256SUMS.txt."""
 
 from __future__ import annotations
 
@@ -21,15 +21,25 @@ def build_release_notes(
     sha: str,
     run_url: str,
     artifacts: list[tuple[str, str]],
+    checksums: str,
 ) -> str:
     section = extract_changelog_section(changelog, version)
     if not artifacts:
         raise InvalidRelease("no published image artifacts were supplied")
     rows = []
     for ref, digest in artifacts:
-        if not DIGEST_RE.match(digest):
+        if not DIGEST_RE.fullmatch(digest):
             raise InvalidRelease(f"invalid digest for {ref!r}: {digest!r}")
         rows.append(f"| `{ref}@{digest}` | `{digest}` |")
+    files = []
+    for line in checksums.splitlines():
+        match = re.fullmatch(r"([a-f0-9]{64})  ([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)", line)
+        if not match:
+            raise InvalidRelease(f"invalid SHA256SUMS.txt entry: {line!r}")
+        digest, name = match.groups()
+        files.append(f"| `{name}` | `{digest}` |")
+    if not files:
+        raise InvalidRelease("no file checksums supplied")
     return "\n".join(
         [
             section,
@@ -41,6 +51,12 @@ def build_release_notes(
             "| Image | Digest |",
             "| --- | --- |",
             *rows,
+            "",
+            "Verify the downloaded binaries and SPDX SBOMs with `sha256sum -c SHA256SUMS.txt`.",
+            "",
+            "| File | SHA-256 |",
+            "| --- | --- |",
+            *files,
             "",
             f"- Source commit: `{sha}`",
             f"- Workflow run: {run_url}",
@@ -59,6 +75,7 @@ def main() -> int:
     parser.add_argument("--sha", required=True)
     parser.add_argument("--run-url", required=True)
     parser.add_argument("--artifacts", required=True, type=Path)
+    parser.add_argument("--checksums", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     try:
@@ -69,6 +86,7 @@ def main() -> int:
             sha=args.sha,
             run_url=args.run_url,
             artifacts=artifacts,
+            checksums=args.checksums.read_text(encoding="utf-8"),
         )
         args.output.write_text(notes, encoding="utf-8")
     except (InvalidRelease, ValueError, OSError) as exc:

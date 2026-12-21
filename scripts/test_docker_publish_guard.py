@@ -2,8 +2,8 @@
 
 Ordinary pushes to main (incl. squash merges) and PRs must never publish
 images; only tag pushes may. Also statically checks ci.yml wiring: the
-`docker` job (runs on main) is build-only with a read-only token, and only the
-tag-gated `docker-publish` job logs in to registries / has packages:write.
+`docker` job (runs on main) is build-only with a read-only token. Only
+release.yml may log in to registries or have packages:write.
 """
 
 import pathlib
@@ -66,7 +66,7 @@ class PublishModeTests(unittest.TestCase):
 
 class DockerBuildJobTests(unittest.TestCase):
     def setUp(self):
-        self.body = job("docker", "docker-publish")
+        self.body = job("docker", "docs-build")
 
     def test_runs_on_default_branch_not_tags(self):
         cond = job_if(self.body)
@@ -95,33 +95,15 @@ class DockerBuildJobTests(unittest.TestCase):
         self.assertIn('"publish=false"', self.body)
 
 
-class DockerPublishJobTests(unittest.TestCase):
-    def setUp(self):
-        self.body = job("docker-publish", "docs")
-
-    def test_only_tag_pushes(self):
-        cond = job_if(self.body)
-        self.assertEqual(
-            cond, "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')"
-        )
-
-    def test_asserts_guard_says_publish(self):
-        self.assertIn("docker_publish_mode.sh", self.body)
-        self.assertIn('"publish=true"', self.body)
-
-    def test_keeps_prerequisite_checks(self):
-        for dep in ("checks", "build-binaries", "security", "db-tests", "e2e-kind"):
-            self.assertRegex(self.body, rf"needs:.*\b{dep}\b")
-
-    def test_no_branch_image_tags(self):
-        self.assertNotIn("type=sha", self.body)
-        self.assertNotIn("value=latest", self.body)
+    def test_ci_has_no_tag_publisher(self):
+        self.assertNotIn("docker-publish:", CI.read_text())
+        self.assertNotIn("tags:", CI.read_text().split("jobs:", 1)[0])
 
 
 class OtherWorkflowTests(unittest.TestCase):
     def test_other_workflows_only_publish_from_release_flow(self):
         for wf in list(WORKFLOWS.glob("*.yml")) + list(WORKFLOWS.glob("*.yaml")):
-            if wf.name in ("ci.yml", "release.yml"):
+            if wf.name == "release.yml":
                 continue
             text = wf.read_text()
             for pat in (
@@ -138,9 +120,13 @@ class OtherWorkflowTests(unittest.TestCase):
                     f"{wf.name} unexpectedly publishes: {pat}",
                 )
 
-    def test_release_flow_is_workflow_dispatch_only(self):
+    def test_live_publish_requires_tag_push_not_dispatch(self):
         text = (WORKFLOWS / "release.yml").read_text()
-        self.assertRegex(text, r"on:\s*\n\s*workflow_dispatch:")
+        self.assertRegex(text, r"(?m)^  push:\s*\n    tags: \['v\*'\]$")
+        self.assertIn("  workflow_dispatch:", text)
+        publish = text.split("\n  publish:\n")[1].split("\n  release:\n")[0]
+        self.assertIn("github.event_name == 'push'", job_if(publish))
+        self.assertIn("needs.verify.outputs.dry_run != 'true'", job_if(publish))
 
     def test_ci_has_no_workflow_level_publish_permissions(self):
         top = CI.read_text()

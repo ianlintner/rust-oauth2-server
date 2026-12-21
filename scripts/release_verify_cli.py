@@ -18,8 +18,12 @@ def main() -> int:
     parser.add_argument("--sha", required=True)
     parser.add_argument("--cargo-file", required=True, type=Path)
     parser.add_argument("--changelog-file", required=True, type=Path)
-    parser.add_argument("--tag-refs-file", required=True, type=Path)
-    parser.add_argument("--release-exists", required=True)
+    parser.add_argument("--tag-mode", required=True, choices=["existing"])
+    parser.add_argument("--tag-sha", required=True)
+    parser.add_argument("--release-state", required=True, choices=["absent", "exists", "error"])
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--ci-runs", required=True, type=Path)
+    parser.add_argument("--supply-chain-runs", required=True, type=Path)
     parser.add_argument("--check-runs", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -30,9 +34,13 @@ def main() -> int:
             sha=args.sha,
             cargo=args.cargo_file.read_text(encoding="utf-8"),
             changelog=args.changelog_file.read_text(encoding="utf-8"),
-            tag_refs=tuple(args.tag_refs_file.read_text().splitlines()),
-            release_exists=args.release_exists.strip().lower() == "true",
-            check_pages=[json.loads(args.check_runs.read_text())],
+            tag_mode=args.tag_mode,
+            tag_sha=args.tag_sha,
+            release_state=args.release_state,
+            dry_run=args.dry_run,
+            ci_runs=json.loads(args.ci_runs.read_text()),
+            supply_chain_runs=json.loads(args.supply_chain_runs.read_text()),
+            check_pages=json.loads(args.check_runs.read_text()),
             ancestor=True,  # checked with `git merge-base --is-ancestor` in the workflow
         )
         args.output.write_text(

@@ -1,90 +1,87 @@
 #!/usr/bin/env python3
-"""Fail-closed verification for the gated release workflow.
-
-The workflow supplies version-at-SHA, tag/release state and check-run JSON.
-This module performs no network calls: all external evidence is passed in so
-the checks are unit-testable and deterministic.
-"""
+"""Fail-closed release gates over evidence collected by the workflow."""
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import tomllib
 
-REQUIRED_CHECKS = (
+CI_CHECKS = (
     "Security (audit, deny, vet)",
     "Checks (fmt, clippy, test)",
+    "OAuth2 conformance (claimed profiles)",
 )
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SCAN_CHECKS = ("Gitleaks (blocking)",)
+REQUIRED_CHECKS = CI_CHECKS + SCAN_CHECKS
+VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
 class InvalidRelease(Exception):
     """Raised when release evidence does not satisfy every gate."""
 
 
-@dataclass(frozen=True)
-class Check:
-    name: str
-    conclusion: str
-    head_sha: str
-    html_url: str = ""
-
-
 def normalize_version(value: str) -> str:
-    version = value[1:] if value.startswith("v") else value
-    if not VERSION_RE.match(version):
+    version = value.removeprefix("v")
+    if not VERSION_RE.fullmatch(version):
         raise InvalidRelease(f"invalid version format: {value!r}")
     return version
 
 
 def cargo_version(text: str) -> str:
-    in_package = False
-    for line in text.splitlines():
-        if line.strip() == "[package]":
-            in_package = True
-            continue
-        if in_package and re.match(r"^\[[^\]]+\]", line):
-            break
-        if in_package:
-            match = re.match(r'^version\s*=\s*"([^"]+)"', line)
-            if match:
-                return normalize_version(match.group(1))
-    raise InvalidRelease("no [package].version in Cargo.toml")
+    version = tomllib.loads(text).get("package", {}).get("version")
+    if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+        raise InvalidRelease("invalid [package].version in Cargo.toml")
+    return version
 
 
-def find_check_conclusions(pages: list[dict], sha: str) -> dict[str, Check]:
-    """Return one success Check per required context, on the exact SHA only.
+def workflow_run(payload: dict, path: str, repo: str, sha: str) -> dict:
+    """Expect a single result from a workflow-specific, branch/event/SHA-filtered query."""
+    runs = payload.get("workflow_runs", [])
+    if payload.get("total_count") != 1 or len(runs) != 1:
+        raise InvalidRelease(f"expected one push run for {path} at {sha}")
+    run = runs[0]
+    expected = {
+        "path": f".github/workflows/{path}", "head_sha": sha, "head_branch": "main",
+        "event": "push", "status": "completed", "conclusion": "success",
+    }
+    for field, value in expected.items():
+        if run.get(field) != value:
+            raise InvalidRelease(f"{path}: expected {field}={value}, got {run.get(field)!r}")
+    for field in ("repository", "head_repository"):
+        if (run.get(field) or {}).get("full_name") != repo:
+            raise InvalidRelease(f"{path}: unexpected {field}")
+    for field in ("id", "check_suite_id"):
+        if type(run.get(field)) is not int or run[field] <= 0:
+            raise InvalidRelease(f"{path}: invalid {field}")
+    return run
 
-    ``pages`` are paginated GitHub ``/commits/{sha}/check-runs`` responses. A
-    stale successful check on a later page is not evidence for this SHA.
-    Reject a required context with any non-success conclusion on this SHA,
-    even when a later run also succeeded.
-    """
-    if not SHA_RE.match(sha):
-        raise InvalidRelease(f"invalid SHA: {sha!r}")
-    found: dict[str, Check] = {}
+
+def find_check_conclusions(pages: list[dict], sha: str, repo: str,
+                           ci_runs: dict, supply_chain_runs: dict) -> dict[str, str]:
+    """Bind each required check to both its Actions run and its check suite."""
+    ci = workflow_run(ci_runs, "ci.yml", repo, sha)
+    scan = workflow_run(supply_chain_runs, "supply-chain-scan.yml", repo, sha)
+    if ci["id"] == scan["id"] or ci["check_suite_id"] == scan["check_suite_id"]:
+        raise InvalidRelease("expected distinct workflow runs and suites")
+    found = {}
     for page in pages:
         for item in page.get("check_runs", []):
             name = item.get("name")
             if name not in REQUIRED_CHECKS:
                 continue
-            head_sha = item.get("head_sha", "")
-            if head_sha != sha:
-                raise InvalidRelease(
-                    f"required check {name!r} reported unexpected head_sha {head_sha!r}"
-                )
+            if item.get("head_sha") != sha:
+                raise InvalidRelease(f"required check {name!r} reported unexpected head_sha")
+            run = ci if name in CI_CHECKS else scan
+            prefix = f"https://github.com/{repo}/actions/runs/{run['id']}/job/"
+            if ((item.get("app") or {}).get("id") != 15368
+                    or (item.get("check_suite") or {}).get("id") != run["check_suite_id"]
+                    or not re.fullmatch(re.escape(prefix) + r"[0-9]+", item.get("details_url") or "")):
+                raise InvalidRelease(f"{name!r} is not bound to {run['path']} on {sha}")
             conclusion = item.get("conclusion")
-            if conclusion != "success":
-                raise InvalidRelease(
-                    f"required check {name!r} has conclusion {conclusion!r} on {sha}"
-                )
-            found[name] = Check(
-                name=name,
-                conclusion=conclusion,
-                head_sha=head_sha,
-                html_url=item.get("html_url", ""),
-            )
+            if item.get("status") != "completed" or conclusion != "success":
+                raise InvalidRelease(f"required check {name!r} has conclusion {conclusion!r} on {sha}")
+            found[name] = conclusion
     missing = [name for name in REQUIRED_CHECKS if name not in found]
     if missing:
         raise InvalidRelease(f"missing required check(s): {', '.join(missing)}")
@@ -92,46 +89,43 @@ def find_check_conclusions(pages: list[dict], sha: str) -> dict[str, Check]:
 
 
 def verify_release(
-    *,
-    repo: str,
-    version: str,
-    sha: str | None,
-    cargo: str,
-    changelog: str,
-    tag_refs: tuple[str, ...],
-    release_exists: bool,
-    check_pages: list[dict],
-    ancestor: bool,
+    *, repo: str, version: str, sha: str, cargo: str, changelog: str,
+    tag_mode: str, tag_sha: str, release_state: str, dry_run: bool,
+    ci_runs: dict, supply_chain_runs: dict, check_pages: list[dict], ancestor: bool,
 ) -> dict[str, str]:
-    """Fail unless every D4 gate is satisfied; return workflow outputs."""
     normalized = normalize_version(version)
-    if not SHA_RE.match(sha or ""):
+    if not SHA_RE.fullmatch(sha or ""):
         raise InvalidRelease(f"invalid release SHA: {sha!r}")
-    assert sha is not None
     if not ancestor:
         raise InvalidRelease(f"SHA {sha} is not an ancestor of the default branch")
-
     manifest_version = cargo_version(cargo)
     if manifest_version != normalized:
         raise InvalidRelease(
             f"Cargo.toml version at {sha} is {manifest_version!r}, expected {normalized!r}"
         )
-
     tag = f"v{normalized}"
-    if tag in tag_refs or f"refs/tags/{tag}" in tag_refs:
-        raise InvalidRelease(f"tag {tag} already exists")
-    if release_exists:
-        raise InvalidRelease(f"GitHub release {tag} already exists")
+    if release_state not in ("absent", "exists"):
+        raise InvalidRelease(f"unknown GitHub release state for {tag}")
+    if not dry_run:
+        if tag_mode != "existing" or tag_sha != sha:
+            raise InvalidRelease(f"tag {tag} must already resolve to {sha}")
+        if release_state != "absent":
+            raise InvalidRelease(f"GitHub release {tag} already exists")
 
-    find_check_conclusions(check_pages, sha)
-
-    extract_changelog_section(changelog, normalized)
-
+    find_check_conclusions(check_pages, sha, repo, ci_runs, supply_chain_runs)
+    try:
+        extract_changelog_section(changelog, normalized)
+    except InvalidRelease:
+        if not dry_run:
+            raise
+        extract_changelog_section(changelog, "Unreleased")
     return {
         "sha": sha,
         "sha_short": sha[:7],
         "version": normalized,
         "tag": tag,
+        "dry_run": str(dry_run).lower(),
+        "prerelease": str("-rc." in normalized).lower(),
     }
 
 
@@ -151,7 +145,6 @@ def extract_changelog_section(changelog: str, version: str) -> str:
         (i for i in range(start + 1, len(lines)) if lines[i].startswith("## [")),
         len(lines),
     )
-    section = "\n".join(lines[start:end]).strip()
-    if not section:
+    if not any(line.strip() for line in lines[start + 1:end]):
         raise InvalidRelease(f"CHANGELOG.md section {marker!r} is empty")
-    return section
+    return "\n".join(lines[start:end]).strip()

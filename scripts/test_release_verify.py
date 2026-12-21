@@ -7,6 +7,7 @@ Run with: python3 scripts/test_release_verify.py
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,22 @@ def write(path: Path, text: str) -> Path:
     return path
 
 
+REPO = "ianlintner/rust-oauth2-server"
+CI = ("Security (audit, deny, vet)", "Checks (fmt, clippy, test)",
+      "OAuth2 conformance (claimed profiles)")
+SCAN = "Gitleaks (blocking)"
+
+
+def workflow(sha, scan=False):
+    file = "supply-chain-scan.yml" if scan else "ci.yml"
+    return {"total_count": 1, "workflow_runs": [{
+        "id": 20 if scan else 10, "check_suite_id": 42 if scan else 41,
+        "path": f".github/workflows/{file}", "head_sha": sha, "head_branch": "main",
+        "event": "push", "status": "completed", "conclusion": "success",
+        "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO},
+    }]}
+
+
 def check_runs(*, sha: str, name: str, conclusion: str, page: int = 1) -> dict:
     return {
         "total_count": 1,
@@ -44,6 +61,9 @@ def check_runs(*, sha: str, name: str, conclusion: str, page: int = 1) -> dict:
                 "name": name,
                 "conclusion": conclusion,
                 "head_sha": sha,
+                "app": {"id": 15368}, "status": "completed",
+                "check_suite": {"id": 42 if name == SCAN else 41},
+                "details_url": f"https://github.com/{REPO}/actions/runs/{20 if name == SCAN else 10}/job/{page}",
                 "html_url": f"https://example.test/runs/{name.replace(' ', '-')}-{page}",
             }
         ],
@@ -52,40 +72,45 @@ def check_runs(*, sha: str, name: str, conclusion: str, page: int = 1) -> dict:
 
 def success_pages(sha: str, *, page: int = 1) -> list[dict]:
     return [check_runs(sha=sha, name=name, conclusion="success", page=page)
-            for name in REQUIRED_CHECKS]
+            for name in (*CI, SCAN)]
+
+
+def conclusions(pages, sha):
+    return find_check_conclusions(pages, sha, REPO, workflow(sha), workflow(sha, True))
 
 
 class CheckRunTests(unittest.TestCase):
     def test_finds_success_on_exact_sha(self):
+        self.assertEqual(set(REQUIRED_CHECKS), {*CI, SCAN})
         sha = "a" * 40
-        found = find_check_conclusions(success_pages(sha), sha)
+        found = conclusions(success_pages(sha), sha)
         for name in REQUIRED_CHECKS:
-            self.assertEqual(found[name].conclusion, "success")
+            self.assertEqual(found[name], "success")
 
     def test_missing_required_check_fails_closed(self):
         sha = "a" * 40
         with self.assertRaisesRegex(InvalidRelease, "missing required check"):
-            find_check_conclusions(success_pages(sha)[:1], sha)
+            conclusions(success_pages(sha)[:1], sha)
 
     def test_failure_conclusion_fails_closed(self):
         sha = "a" * 40
         pages = success_pages(sha)
         pages[1] = check_runs(sha=sha, name=REQUIRED_CHECKS[1], conclusion="failure")
         with self.assertRaisesRegex(InvalidRelease, "failure"):
-            find_check_conclusions(pages, sha)
+            conclusions(pages, sha)
 
     def test_success_on_different_sha_fails_closed(self):
         sha = "a" * 40
         other = "b" * 40
         with self.assertRaisesRegex(InvalidRelease, "unexpected head_sha"):
-            find_check_conclusions(success_pages(other), sha)
+            conclusions(success_pages(other), sha)
 
     def test_neutral_conclusion_is_not_success(self):
         sha = "a" * 40
         pages = success_pages(sha)
         pages[0] = check_runs(sha=sha, name=REQUIRED_CHECKS[0], conclusion="neutral")
         with self.assertRaisesRegex(InvalidRelease, "conclusion 'neutral'"):
-            find_check_conclusions(pages, sha)
+            conclusions(pages, sha)
 
 
 class VerifyReleaseTests(unittest.TestCase):
@@ -100,8 +125,9 @@ class VerifyReleaseTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def verify(self, *, version="1.2.0", sha=None, tag_refs=(), release=False,
-               pages=None, ancestor=True, cargo=None, changelog=None):
+    def verify(self, *, version="1.2.0", sha=None, release="absent", dry=False,
+               pages=None, ancestor=True, cargo=None, changelog=None, ci=None, scan=None,
+               tag_sha="a" * 40):
         if changelog is not None:
             write(self.root / "CHANGELOG.md", changelog)
         if cargo is None:
@@ -112,8 +138,9 @@ class VerifyReleaseTests(unittest.TestCase):
             sha=sha,
             cargo=cargo,
             changelog=(self.root / "CHANGELOG.md").read_text(),
-            tag_refs=tag_refs,
-            release_exists=release,
+            tag_mode="existing", tag_sha=tag_sha, release_state=release, dry_run=dry,
+            ci_runs=workflow(self.sha) if ci is None else ci,
+            supply_chain_runs=workflow(self.sha, True) if scan is None else scan,
             check_pages=pages if pages is not None else success_pages(self.sha),
             ancestor=ancestor,
         )
@@ -125,19 +152,83 @@ class VerifyReleaseTests(unittest.TestCase):
             "sha_short": self.sha[:7],
             "version": "1.2.0",
             "tag": "v1.2.0",
+            "dry_run": "false", "prerelease": "false",
         })
 
     def test_version_mismatch_uses_version_at_sha_not_worktree(self):
         with self.assertRaisesRegex(InvalidRelease, "Cargo.toml version"):
             self.verify(sha=self.sha, cargo=CARGO)
 
-    def test_existing_tag_fails(self):
-        with self.assertRaisesRegex(InvalidRelease, "tag v1.2.0 already exists"):
-            self.verify(sha=self.sha, tag_refs=("v1.2.0",))
+    def test_missing_or_moved_tag_fails(self):
+        for tag in ("", "b" * 40):
+            with self.assertRaisesRegex(InvalidRelease, "tag v1.2.0"):
+                self.verify(sha=self.sha, tag_sha=tag)
 
     def test_existing_release_fails(self):
         with self.assertRaisesRegex(InvalidRelease, "GitHub release v1.2.0 already exists"):
-            self.verify(sha=self.sha, release=True)
+            self.verify(sha=self.sha, release="exists")
+
+    def test_rehearsal_requires_checks_but_not_version_cut_or_unused_tag(self):
+        args = dict(sha=self.sha, dry=True, changelog="## [Unreleased]\n- fix", tag_sha="")
+        self.assertEqual(self.verify(**args, release="exists")["dry_run"], "true")
+        with self.assertRaisesRegex(InvalidRelease, "missing required check"):
+            self.verify(**args, pages=success_pages(self.sha)[:-1])
+        with self.assertRaisesRegex(InvalidRelease, "no section"):
+            self.verify(sha=self.sha, changelog=args["changelog"])
+
+    def test_unknown_release_state_never_means_absent(self):
+        for dry in (True, False):
+            with self.assertRaisesRegex(InvalidRelease, "release state"):
+                self.verify(sha=self.sha, dry=dry, release="error")
+
+    def test_wrong_or_ambiguous_workflow_rejected_even_in_rehearsal(self):
+        for scan in (True, False):
+            for key, value in (("event", "pull_request"), ("head_branch", "dev"),
+                               ("head_sha", "b" * 40), ("status", "queued"),
+                               ("path", ".github/workflows/other.yml"), ("conclusion", "failure"),
+                               ("repository", {}), ("head_repository", {}), ("id", None)):
+                payload = workflow(self.sha, scan)
+                payload["workflow_runs"][0][key] = value
+                with self.subTest(scan=scan, key=key), self.assertRaises(InvalidRelease):
+                    self.verify(sha=self.sha, dry=True, **{"scan" if scan else "ci": payload})
+        for count in (0, 2):
+            payload = workflow(self.sha)
+            payload["workflow_runs"] *= count
+            with self.assertRaises(InvalidRelease):
+                self.verify(sha=self.sha, ci=payload)
+
+    def test_named_checks_cannot_come_from_another_run_or_app(self):
+        for i in range(4):
+            for key, value in (("app", {"id": 1}), ("check_suite", {"id": 99}),
+                               ("details_url", f"https://github.com/{REPO}/actions/runs/100/job/1"),
+                               ("status", "queued")):
+                pages = success_pages(self.sha)
+                pages[i]["check_runs"][0][key] = value
+                with self.subTest(i=i, key=key), self.assertRaises(InvalidRelease):
+                    self.verify(sha=self.sha, pages=pages)
+
+    def test_rc_classification(self):
+        version = "1.2.0-rc.2"
+        result = self.verify(sha=self.sha, version=version, cargo=CARGO.replace("1.1.0", version),
+                             changelog=f"## [{version}]\n- fix")
+        self.assertEqual(result["prerelease"], "true")
+        with self.assertRaisesRegex(InvalidRelease, "invalid version"):
+            self.verify(sha=self.sha, version="1.2.0-rc.bad")
+
+    def test_cli_slurped_check_pages_and_both_workflows(self):
+        out = self.root / "outputs"
+        cmd = [sys.executable, str(ROOT / "scripts/release_verify_cli.py"), "--repo", REPO,
+               "--version", "1.2.0", "--sha", self.sha, "--tag-mode", "existing",
+               "--tag-sha", self.sha, "--cargo-file", "Cargo.toml", "--changelog-file", "CHANGELOG.md",
+               "--output", str(out), "--release-state", "absent"]
+        for key, data in (("ci-runs", workflow(self.sha)), ("supply-chain-runs", workflow(self.sha, True)),
+                          ("check-runs", success_pages(self.sha))):
+            cmd.extend(["--" + key, str(write(self.root / key, json.dumps(data)))])
+        proc = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("dry_run=false\n", out.read_text())
+        write(self.root / "supply-chain-runs", "{}")
+        self.assertNotEqual(subprocess.run(cmd + ["--dry-run"], cwd=self.root, capture_output=True).returncode, 0)
 
     def test_missing_changelog_section_fails(self):
         with self.assertRaisesRegex(InvalidRelease, "CHANGELOG.md has no section"):
@@ -173,6 +264,7 @@ class ReleaseNotesTests(unittest.TestCase):
             changelog=text,
             version="1.2.0",
             sha="abcdef0123456789",
+            checksums=f"{'c' * 64}  rust_oauth2_server-amd64\n{'d' * 64}  image-arm64.spdx.json\n",
             run_url="https://github.com/ianlintner/rust-oauth2-server/actions/runs/42",
             artifacts=[
                 ("ghcr.io/ianlintner/oauth2-server:1.2.0", "sha256:" + "a" * 64),
@@ -182,6 +274,9 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn("## [1.2.0] — 2026-12-11", notes)
         self.assertIn("- A fix", notes)
         self.assertIn("## Artifacts", notes)
+        self.assertIn("| File | SHA-256 |", notes)
+        self.assertIn(f"| `image-arm64.spdx.json` | `{'d' * 64}` |", notes)
+        self.assertIn(f"| `rust_oauth2_server-amd64` | `{'c' * 64}` |", notes)
         self.assertIn("| Image | Digest |", notes)
         self.assertIn(f"ghcr.io/ianlintner/oauth2-server:1.2.0@sha256:{'a' * 64}", notes)
         self.assertIn(f"docker.io/ianlintner/oauth2-server:1.2.0@sha256:{'b' * 64}", notes)
@@ -195,73 +290,81 @@ class ReleaseNotesTests(unittest.TestCase):
                 changelog="## [1.2.0]\n\n- fix\n",
                 version="1.2.0",
                 sha="abc",
+                checksums="",
                 run_url="https://example.test/r/1",
                 artifacts=[("ghcr.io/x:1.2.0", "not-a-digest")],
             )
 
 
-class ReleaseTagAssertionTests(unittest.TestCase):
-    """Static checks for the tag-SHA guards in the release job."""
+class ReleaseWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        self.header, body = workflow.split('\njobs:\n')
+        parts = re.split(r'^  ([a-z-]+):\n', body, flags=re.M)
+        self.jobs = dict(zip(parts[1::2], parts[2::2]))
 
-    def _workflow(self):
-        return (ROOT / ".github" / "workflows" / "release.yml").read_text()
+    def test_dispatch_is_read_only(self):
+        self.assertEqual(set(self.jobs), {'verify', 'build-binaries', 'publish-dry-run', 'publish', 'release'})
+        for body in [self.header, *(self.jobs[j] for j in ('verify', 'build-binaries', 'publish-dry-run'))]:
+            self.assertNotRegex(body, r': write|environment:|secrets\.|login-action|push: true|attest-build')
+        dry = self.jobs['publish-dry-run']
+        for item in ("if: needs.verify.outputs.dry_run == 'true'", 'push: false', 'sbom: true',
+                     'linux/amd64,linux/arm64', 'type=oci', 'spdxVersion'):
+            self.assertIn(item, dry)
+        self.assertIn('spdx-json', self.jobs['build-binaries'])
+        self.assertIn('SHA256SUMS.txt', self.jobs['build-binaries'])
 
-    def test_precreate_guard_uses_ls_remote_exit_code(self):
-        workflow = self._workflow()
-        self.assertIn(
-            'git ls-remote --exit-code --tags origin "refs/tags/${TAG}"',
-            workflow,
-        )
-        # The guard must come before the creation step, not after it.
-        guard = workflow.index("Re-check tag availability before create")
-        create = workflow.index("Create release (server-side tag)")
-        assertion = workflow.index("Assert tag and release resolve to verified SHA")
-        self.assertLess(guard, create)
-        self.assertLess(create, assertion)
+    def test_live_jobs_reverify_before_writes(self):
+        gate = self.jobs['verify']
+        for item in ('&verify', 'args=(--dry-run)', '--tag-mode existing', 'git merge-base --is-ancestor',
+                     'ci.yml/runs?', 'supply-chain-scan.yml/runs?', '--supply-chain-runs',
+                     'GITHUB_REPOSITORY_OWNER', 'refs/tags/$TAG', '--release-state "$state"'):
+            self.assertIn(item, gate)
+        for name, operation in [('publish', 'push: true'), ('release', 'gh release create')]:
+            job = self.jobs[name]
+            for item in ("    if: needs.verify.outputs.dry_run != 'true'", "github.event_name == 'push'",
+                         'environment: release', 'id-token: write', 'attestations: write',
+                         'actions/attest-build-provenance@'):
+                self.assertIn(item, job)
+            self.assertLess(job.index('- *verify'), job.index(operation))
+        release = self.jobs['release']
+        for item in ('--prerelease --latest=false', '--verify-tag', './release-assets/*',
+                     '--checksums', 'subject-path: release-assets/*'):
+            self.assertIn(item, release)
+        post = release.split('gh release create')[1]
+        self.assertIn('targetCommitish', post)
+        self.assertIn('git ls-remote --exit-code', post)
 
-    def test_precreate_guard_also_checks_release_view(self):
-        workflow = self._workflow()
-        guard_body = workflow.split("Re-check tag availability before create", 1)[1].split(
-            "Create release (server-side tag)", 1
-        )[0]
-        self.assertIn('gh release view "$TAG"', guard_body)
-        self.assertIn("exit 1", guard_body)
+    def test_only_http_404_counts_as_absent(self):
+        gate = self.jobs['verify']
+        self.assertIn('if headers=', gate)
+        probe = 'if headers=' + gate.split('if headers=')[1].split('\n          fi')[0] + '\nfi'
+        script = 'TAG=v1 GITHUB_REPOSITORY=a/b; gh() { echo "$RESPONSE"; return 1; }\n' + probe + '\necho "$state"'
+        for response in ('HTTP/2.0 404 Not Found', 'HTTP/2.0 403 Forbidden', 'HTTP/1.1 500 Error',
+                         'timeout', 'HTTP/2.0 500 not 404', ''):
+            result = subprocess.check_output(['bash', '-euc', script], env={'RESPONSE': response}, text=True)
+            self.assertEqual(result.strip(), 'absent' if response.startswith('HTTP/2.0 404') else 'error')
 
-    def test_postcreate_asserts_release_target_matches_sha(self):
-        workflow = self._workflow()
-        body = workflow.split("Assert tag and release resolve to verified SHA", 1)[1].split(
-            "Read back tag and release", 1
-        )[0]
-        self.assertIn(
-            'gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish',
-            body,
-        )
-        self.assertIn('"$release_sha" != "$SHA"', body)
+    def test_annotated_and_lightweight_tags(self):
+        gate = self.jobs['verify']
+        self.assertIn('tag_sha=$(git ls-remote', gate)
+        probe = gate[gate.index('tag_sha=$(git ls-remote'):].split('\n          fi')[0]
+        script = 'TAG=v1; git() { echo "$REFS"; }\n' + probe
+        for extra, expected in [('', 'raw'), ('\npeeled refs/tags/v1^{}', 'peeled')]:
+            result = subprocess.check_output(['bash', '-euc', script + '\necho "$tag_sha"'],
+                                             env={'REFS': 'raw refs/tags/v1' + extra}, text=True)
+            self.assertEqual(result.strip(), expected)
 
-    def test_postcreate_asserts_tag_resolves_to_sha(self):
-        workflow = self._workflow()
-        body = workflow.split("Assert tag and release resolve to verified SHA", 1)[1].split(
-            "Read back tag and release", 1
-        )[0]
-        self.assertIn('git ls-remote --tags origin "refs/tags/${TAG}"', body)
-        self.assertIn('"$tag_sha" != "$SHA"', body)
-        # Annotated tags peel to ^{} — the peeled commit, not the tag object,
-        # is the SHA that must match.
-        self.assertIn("ref \"^{}\"", body)
-
-    def test_tag_peel_prefers_annotated_commit(self):
-        # Behavioural check for the parsing rule the workflow relies on: given
-        # an annotated tag's ls-remote output, the peeled commit is selected.
-        sha = "a" * 40
-        tag_object = "b" * 40
-        ls_remote = (
-            f"{tag_object}\trefs/tags/v1.2.0\n"
-            f"{sha}\trefs/tags/v1.2.0^{{}}\n"
-        )
-        lines = [line.split("\t") for line in ls_remote.strip().splitlines()]
-        peeled = [obj for obj, ref in lines if ref == "refs/tags/v1.2.0^{}"]
-        self.assertEqual(peeled, [sha])
-        self.assertNotEqual(peeled[0], tag_object)
+    def test_rc_never_moves_floating_tags(self):
+        job = self.jobs['publish']
+        self.assertIn('image_tags() {', job)
+        func = 'image_tags() {' + job.split('image_tags() {')[1].split('\n          }')[0] + '\n}'
+        for prerelease in ('true', 'false'):
+            tags = subprocess.check_output(['bash', '-euc', func + '\nimage_tags example'], text=True,
+                                           env={'PRERELEASE': prerelease, 'VERSION': '2.0.0',
+                                                'SHORT': 'abcdef0', 'SUFFIX': '-mongo'}).splitlines()
+            self.assertIn('example:2.0.0-mongo', tags)
+            self.assertEqual('example:latest-mongo' in tags, prerelease == 'false')
 
 
 class StaticWorkflowAuditTests(unittest.TestCase):
@@ -286,12 +389,9 @@ class StaticWorkflowAuditTests(unittest.TestCase):
         self.assertIn("release_verify_cli.py", workflow)
         self.assertIn("build_release_notes.py", workflow)
 
-    def test_no_dynamic_checkout_action_in_cached_jobs(self):
-        workflow = self._workflow()
-        for line in workflow.splitlines():
-            if line.strip().startswith("ref: ${{ needs.verify.outputs.sha }}"):
-                self.fail(f"dynamic checkout ref must be a shell step: {line}")
-        self.assertGreaterEqual(workflow.count("git checkout --detach \"$SHA\""), 3)
+    def test_no_shared_build_cache(self):
+        self.assertNotIn('type=gha', self._workflow())
+        self.assertNotIn('actions/cache', self._workflow())
 
     def test_no_shell_template_interpolation(self):
         workflow = self._workflow()
@@ -299,9 +399,9 @@ class StaticWorkflowAuditTests(unittest.TestCase):
             if "${{" in line and ("echo " in line or "git " in line or "gh " in line):
                 self.fail(f"template expression in shell command: {line}")
 
-    def test_ci_tag_publish_path_untouched(self):
+    def test_ci_tag_publish_path_retired(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-        self.assertIn("  docker-publish:\n", ci)
+        self.assertNotIn("  docker-publish:\n", ci)
 
 
 if __name__ == "__main__":

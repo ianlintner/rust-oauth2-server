@@ -3,11 +3,6 @@ name: CI
 on:
   push:
     branches: [main, develop]
-    tags:
-      - "*.*.*"
-      - "v*.*.*"
-      - "*.*.*-*"
-      - "v*.*.*-*"
   pull_request:
     branches: [main, develop]
   # Release PRs created by GITHUB_TOKEN do not start pull_request workflows.
@@ -27,9 +22,6 @@ env:
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
   OAUTH2_JWT_SECRET: "test-jwt-secret-for-ci-only-do-not-use-in-production-32chars"
-  # Always define this so workflow expressions referencing env.IMAGE_VERSION are valid.
-  # On tag builds, it's overwritten by the "Compute release version" step.
-  IMAGE_VERSION: "0.0.0-dev"
 
 jobs:
   # Detects whether this push/PR touches anything that needs the Rust pipeline.
@@ -44,10 +36,8 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      # Tag pushes and manual dispatch have no diff base for paths-filter, so
-      # force the full build: a release tag must always produce binaries and
-      # images, and a dispatch must be a full PR-equivalent gate run.
-      code: ${{ steps.filter.outputs.code == 'true' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+      # A dispatch must be a full PR-equivalent gate run.
+      code: ${{ steps.filter.outputs.code == 'true' || github.event_name == 'workflow_dispatch' }}
       build_matrix: ${{ steps.build_matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,7 +74,7 @@ jobs:
 
       # Decide which server binaries this run needs. PRs/develop build a single
       # debug amd64 binary for e2e-kind and PR container smoke tests.
-      # Pushes to the default branch and tags build all release variants
+      # Pushes to the default branch build all release variants
       # natively — arm64 on GitHub's free arm runners, no cross/QEMU.
       - name: Compute binary build matrix
         id: build_matrix
@@ -93,9 +83,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_EVENT_NAME}" == "push" ]] && \
-             { [[ "${GITHUB_REF}" == "refs/heads/${DEFAULT_BRANCH}" ]] || \
-               [[ "${GITHUB_REF}" == refs/tags/* ]]; }; then
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/${DEFAULT_BRANCH}" ]]; then
             matrix='[
               {"name":"base-amd64","runner":"ubuntu-latest","arch":"amd64","profile":"release","cargo_args":"","binary_suffix":"","artifact":"rust_oauth2_server-linux-amd64"},
               {"name":"base-arm64","runner":"ubuntu-24.04-arm","arch":"arm64","profile":"release","cargo_args":"","binary_suffix":"","artifact":"rust_oauth2_server-linux-arm64"},
@@ -227,9 +215,7 @@ jobs:
   # Builds each server binary in its own job, in parallel with `checks` — the
   # PR critical path used to be checks → build → e2e; flattening it shaves
   # ~4-5 min off PR wall clock. arm64 variants build natively on GitHub's free
-  # arm runners (no cross/QEMU). Publishing is still gated: only the
-  # tag-gated `docker-publish` job pushes images, and it needs
-  # checks/security/db-tests/e2e-kind, so a red run never ships an image.
+  # arm runners (no cross/QEMU). Only release.yml publishes images.
   build-binaries:
     name: Build binaries (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
@@ -497,8 +483,6 @@ jobs:
   # Docker image build check (NO publication).
   # Runs for pushes to the default branch (including squash merges). It builds
   # the image locally only: read-only token, no registry login, push disabled.
-  # Registry publication happens only in `docker-publish` (tag pushes) and the
-  # owner-gated release.yml flow. See .github/scripts/docker_publish_mode.sh.
   docker:
     name: Docker build (${{ matrix.variant_name }})
     runs-on: ubuntu-latest
@@ -570,194 +554,6 @@ jobs:
           IMAGE: oauth2-server:local${{ matrix.binary_suffix }}
           VARIANT: ${{ matrix.variant_name }}
         run: python3 scripts/container_smoke.py "$IMAGE" --variant "$VARIANT"
-
-  # Docker publish: tag pushes ONLY (never main/develop/PR).
-  docker-publish:
-    name: Docker publish (${{ matrix.variant_name }})
-    runs-on: ubuntu-latest
-    # `checks` must be an explicit dependency: build-binaries/db-tests no
-    # longer run after it, so nothing else keeps a red fmt/clippy/test run
-    # from publishing images.
-    needs: [checks, build-binaries, security, db-tests, e2e-kind]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant_name: base
-            artifact_prefix: rust_oauth2_server
-            binary_suffix: ""
-            tag_suffix: ""
-          - variant_name: mongo
-            artifact_prefix: rust_oauth2_server-mongo
-            binary_suffix: -mongo
-            tag_suffix: -mongo
-          - variant_name: mongo-only
-            artifact_prefix: rust_oauth2_server-mongo-only
-            binary_suffix: -mongo-only
-            tag_suffix: -mongo-only
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Assert publishing is allowed for this ref (tags only)
-        id: mode
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          GIT_REF: ${{ github.ref }}
-        run: |
-          set -euo pipefail
-          out=$(bash .github/scripts/docker_publish_mode.sh "$EVENT_NAME" "$GIT_REF")
-          echo "$out"
-          if [[ "$out" != "publish=true" ]]; then
-            echo "::error::registry publication is restricted to tag pushes"
-            exit 1
-          fi
-
-      - name: Download prebuilt server binary (amd64)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ matrix.artifact_prefix }}-linux-amd64
-          path: target/release
-
-      - name: Download prebuilt server binary (arm64)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ matrix.artifact_prefix }}-linux-arm64
-          path: target/release
-
-      - name: Ensure binaries are executable
-        run: |
-          chmod +x \
-            "target/release/rust_oauth2_server${{ matrix.binary_suffix }}-amd64" \
-            "target/release/rust_oauth2_server${{ matrix.binary_suffix }}-arm64"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-
-      - name: Decide publishing targets
-        id: publish
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -n "${{ secrets.DOCKER_USERNAME }}" && -n "${{ secrets.DOCKER_TOKEN }}" ]]; then
-            echo "dockerhub=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "dockerhub=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Login to GitHub Container Registry (GHCR)
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Login to Docker Hub
-        if: steps.publish.outputs.dockerhub == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_TOKEN }}
-
-      - name: Compute release version (tags only)
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        env:
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          ref_name="$REF_NAME"
-          version="${ref_name#v}"
-
-          # Enforce numeric semver-ish tags for releases (e.g., 0.0.1 or v0.0.1, optionally with -rc.1).
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-].+)?$ ]]; then
-            echo "Tag '$ref_name' is not a valid release version (expected like 0.0.1 or v0.0.1)."
-            exit 1
-          fi
-
-          # Refuse to publish an image whose tag disagrees with the workspace
-          # Cargo.toml. The canonical release flow (release.yml) bumps
-          # Cargo.toml in the same commit it tags, so a mismatch means the
-          # tag was created outside that flow (e.g. manual gh release create)
-          # and would produce an image labeled X.Y.Z whose binary reports a
-          # different CARGO_PKG_VERSION.
-          cargo_version=$(grep -m1 -E '^version[[:space:]]*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
-          if [[ "$cargo_version" != "$version" ]]; then
-            echo "Tag '$ref_name' (-> $version) does not match workspace Cargo.toml version ($cargo_version)." >&2
-            echo "Refusing to publish a versioned image whose binary CARGO_PKG_VERSION would disagree with the image tag." >&2
-            echo "If this is a real release, cut it via the release.yml workflow so Cargo.toml is bumped atomically." >&2
-            exit 1
-          fi
-
-          echo "IMAGE_VERSION=$version" >> "$GITHUB_ENV"
-
-      - name: Extract metadata (GHCR)
-        id: meta_ghcr
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: |
-            ghcr.io/${{ github.repository_owner }}/oauth2-server
-          tags: |
-            type=raw,value=${{ env.IMAGE_VERSION }}${{ matrix.tag_suffix }},enable=${{ startsWith(github.ref, 'refs/tags/') }}
-
-      - name: Extract metadata (Docker Hub)
-        if: steps.publish.outputs.dockerhub == 'true'
-        id: meta_dockerhub
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: |
-            docker.io/${{ secrets.DOCKER_USERNAME }}/oauth2-server
-          tags: |
-            type=raw,value=${{ env.IMAGE_VERSION }}${{ matrix.tag_suffix }},enable=${{ startsWith(github.ref, 'refs/tags/') }}
-
-      - name: Build and push image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          push: true
-          file: Dockerfile.prebuilt
-          platforms: linux/amd64,linux/arm64
-          build-args: |
-            BINARY_SUFFIX=${{ matrix.binary_suffix }}
-          tags: |
-            ${{ steps.meta_ghcr.outputs.tags }}
-            ${{ steps.meta_dockerhub.outputs.tags }}
-          labels: ${{ steps.meta_ghcr.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Validate multi-arch manifest (GHCR)
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${{ env.IMAGE_VERSION }}${{ matrix.tag_suffix }}"
-
-          image="ghcr.io/${{ github.repository_owner }}/oauth2-server:${tag}"
-          bash .github/scripts/validate_multiarch_manifest.sh \
-            "$image" \
-            "/tmp/imagetools-${{ matrix.variant_name }}.txt"
-
-      - name: Validate multi-arch manifest (Docker Hub)
-        if: steps.publish.outputs.dockerhub == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${{ env.IMAGE_VERSION }}${{ matrix.tag_suffix }}"
-
-          image="docker.io/${{ secrets.DOCKER_USERNAME }}/oauth2-server:${tag}"
-          bash .github/scripts/validate_multiarch_manifest.sh \
-            "$image" \
-            "/tmp/imagetools-dockerhub-${{ matrix.variant_name }}.txt"
 
   # Build the Pages artifact in its own job. Deploying in the same job races
   # the artifact listing used by actions/deploy-pages (actions/deploy-pages#451):
