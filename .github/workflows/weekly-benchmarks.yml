@@ -41,7 +41,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: weekly-benchmarks-${{ github.ref }}
@@ -88,6 +87,13 @@ jobs:
           REASONS: ${{ steps.plan.outputs.selection_reasons_markdown }}
           VERSION_BUMPS: ${{ steps.plan.outputs.third_party_version_bumps_markdown }}
           SUMMARY_PROFILE: ${{ inputs.profile || 'light' }}
+          EVENT_NAME: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SINCE_DATE: ${{ steps.plan.outputs.since_date }}
+          RECENT_COMMIT_COUNT: ${{ steps.plan.outputs.recent_commit_count }}
+          SHOULD_RUN: ${{ steps.plan.outputs.should_run }}
+          SKIP_REASON: ${{ steps.plan.outputs.skip_reason }}
+          USES_REPO_BASELINES: ${{ steps.plan.outputs.uses_repo_baselines }}
         shell: bash
         run: |
           set -euo pipefail
@@ -95,19 +101,19 @@ jobs:
           {
             echo "## Weekly benchmark plan"
             echo
-            echo "- Event: \`${{ github.event_name }}\`"
-            echo "- Default branch: \`${{ github.event.repository.default_branch }}\`"
-            echo "- Since: \`${{ steps.plan.outputs.since_date }}\`"
-            echo "- Recent commits: \`${{ steps.plan.outputs.recent_commit_count }}\`"
+            echo "- Event: \`$EVENT_NAME\`"
+            echo "- Default branch: \`$DEFAULT_BRANCH\`"
+            echo "- Since: \`$SINCE_DATE\`"
+            echo "- Recent commits: \`$RECENT_COMMIT_COUNT\`"
 
-            if [[ "${{ steps.plan.outputs.should_run }}" == "true" ]]; then
+            if [[ "$SHOULD_RUN" == "true" ]]; then
               echo "- Benchmarks selected:"
               if [[ -n "$SELECTED_SERVERS" ]]; then
                 printf '%s\n' "$SELECTED_SERVERS"
               fi
             else
               echo "- Status: skipped"
-              echo "- Reason: ${{ steps.plan.outputs.skip_reason }}"
+              echo "- Reason: $SKIP_REASON"
             fi
 
             if [[ -n "$REASONS" ]]; then
@@ -128,7 +134,7 @@ jobs:
               printf '%s\n' "$CHANGED_FILES"
             fi
 
-            if [[ "${{ steps.plan.outputs.uses_repo_baselines }}" == "true" && "$SUMMARY_PROFILE" == "light" ]]; then
+            if [[ "$USES_REPO_BASELINES" == "true" && "$SUMMARY_PROFILE" == "light" ]]; then
               echo
               echo "> [!NOTE]"
               echo "> Unselected servers will reuse the checked-in baseline files under \`benchmarks/results/\` for this run's merged report."
@@ -136,6 +142,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   create-third-party-followup-issue:
+    permissions:
+      issues: write
     name: Create follow-up issue for version bumps
     runs-on: ubuntu-latest
     needs: [plan]
@@ -226,16 +234,19 @@ jobs:
             core.info(`Created issue #${issue.data.number}`);
 
       - name: Job summary
+        env:
+          ISSUE_CREATED: ${{ steps.issue.outputs.created }}
+          ISSUE_NUMBER: ${{ steps.issue.outputs.issue_number }}
         shell: bash
         run: |
           set -euo pipefail
           {
             echo "## Third-party version bump issue"
             echo
-            if [[ "${{ steps.issue.outputs.created }}" == "true" ]]; then
-              echo "- Created issue #${{ steps.issue.outputs.issue_number }} and assigned it to \`copilot\`."
+            if [[ "$ISSUE_CREATED" == "true" ]]; then
+              echo "- Created issue #$ISSUE_NUMBER and assigned it to \`copilot\`."
             else
-              echo "- Reused existing open issue #${{ steps.issue.outputs.issue_number }}."
+              echo "- Reused existing open issue #$ISSUE_NUMBER."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -273,9 +284,9 @@ jobs:
           for server in "${servers[@]}"; do
             server="${server// /}"
             [[ -z "$server" ]] && continue
-            rm -f benchmarks/results/${server}_*_${BENCHMARK_PROFILE}_*.json
-            rm -f benchmarks/results/${server}_stats_pre.json
-            rm -f benchmarks/results/${server}_stats_post.json
+            rm -f benchmarks/results/"${server}"_*_"${BENCHMARK_PROFILE}"_*.json
+            rm -f "benchmarks/results/${server}_stats_pre.json"
+            rm -f "benchmarks/results/${server}_stats_post.json"
           done
           rm -f benchmarks/results/raw.json
 
@@ -350,6 +361,8 @@ jobs:
 
       - name: Job summary
         if: always()
+        env:
+          USES_REPO_BASELINES: ${{ needs.plan.outputs.uses_repo_baselines }}
         shell: bash
         run: |
           set -euo pipefail
@@ -360,9 +373,9 @@ jobs:
             echo "- Profile: \`${BENCHMARK_PROFILE}\`"
             echo "- Scenarios: \`${BENCHMARK_SCENARIOS}\`"
             echo "- Iterations: \`${BENCHMARK_ITERATIONS}\`"
-            echo "- Artifact: \`benchmark-results-${{ github.run_number }}\`"
+            echo "- Artifact: \`benchmark-results-${GITHUB_RUN_NUMBER}\`"
 
-            if [[ "${{ needs.plan.outputs.uses_repo_baselines }}" == "true" && "$BENCHMARK_PROFILE" == "light" ]]; then
+            if [[ "$USES_REPO_BASELINES" == "true" && "$BENCHMARK_PROFILE" == "light" ]]; then
               echo "- Unselected servers reused the checked-in baseline files under \`benchmarks/results/\`."
             fi
 

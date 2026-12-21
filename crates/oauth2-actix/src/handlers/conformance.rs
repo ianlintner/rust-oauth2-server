@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
 use actix_web::{web, HttpResponse};
-use serde_json::{json, Value};
+use serde_json::json;
 
 /// Process-local conformance state (contract §7: resets on restart).
 #[derive(Debug, Default)]
@@ -108,21 +108,26 @@ pub async fn capabilities(controls: web::Data<ConformanceControls>) -> HttpRespo
     HttpResponse::Ok().json(body)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DpopNonceBody {
+    required: bool,
+}
+
 /// `POST /conformance/dpop-nonce` with `{"required": true|false}`.
 pub async fn set_dpop_nonce(
     controls: web::Data<ConformanceControls>,
     body: web::Bytes,
 ) -> HttpResponse {
-    let required = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| v.get("required").and_then(Value::as_bool));
-    match required {
-        Some(required) => {
-            controls.set_dpop_nonce_required(required);
-            HttpResponse::Ok().json(json!({ "required": required }))
-        }
-        None => HttpResponse::BadRequest()
-            .json(json!({ "error": "invalid_request", "error_description": "body must be {\"required\": true|false}" })),
+    let parsed = Some(body)
+        .filter(|b| b.len() <= 1024 && b.trim_ascii_start().starts_with(b"{"))
+        .and_then(|body| serde_json::from_slice::<DpopNonceBody>(&body).ok());
+    if let Some(DpopNonceBody { required }) = parsed {
+        controls.set_dpop_nonce_required(required);
+        HttpResponse::Ok().json(json!({ "required": required }))
+    } else {
+        HttpResponse::BadRequest()
+            .json(json!({ "error": "invalid_request", "error_description": "body must be {\"required\": true|false}" }))
     }
 }
 
@@ -149,6 +154,27 @@ pub async fn set_storage_fault(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[actix_web::test]
+    async fn nonce_requires_one_boolean_field() {
+        let c = web::Data::new(ConformanceControls::default());
+        let valid = r#" {"required":true}"#;
+        let extra = r#"{"required":true,"extra":1}"#;
+        let duplicate = r#"{"required":false,"required":true}"#;
+        let wrong = r#"{"required":"true"}"#;
+        let large = format!("{valid:1025}");
+        for body in [extra, duplicate, wrong, "[true]", "{}", &large] {
+            let resp = set_dpop_nonce(c.clone(), body.to_owned().into()).await;
+            assert_eq!(resp.status(), 400, "{} bytes", body.len());
+            let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+            let expected = json!({"error":"invalid_request","error_description":"body must be {\"required\": true|false}"});
+            assert_eq!(bytes, expected.to_string());
+            assert!(!c.dpop_nonce_required());
+        }
+        let resp = set_dpop_nonce(c.clone(), format!("{valid:1024}").into()).await;
+        assert_eq!(resp.status(), 200);
+        assert!(c.dpop_nonce_required());
+    }
 
     #[test]
     fn toggle_defaults_off_and_flips() {

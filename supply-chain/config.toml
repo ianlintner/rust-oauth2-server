@@ -22,7 +22,7 @@ url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 [imports.zcash]
 url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
 
-[policy."actix-http:3.20.5"]
+[policy."actix-http:3.21.3"]
 audit-as-crates-io = true
 
 [policy."utoipa-swagger-ui:10.0.1"]
@@ -61,8 +61,9 @@ version = "3.19.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.actix-http]]
-version = "3.20.5"
+version = "3.21.3"
 criteria = "safe-to-deploy"
+notes = "Vendor refresh; Ian Lintner owns risk on exact-head approval. See docs/security/actix-http-3.21.3-vendor-note.md for the AI-assisted delta review and scalar base64 patch."
 
 [[exemptions.actix-macros]]
 version = "0.2.4"
@@ -1635,8 +1636,9 @@ version = "4.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rustix]]
-version = "1.1.4"
+version = "1.1.6"
 criteria = "safe-to-run"
+notes = "RUSTSEC-2026-0486 fix; Ian Lintner owns risk on exact-head approval. AI-assisted delta review: docs/security/actix-http-3.21.3-vendor-note.md."
 
 [[exemptions.rustls]]
 version = "0.23.46"

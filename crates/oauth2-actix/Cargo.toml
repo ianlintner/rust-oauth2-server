@@ -4,6 +4,7 @@ version = "0.6.2"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
+repository.workspace = true
 description = "Actix-web HTTP layer for rust-oauth2-server (handlers + actors)"
 
 [dependencies]

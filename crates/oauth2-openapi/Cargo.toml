@@ -4,6 +4,8 @@ version = "0.6.2"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
+description = "OpenAPI specification for the OAuth2 and OpenID Connect server"
+repository.workspace = true
 
 [dependencies]
 oauth2-core = { path = "../oauth2-core", features = ["openapi"] }

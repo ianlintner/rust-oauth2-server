@@ -21,7 +21,10 @@ use utoipa_swagger_ui::SwaggerUi;
 pub mod conformance;
 pub mod conformance_mtls;
 
-/// The known-insecure default seed password shipped with the server.
+/// Public development sentinel, not a production credential (CodeQL #580).
+/// [`validate_seed_password_for_production`] rejects this value before hashing,
+/// whether supplied explicitly or used for a missing `OAUTH2_SEED_PASSWORD`,
+/// unless the operator opts into `OAUTH2_ALLOW_INSECURE_DEFAULTS=1`.
 pub const INSECURE_DEFAULT_SEED_PASSWORD: &str = "changeme";
 
 /// Default `Content-Security-Policy` header applied to every response.
