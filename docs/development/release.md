@@ -6,8 +6,8 @@ the exact commit. This workflow does not publish to crates.io.
 
 ## Prepare a candidate
 
-1. Review the [Unreleased changes](../../CHANGELOG.md), migration impact and
-   [security policy](../../SECURITY.md). Choose `X.Y.Z` or `X.Y.Z-rc.N`.
+1. Review the [Unreleased changes](https://github.com/ianlintner/rust-oauth2-server/blob/main/CHANGELOG.md), migration impact and
+   [security policy](https://github.com/ianlintner/rust-oauth2-server/blob/main/SECURITY.md). Choose `X.Y.Z` or `X.Y.Z-rc.N`.
 2. Run `release-pr.yml` from `main` with the version and `dry_run=true`
    (default). Inspect the proposed diff. With `dry_run=false` it refuses an
    existing tag, updates the root `rust_oauth2_server` version, refreshes the
