@@ -431,6 +431,22 @@ class StaticWorkflowAuditTests(unittest.TestCase):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         self.assertNotIn("  docker-publish:\n", ci)
 
+    def test_release_runbook_links_stay_inside_docs(self):
+        runbook = (ROOT / "docs" / "development" / "release.md").read_text()
+        for target in re.findall(r"\]\(([^)]+)\)", runbook):
+            if target.startswith(("http://", "https://", "#", "mailto:")):
+                continue
+            resolved = (ROOT / "docs" / "development" / target.split("#")[0]).resolve()
+            self.assertTrue(
+                resolved.is_relative_to((ROOT / "docs").resolve()),
+                f"relative link escapes docs/: {target}",
+            )
+        self.assertNotIn("../../CHANGELOG.md", runbook)
+        self.assertNotIn("../../SECURITY.md", runbook)
+        base = "https://github.com/ianlintner/rust-oauth2-server/blob/main/"
+        self.assertIn(f"[Unreleased changes]({base}CHANGELOG.md)", runbook)
+        self.assertIn(f"[security policy]({base}SECURITY.md)", runbook)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
