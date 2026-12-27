@@ -17,6 +17,17 @@ use oauth2_observability::Metrics;
 use oauth2_ports::DynStorage;
 use oauth2_ratelimit::RateLimiter;
 
+/// The `sid` of this login session. A session from before `sid` existed, or
+/// from a social login, gets one the first time an app signs in through it.
+pub(crate) fn ensure_session_id(session: &Session) -> String {
+    if let Ok(Some(sid)) = session.get::<String>("session_id") {
+        return sid;
+    }
+    let sid = uuid::Uuid::new_v4().to_string();
+    let _ = session.insert("session_id", &sid);
+    sid
+}
+
 /// How long a pending `return_to` saved by the authorize endpoint stays valid.
 /// After this window a login no longer replays the stored authorize URL.
 const RETURN_TO_MAX_AGE_SECS: i64 = 600;

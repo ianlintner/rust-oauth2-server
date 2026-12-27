@@ -1424,7 +1424,7 @@ pub async fn authorize(
     // a foreign key to `clients(client_id)`.
     materialize_cimd_client(&client, client_actor.get_ref(), &agent).await?;
 
-    let sid: Option<String> = session.get::<String>("session_id").unwrap_or(None);
+    let sid = Some(crate::handlers::login::ensure_session_id(&session));
     record_session_client(&session, &client.client_id);
     let auth_code = auth_actor
         .send(CreateAuthorizationCode {

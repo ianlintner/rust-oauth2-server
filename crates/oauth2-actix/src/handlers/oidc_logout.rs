@@ -74,7 +74,18 @@ fn verify_id_token_hint(
     validation.set_issuer(&[&oidc.issuer]);
     let data = jsonwebtoken::decode::<serde_json::Value>(id_token_hint, &decoding_key, &validation)
         .map_err(|_| ())?;
-    Ok(data.claims.as_object().cloned().unwrap_or_default())
+    let claims = data.claims.as_object().cloned().unwrap_or_default();
+    // The same key signs other tokens for the same user and client. Access,
+    // logout and transaction tokens say so in `typ`; refresh tokens do not,
+    // but they carry a `scope`, which an ID token never does.
+    let plain_jwt = data
+        .header
+        .typ
+        .is_none_or(|typ| typ.eq_ignore_ascii_case("JWT"));
+    if !plain_jwt || claims.contains_key("scope") {
+        return Err(());
+    }
+    Ok(claims)
 }
 
 /// Extract audiences from a JWT `aud` claim, handling both string and array forms.
@@ -224,12 +235,11 @@ fn build_frontchannel_logout_page(
         if !matches!(uri.scheme(), "http" | "https") {
             continue;
         }
-        // OIDC Front-Channel Logout §3: iss and sid parameters.
-        uri.query_pairs_mut().append_pair("iss", issuer);
-        if client.frontchannel_logout_session_required {
-            if let Some(sid) = sid {
-                uri.query_pairs_mut().append_pair("sid", sid);
-            }
+        // OIDC Front-Channel Logout §2: if `iss` or `sid` is sent, both must be.
+        if let Some(sid) = sid {
+            uri.query_pairs_mut()
+                .append_pair("iss", issuer)
+                .append_pair("sid", sid);
         }
         // `Url` percent-encodes most dangerous characters, but escape the
         // serialized value as an HTML attribute as defence in depth for legacy
@@ -328,13 +338,15 @@ pub async fn logout(
         .get::<Vec<String>>("session_clients")
         .unwrap_or(None)
         .unwrap_or_default();
+    let session_id = session_id.filter(|s| !s.is_empty());
     let sid: Option<String> = session_id
-        .filter(|s| !s.is_empty())
+        .clone()
         .or_else(|| query.sid.clone().filter(|s| !s.is_empty()));
 
     // --- Validate `id_token_hint` first and fail closed: an invalid hint is a
     // 400 before any token revocation, session purge, notification or redirect.
     let mut hint_sub: Option<String> = None;
+    let mut hint_sid: Option<String> = None;
     let mut hint_clients: Option<Vec<oauth2_core::Client>> = None;
     if let Some(ref id_token_hint) = query.id_token_hint {
         let claims = verify_id_token_hint(id_token_hint, &oidc).map_err(|_| invalid_hint())?;
@@ -354,10 +366,14 @@ pub async fn logout(
         if registered.is_empty() {
             return Err(invalid_hint());
         }
-        hint_sub = claims
-            .get("sub")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let text = |name| {
+            claims
+                .get(name)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        hint_sub = text("sub");
+        hint_sid = text("sid");
         hint_clients = Some(registered);
     }
 
@@ -376,10 +392,11 @@ pub async fn logout(
     // at logout without an `/oauth/authorize` in the same cookie session, so
     // `session_clients` arrives empty there. When the validated hint's `sub`
     // matches the authenticated session user, its clients participated too.
-    let hint_is_active_session = matches!(
-        (&hint_sub, &session_user),
-        (Some(sub), Some(user)) if sub == user
-    );
+    // A hint from an older login of the same user has another `sid`: it may
+    // still name the redirect, but it proves nothing about this session.
+    let hint_is_active_session = hint_sub.is_some()
+        && hint_sub == session_user
+        && (hint_sid.is_none() || hint_sid == session_id);
     if hint_is_active_session {
         for client in hint_clients.iter().flatten() {
             if !participating
@@ -477,6 +494,55 @@ mod tests {
         );
         c.frontchannel_logout_uri = uri.to_string();
         c
+    }
+
+    #[test]
+    fn only_an_id_token_counts_as_a_hint() {
+        let oidc = OidcConfig {
+            issuer: "https://issuer.example".to_string(),
+            jwt_secret: "secret".to_string(),
+            id_token_alg: "HS256".to_string(),
+            id_token_kid: None,
+            id_token_private_key_pem: None,
+        };
+        let (iss, user, rp) = (&oidc.issuer, "u".to_string(), "rp".to_string());
+        let id_token = oauth2_core::IdTokenClaims::new(iss, user.clone(), rp.clone(), 60, None);
+        assert!(verify_id_token_hint(&id_token.encode("secret").unwrap(), &oidc).is_ok());
+
+        // The same key signs these too, for the same user and client.
+        let claims = oauth2_core::Claims::new(user, rp, "openid".to_string(), 60, iss);
+        for (kind, token) in [
+            ("access", claims.encode("secret").unwrap()),
+            ("refresh", claims.encode_refresh("secret").unwrap()),
+            (
+                "logout",
+                build_logout_token(iss, "rp", Some("u"), Some("s"), "secret").unwrap(),
+            ),
+        ] {
+            assert!(verify_id_token_hint(&token, &oidc).is_err(), "{kind} token");
+        }
+    }
+
+    #[test]
+    fn a_session_without_a_sid_gets_one_and_keeps_it() {
+        use crate::handlers::login::ensure_session_id;
+        use actix_session::SessionExt;
+        let session = actix_web::test::TestRequest::default()
+            .to_srv_request()
+            .get_session();
+        let sid = ensure_session_id(&session);
+        assert!(!sid.is_empty());
+        assert_eq!(ensure_session_id(&session), sid);
+    }
+
+    #[test]
+    fn frontchannel_sends_iss_and_sid_together_or_not_at_all() {
+        let clients = [client_with_frontchannel("https://rp.example/fc?app=1")];
+        let page = |sid| build_frontchannel_logout_page(&clients, "https://op.example", sid, None);
+        assert!(page(Some("s1")).contains(
+            r#"src="https://rp.example/fc?app=1&amp;iss=https%3A%2F%2Fop.example&amp;sid=s1""#
+        ));
+        assert!(page(None).contains(r#"src="https://rp.example/fc?app=1""#));
     }
 
     #[test]

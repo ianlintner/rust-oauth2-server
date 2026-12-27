@@ -911,11 +911,13 @@ async fn logout_redirects_on_a_hint_and_revokes_only_for_the_session_user() {
     let token = Token::new("at".into(), None, client, user, "openid".into(), 60, None);
     storage.save_token(&token).await.unwrap();
     let back = "post_logout_redirect_uri=https%3A%2F%2Fexample.com%2Flogged-out";
-    let hinted = format!("{back}&id_token_hint={}", hs_hint("bc_client"));
+    let [hinted, older] = [None, Some("older-login")]
+        .map(|sid| format!("{back}&id_token_hint={}", hs_hint("bc_client", sid)));
     for (cookie, query, status, revoked) in [
         (&cookie, "", 200, false),
         (&cookie, back, 400, false),
         (&"none=1".to_string(), hinted.as_str(), 302, false),
+        (&cookie, older.as_str(), 302, false),
         (&cookie, hinted.as_str(), 302, true),
     ] {
         assert_eq!(logout_with!(app, cookie, query).status(), status, "{query}");
@@ -925,9 +927,9 @@ async fn logout_redirects_on_a_hint_and_revokes_only_for_the_session_user() {
 }
 
 /// HS256 ID token for `aud`/`user_123` signed with the test secret.
-fn hs_hint(aud: &str) -> String {
+fn hs_hint(aud: &str, sid: Option<&str>) -> String {
     let now = chrono::Utc::now().timestamp();
-    let claims = serde_json::json!({"iss": "http://localhost", "sub": "user_123", "aud": aud, "exp": now + 60, "iat": now});
+    let claims = serde_json::json!({"iss": "http://localhost", "sub": "user_123", "aud": aud, "sid": sid, "exp": now + 60, "iat": now});
     jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &claims,
