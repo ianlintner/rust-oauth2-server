@@ -26,7 +26,17 @@ jobs:
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Instrumented workspace rebuild (~30 min) plus the full test run. The
+    # completed nights ran 29–38 minutes; 40 minutes cancelled the job
+    # mid-run most nights.
+    timeout-minutes: 60
+    # `id-token: write` lets the upload step mint the GitHub OIDC token Codecov
+    # accepts in place of a static token. Without it Codecov rejects the upload
+    # ("Token required - not valid tokenless upload") and the job still passed
+    # because the upload step is non-fatal.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,8 +57,38 @@ jobs:
       - name: Generate Coverage
         run: cargo tarpaulin --out Xml --output-dir ./coverage --all-features --locked
 
+      # Keep the cobertura report on the run so a rejected upload can be
+      # inspected afterwards (the previous runs left no artifact behind).
+      - name: Upload coverage report artifact
+        if: always() && hashFiles('coverage/cobertura.xml') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-cobertura
+          path: coverage/cobertura.xml
+          retention-days: 30
+          if-no-files-found: warn
+
+      # Codecov rejects a tokenless upload ("Token required - not valid
+      # tokenless upload"). Authenticate with the short-lived GitHub OIDC
+      # token — no stored secret to rotate. `use_oidc: true` makes the action
+      # ignore any `token` input, so do not set both here.
+      # `fail_ci_if_error: true` is the other half of the fix: a rejected
+      # upload must fail the job instead of reporting a false green.
       - name: Upload Coverage to Codecov
+        id: codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: ./coverage/cobertura.xml
-          fail_ci_if_error: false
+          use_oidc: true
+          fail_ci_if_error: true
+
+      - name: Coverage upload summary
+        if: always()
+        run: |
+          {
+            echo "## Nightly coverage"
+            echo
+            echo "- Report: \`coverage/cobertura.xml\` (artifact \`coverage-cobertura\`)"
+            echo "- Codecov upload: ${{ steps.codecov.outcome }}"
+            echo "- Upload auth: GitHub OIDC (\`use_oidc: true\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
