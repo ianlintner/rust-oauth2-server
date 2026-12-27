@@ -392,11 +392,13 @@ pub async fn logout(
     // at logout without an `/oauth/authorize` in the same cookie session, so
     // `session_clients` arrives empty there. When the validated hint's `sub`
     // matches the authenticated session user, its clients participated too.
-    // A hint from an older login of the same user has another `sid`: it may
-    // still name the redirect, but it proves nothing about this session.
+    // A hint from an older login has another `sid`, and one from the device
+    // grant has none: both may still name the redirect, but they prove nothing
+    // about this session.
     let hint_is_active_session = hint_sub.is_some()
         && hint_sub == session_user
-        && (hint_sid.is_none() || hint_sid == session_id);
+        && hint_sid.is_some()
+        && hint_sid == session_id;
     if hint_is_active_session {
         for client in hint_clients.iter().flatten() {
             if !participating

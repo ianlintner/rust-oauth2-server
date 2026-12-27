@@ -657,6 +657,7 @@ async fn wave6_backchannel_logout_posts_valid_token() {
         "iss": "http://localhost",
         "sub": "user_123",
         "aud": "bc_deliver_client",
+        "sid": "sid-user-123",
         "exp": now + 3600,
         "iat": now,
     });
@@ -900,7 +901,8 @@ async fn logout_validates_rs256_hint_and_rejects_tampered_hint() {
 }
 
 /// A verified hint is enough for the redirect, also after the login session is
-/// gone. Tokens are revoked only when it names the logged-in user.
+/// gone. Tokens are revoked only when it names the logged-in user and carries
+/// the `sid` of this very session.
 #[actix_web::test]
 async fn logout_redirects_on_a_hint_and_revokes_only_for_the_session_user() {
     let (ta, ca, aa, storage, secret, metrics, cfg) = setup_context(backchannel_client()).await;
@@ -911,13 +913,14 @@ async fn logout_redirects_on_a_hint_and_revokes_only_for_the_session_user() {
     let token = Token::new("at".into(), None, client, user, "openid".into(), 60, None);
     storage.save_token(&token).await.unwrap();
     let back = "post_logout_redirect_uri=https%3A%2F%2Fexample.com%2Flogged-out";
-    let [hinted, older] = [None, Some("older-login")]
+    let [hinted, older, no_sid] = [Some("sid-user-123"), Some("older-login"), None]
         .map(|sid| format!("{back}&id_token_hint={}", hs_hint("bc_client", sid)));
     for (cookie, query, status, revoked) in [
         (&cookie, "", 200, false),
         (&cookie, back, 400, false),
         (&"none=1".to_string(), hinted.as_str(), 302, false),
         (&cookie, older.as_str(), 302, false),
+        (&cookie, no_sid.as_str(), 302, false),
         (&cookie, hinted.as_str(), 302, true),
     ] {
         assert_eq!(logout_with!(app, cookie, query).status(), status, "{query}");
