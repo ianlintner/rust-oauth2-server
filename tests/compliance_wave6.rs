@@ -849,6 +849,16 @@ async fn wave6_simple_logout_returns_ok() {
     assert_eq!(body["status"], "logged_out");
 }
 
+/// GET `/oauth/logout?{query}` with the session cookie.
+macro_rules! logout_with {
+    ($app:expr, $cookie:expr, $query:expr) => {{
+        let req = test::TestRequest::get()
+            .uri(&format!("/oauth/logout?{}", $query))
+            .insert_header(("Cookie", $cookie.clone()));
+        test::call_service(&$app, req.to_request()).await
+    }};
+}
+
 /// RS256 `id_token_hint` verifies against the configured PEM; a tampered hint
 /// is a fail-closed 400 `invalid_request`.
 #[actix_web::test]
@@ -878,26 +888,12 @@ async fn logout_validates_rs256_hint_and_rejects_tampered_hint() {
     )
     .await;
     let cookie = extract_session_cookie(&login);
-    let call = |h: String| {
-        let (app, c) = (&app, cookie.clone());
-        async move {
-            let uri = format!("/oauth/logout?id_token_hint={h}");
-            test::call_service(
-                app,
-                test::TestRequest::get()
-                    .uri(&uri)
-                    .insert_header(("Cookie", c))
-                    .to_request(),
-            )
-            .await
-        }
-    };
     assert_eq!(
-        call(hint.clone()).await.status(),
+        logout_with!(app, cookie, format!("id_token_hint={hint}")).status(),
         200,
         "valid RS256 hint accepted"
     );
-    let bad = call(format!("{hint}x")).await;
+    let bad = logout_with!(app, cookie, format!("id_token_hint={hint}x"));
     assert_eq!(bad.status(), 400, "tampered hint fails closed");
     let body: Value = test::read_body_json(bad).await;
     assert_eq!(body["error"], "invalid_request");
@@ -916,25 +912,10 @@ async fn logout_hint_needed_when_session_clients_empty() {
     .await;
     let cookie = extract_session_cookie(&login);
     let hint = hs_hint("bc_client");
-    let uri = "/oauth/logout?post_logout_redirect_uri=https%3A%2F%2Fexample.com%2Flogged-out";
-    let one = |q: String| {
-        let (a, c) = (&app, cookie.clone());
-        async move {
-            test::call_service(
-                a,
-                test::TestRequest::get()
-                    .uri(&q)
-                    .insert_header(("Cookie", c))
-                    .to_request(),
-            )
-            .await
-        }
-    };
-    assert_eq!(one(uri.into()).await.status(), 400);
-    assert_eq!(
-        one(format!("{uri}&id_token_hint={hint}")).await.status(),
-        302
-    );
+    let query = "post_logout_redirect_uri=https%3A%2F%2Fexample.com%2Flogged-out";
+    assert_eq!(logout_with!(app, cookie, query).status(), 400);
+    let hinted = logout_with!(app, cookie, format!("{query}&id_token_hint={hint}"));
+    assert_eq!(hinted.status(), 302);
 }
 
 /// HS256 ID token for `aud`/`user_123` signed with the test secret.

@@ -2,7 +2,7 @@
 //! `ianlintner/oauth2-conformance`): spawn the real server binary and drive it
 //! over HTTP, because the production guard and the seed run in `run()`.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1076,4 +1076,90 @@ users:
         401,
         "spoofed client cert headers on plain HTTP must be stripped when mTLS proxy is active"
     );
+}
+
+/// The contract repo's `examples/seed-logout.yaml` (§7.8), issuer on this port.
+fn logout_seed(dir: &tempfile::TempDir, port: u16, backchannel: &str) -> String {
+    let path = dir.path().join("seed-logout.yaml");
+    let seed = format!(
+        "seed_version: 1
+issuer: http://127.0.0.1:{port}
+clients:
+  - client_id: client-logout
+    client_secret: test-only-logout-secret
+    token_endpoint_auth_method: client_secret_basic
+    redirect_uris: [https://client.example/callback]
+    grant_types: [authorization_code]
+    scopes: [openid]
+    post_logout_redirect_uris: [https://client.example/logged-out]
+    backchannel_logout_uri: {backchannel}
+    backchannel_logout_session_required: true
+users:
+  - username: alice
+    password: test-only-password
+    auto_approve_clients: [client-logout]
+"
+    );
+    std::fs::write(&path, seed).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+#[test]
+fn logout_seed_with_an_unsafe_notification_uri_fails_closed() {
+    for (uri, expect) in [
+        ("http://rp.example/backchannel", "must use https"),
+        ("'https://rp.example/backchannel#part'", "has a fragment"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = logout_seed(&dir, free_port(), uri);
+        // The later seed variable wins over the one `refused` sets.
+        refused(&[("OAUTH2_CONFORMANCE_SEED", &seed)], expect);
+    }
+}
+
+#[tokio::test]
+async fn logout_seed_registers_the_redirect_and_the_loopback_receiver() {
+    let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
+    let uri = format!("http://{}/bc-logout", receiver.local_addr().unwrap());
+    let notice = std::thread::spawn(move || {
+        let (mut stream, _) = receiver.accept().unwrap();
+        let (mut text, mut buf) = (String::new(), [0u8; 4096]);
+        while !text.contains("logout_token=") {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "closed early: {text}");
+            text.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        text
+    });
+    let (dir, port) = (tempfile::tempdir().unwrap(), free_port());
+    let seed = logout_seed(&dir, port, &uri);
+    let mut cmd = command(port, &[("OAUTH2_CONFORMANCE_MODE", "1")]);
+    let child = cmd.env("OAUTH2_CONFORMANCE_SEED", &seed).spawn();
+    let mut server = Server(child.unwrap());
+    let base = format!("http://127.0.0.1:{port}");
+    wait_ready(&base, &mut server).await;
+
+    let user = [("username", "alice"), ("password", "test-only-password")];
+    let login = post_form(&http(), &format!("{base}/auth/login"), &user);
+    let mut cookie = cookie_of(&login.send().await.unwrap()).expect("session");
+    let back = "https%3A%2F%2Fclient.example%2F";
+    for (path, status, location) in [
+        (format!("authorize?response_type=code&client_id=client-logout&redirect_uri={back}callback&scope=openid&code_challenge={CHALLENGE}&code_challenge_method=S256"), 302, "https://client.example/callback?"),
+        (format!("logout?post_logout_redirect_uri={back}elsewhere"), 400, ""),
+        (format!("logout?post_logout_redirect_uri={back}logged-out&state=bye"), 302, "https://client.example/logged-out?state=bye"),
+    ] {
+        let get = http().get(format!("{base}/oauth/{path}")).header("cookie", &cookie);
+        let resp = get.send().await.unwrap();
+        assert_eq!(resp.status(), status, "{path}");
+        let to = resp.headers().get("location").map_or("", |v| v.to_str().unwrap());
+        assert!(to.starts_with(location), "{path} -> {to}");
+        cookie = cookie_of(&resp).unwrap_or(cookie);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !notice.is_finished() {
+        assert!(Instant::now() < deadline, "seeded receiver never called");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(notice.join().unwrap().starts_with("POST /bc-logout "));
 }

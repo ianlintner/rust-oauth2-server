@@ -2422,7 +2422,7 @@ impl Storage for SqlxStorage {
                 sqlx::query(
                     r#"
                     INSERT INTO transaction_authorizations (id, transaction_authorization_id, client_id, user_id, resource_uri, txn, authorization_details, reason, reason_uri, act, acr_values, max_age, created_at, expires_at, interval_seconds, approved, denied, used)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(&txn_auth.id)
@@ -2450,7 +2450,7 @@ impl Storage for SqlxStorage {
                 sqlx::query(
                     r#"
                     INSERT INTO transaction_authorizations (id, transaction_authorization_id, client_id, user_id, resource_uri, txn, authorization_details, reason, reason_uri, act, acr_values, max_age, created_at, expires_at, interval_seconds, approved, denied, used)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
                     "#,
                 )
                 .bind(&txn_auth.id)

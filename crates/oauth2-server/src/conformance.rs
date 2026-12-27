@@ -1400,7 +1400,7 @@ users:
     fn seed_v1_skips_unsupported_clients_whole_under_d_seed_3() {
         let with_unsupported = VALID.replace(
             "users:",
-            "  - client_id: client-future\n    token_endpoint_auth_method: client_secret_basic\n    client_secret: s\n    redirect_uris: [https://client.example/cb]\n    backchannel_logout_uri: http://127.0.0.1:8099/bcl\n  - client_id: client-unknown-auth\n    token_endpoint_auth_method: future_auth_method\n    redirect_uris: [https://client.example/cb]\nusers:",
+            "  - client_id: client-future\n    token_endpoint_auth_method: client_secret_basic\n    client_secret: s\n    redirect_uris: [https://client.example/cb]\n    future_logout_uri: http://127.0.0.1:8099/future\n  - client_id: client-unknown-auth\n    token_endpoint_auth_method: future_auth_method\n    redirect_uris: [https://client.example/cb]\nusers:",
         );
         let seed = Seed::parse(&with_unsupported).expect("unsupported clients skipped whole");
         let ids: Vec<_> = seed.clients.iter().map(|c| c.client_id.as_str()).collect();

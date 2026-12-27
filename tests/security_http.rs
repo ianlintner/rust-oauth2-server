@@ -89,20 +89,6 @@ async fn test_set_session(session: Session) -> HttpResponse {
     HttpResponse::Ok().finish()
 }
 
-/// Session with no participating RPs recorded (the conformance runner's
-/// replay cookie arrives this way).
-async fn test_set_session_no_clients(session: Session) -> HttpResponse {
-    session.insert("user_id", "user_123").unwrap();
-    session.insert("authenticated", true).unwrap();
-    session
-        .insert("session_id", "sid-user-123".to_string())
-        .unwrap();
-    session
-        .insert("session_clients", Vec::<String>::new())
-        .unwrap();
-    HttpResponse::Ok().finish()
-}
-
 /// Extract the session cookie value from a Set-Cookie header.
 fn extract_session_cookie(
     resp: &actix_web::dev::ServiceResponse<impl actix_web::body::MessageBody>,

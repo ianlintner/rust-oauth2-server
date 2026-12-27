@@ -466,8 +466,8 @@ mod tests {
         for change in [
             "UPDATE schema_migrations SET checksum='other'",
             "UPDATE schema_migrations SET name='other'",
-            "INSERT INTO schema_migrations SELECT 3, '0003_future', checksum, applied_at FROM schema_migrations",
-            "UPDATE schema_migrations SET version=0",
+            "INSERT INTO schema_migrations SELECT 3, '0003_future', checksum, applied_at FROM schema_migrations WHERE version=1",
+            "UPDATE schema_migrations SET version=0 WHERE version=1",
             "DROP TABLE audit_log",
         ] {
             let pool = database().await;
