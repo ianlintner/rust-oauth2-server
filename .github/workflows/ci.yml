@@ -286,6 +286,13 @@ jobs:
       - name: Verify gated release guards
         run: python3 scripts/test_release_verify.py
 
+      # Nightly coverage delivery: the upload must authenticate to Codecov
+      # (OIDC or token), must fail the job when the upload is rejected, and the
+      # cobertura report must be kept as an artifact. Unconditional like the
+      # guards above so a nightly-coverage.yml-only edit still exercises it.
+      - name: Verify nightly coverage delivery guard
+        run: python3 scripts/test_nightly_coverage_workflow.py
+
       - name: Rust toolchain + cache
         if: needs.changes.outputs.code == 'true'
         uses: ./.github/actions/rust-setup
