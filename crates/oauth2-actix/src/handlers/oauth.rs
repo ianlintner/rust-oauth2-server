@@ -46,15 +46,15 @@ fn record_session_client(session: &Session, client_id: &str) {
     let _ = session.insert("session_clients", clients);
 }
 
-/// Dedupe/move-to-back then FIFO-evict until both caps fit.
+/// Move to the back, then drop the oldest until both caps fit. An id that can never fit is skipped.
 pub fn push_session_client(clients: &mut Vec<String>, client_id: &str) {
+    if session_clients_too_big(&[client_id.to_string()]) {
+        return;
+    }
     clients.retain(|c| c != client_id);
     clients.push(client_id.to_string());
-    while clients.len() > 1 && session_clients_too_big(clients) {
+    while session_clients_too_big(clients) {
         clients.remove(0);
-    }
-    if session_clients_too_big(clients) {
-        clients.clear();
     }
 }
 
@@ -3457,8 +3457,8 @@ mod session_clients_cap_tests {
         for i in 0..40 {
             push_session_client(&mut list, &format!("c{i:03}"));
         }
-        assert_eq!(list.len(), MAX_SESSION_CLIENTS);
-        assert_eq!(list[0], "c008");
+        push_session_client(&mut list, &"x".repeat(MAX_SESSION_CLIENTS_BYTES));
+        assert_eq!((list.len(), &*list[0]), (MAX_SESSION_CLIENTS, "c008"));
         push_session_client(&mut list, "c008");
         assert_eq!(list.last().unwrap(), "c008");
     }

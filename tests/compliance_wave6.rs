@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use oauth2_actix::actors::TokenActorPool;
 use oauth2_actix::handlers::wellknown::OidcConfig;
-use oauth2_core::{Client, User};
+use oauth2_core::{Client, Token, User};
 use oauth2_observability::Metrics;
 use oauth2_ports::DynStorage;
 
@@ -899,23 +899,29 @@ async fn logout_validates_rs256_hint_and_rejects_tampered_hint() {
     assert_eq!(body["error"], "invalid_request");
 }
 
-/// Empty `session_clients`: no hint + redirect is 400; a validated hint
-/// (matching session user) names the client and gives 302.
+/// A verified hint is enough for the redirect, also after the login session is
+/// gone. Tokens are revoked only when it names the logged-in user.
 #[actix_web::test]
-async fn logout_hint_needed_when_session_clients_empty() {
+async fn logout_redirects_on_a_hint_and_revokes_only_for_the_session_user() {
     let (ta, ca, aa, storage, secret, metrics, cfg) = setup_context(backchannel_client()).await;
-    let app = logout_app!(ta, ca, aa, storage, secret, metrics, cfg);
-    let login = test::call_service(
-        &app,
-        test::TestRequest::get().uri("/test/login").to_request(),
-    )
-    .await;
-    let cookie = extract_session_cookie(&login);
-    let hint = hs_hint("bc_client");
-    let query = "post_logout_redirect_uri=https%3A%2F%2Fexample.com%2Flogged-out";
-    assert_eq!(logout_with!(app, cookie, query).status(), 400);
-    let hinted = logout_with!(app, cookie, format!("{query}&id_token_hint={hint}"));
-    assert_eq!(hinted.status(), 302);
+    let app = logout_app!(ta, ca, aa, storage.clone(), secret, metrics, cfg);
+    let login = test::TestRequest::get().uri("/test/login").to_request();
+    let cookie = extract_session_cookie(&test::call_service(&app, login).await);
+    let (client, user) = ("bc_client".to_string(), Some("user_123".to_string()));
+    let token = Token::new("at".into(), None, client, user, "openid".into(), 60, None);
+    storage.save_token(&token).await.unwrap();
+    let back = "post_logout_redirect_uri=https%3A%2F%2Fexample.com%2Flogged-out";
+    let hinted = format!("{back}&id_token_hint={}", hs_hint("bc_client"));
+    for (cookie, query, status, revoked) in [
+        (&cookie, "", 200, false),
+        (&cookie, back, 400, false),
+        (&"none=1".to_string(), hinted.as_str(), 302, false),
+        (&cookie, hinted.as_str(), 302, true),
+    ] {
+        assert_eq!(logout_with!(app, cookie, query).status(), status, "{query}");
+        let saved = storage.get_token_by_access_token("at").await.unwrap();
+        assert_eq!(saved.unwrap().revoked, revoked, "{query}");
+    }
 }
 
 /// HS256 ID token for `aud`/`user_123` signed with the test secret.

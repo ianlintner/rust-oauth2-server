@@ -2500,6 +2500,7 @@ async fn well_known_metadata_advertises_standard_endpoint_auth_fields() {
 
 #[actix_web::test]
 async fn oidc_logout_redirects_to_registered_post_logout_redirect_uri_with_state() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
         .await
         .expect("create storage");
@@ -2513,6 +2514,16 @@ async fn oidc_logout_redirects_to_registered_post_logout_redirect_uri_with_state
         "openid profile".to_string(),
         "logout client".to_string(),
     );
+    let receiver = httpmock::MockServer::start();
+    let names_session_user = receiver.mock(|when, then| {
+        when.path("/bc").is_true(|req| {
+            let body = req.body_string();
+            let claims = URL_SAFE_NO_PAD.decode(body.split('.').nth(1).unwrap());
+            String::from_utf8_lossy(&claims.unwrap()).contains(r#""sub":"user_123""#)
+        });
+        then.status(200);
+    });
+    client.backchannel_logout_uri = receiver.url("/bc");
     // Only `post_logout_redirect_uris` counts; `redirect_uris` is no fallback.
     client.post_logout_redirect_uris =
         serde_json::to_string(&vec!["https://app.example.com/logged-out".to_string()]).unwrap();
@@ -2569,6 +2580,17 @@ async fn oidc_logout_redirects_to_registered_post_logout_redirect_uri_with_state
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     assert_eq!(location, "https://app.example.com/logged-out?state=xyz");
+
+    // Someone else's (expired) hint: the logout still acts on the logged-in user.
+    let claims = serde_json::json!({"iss": "http://localhost", "sub": "someone_else", "aud": "logout_client", "exp": 1});
+    let key = jsonwebtoken::EncodingKey::from_secret(b"test_jwt_secret_at_least_32_chars");
+    let hint = jsonwebtoken::encode(&Default::default(), &claims, &key).unwrap();
+    let req = test::TestRequest::get()
+        .uri(&format!("/oauth/logout?id_token_hint={hint}"))
+        .insert_header(("Cookie", session_cookie.as_str()))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+    names_session_user.assert_calls(2);
 }
 
 #[actix_web::test]

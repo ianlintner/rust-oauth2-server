@@ -77,12 +77,6 @@ fn verify_id_token_hint(
     Ok(data.claims.as_object().cloned().unwrap_or_default())
 }
 
-/// Whether `uri` is a valid post-logout redirect URI shape (`http`/`https`,
-/// no fragment).
-fn valid_post_logout_redirect_shape(candidate: &str) -> bool {
-    validate_post_logout_redirect_uri_shape(candidate).is_ok()
-}
-
 /// Extract audiences from a JWT `aud` claim, handling both string and array forms.
 fn extract_audiences(claims: &serde_json::Value) -> Vec<String> {
     match claims.get("aud") {
@@ -280,42 +274,35 @@ fn build_frontchannel_logout_page(
     )
 }
 
-/// Validate `post_logout_redirect_uri` against the initiating clients'
-/// registered `post_logout_redirect_uris` (exact match; no `redirect_uris`
-/// fallback) and return the redirect target with `state` appended.
+/// Whether `client` registered exactly `uri` for the redirect after logout.
+/// The `redirect_uris` used for login do not count.
+fn registered_post_logout_redirect(client: &oauth2_core::Client, uri: &str) -> bool {
+    client
+        .get_post_logout_redirect_uris()
+        .iter()
+        .any(|registered| registered == uri)
+}
+
+/// Check `uri` against the registrations of `clients` and return the redirect
+/// target with `state` appended.
 fn validate_logout_redirect(
     uri: &str,
     state: Option<&str>,
-    participating: &[oauth2_core::Client],
-    hint_client_ids: Option<&[String]>,
-    initiating_client_ids: &mut Vec<String>,
+    clients: &[oauth2_core::Client],
 ) -> Result<String, OAuth2Error> {
-    if !valid_post_logout_redirect_shape(uri) {
-        return Err(OAuth2Error::invalid_request(
-            "Invalid post_logout_redirect_uri",
-        ));
-    }
-    for client in participating {
-        let candidate = hint_client_ids.is_none_or(|ids| ids.contains(&client.client_id));
-        if candidate
-            && client
-                .get_post_logout_redirect_uris()
-                .iter()
-                .any(|u| u == uri)
-        {
-            initiating_client_ids.push(client.client_id.clone());
-        }
-    }
-    if initiating_client_ids.is_empty() {
+    let mut target = validate_post_logout_redirect_uri_shape(uri)?;
+    if !clients
+        .iter()
+        .any(|c| registered_post_logout_redirect(c, uri))
+    {
         return Err(OAuth2Error::invalid_request(
             "Unregistered post_logout_redirect_uri",
         ));
     }
-    let mut parsed = validate_post_logout_redirect_uri_shape(uri)?;
     if let Some(state) = state {
-        parsed.query_pairs_mut().append_pair("state", state);
+        target.query_pairs_mut().append_pair("state", state);
     }
-    Ok(parsed.to_string())
+    Ok(target.to_string())
 }
 
 /// OIDC RP-Initiated Logout endpoint.
@@ -348,17 +335,20 @@ pub async fn logout(
     // --- Validate `id_token_hint` first and fail closed: an invalid hint is a
     // 400 before any token revocation, session purge, notification or redirect.
     let mut hint_sub: Option<String> = None;
-    let mut hint_client_ids: Option<Vec<String>> = None;
+    let mut hint_clients: Option<Vec<oauth2_core::Client>> = None;
     if let Some(ref id_token_hint) = query.id_token_hint {
         let claims = verify_id_token_hint(id_token_hint, &oidc).map_err(|_| invalid_hint())?;
         let audiences = extract_audiences(&serde_json::Value::Object(claims.clone()));
         if audiences.is_empty() {
             return Err(invalid_hint());
         }
-        let mut registered = Vec::new();
+        let mut registered: Vec<oauth2_core::Client> = Vec::new();
         for aud in &audiences {
-            if storage.get_client(aud).await?.is_some() && !registered.contains(aud) {
-                registered.push(aud.clone());
+            if registered.iter().any(|c| &c.client_id == aud) {
+                continue;
+            }
+            if let Some(client) = storage.get_client(aud).await? {
+                registered.push(client);
             }
         }
         if registered.is_empty() {
@@ -368,7 +358,7 @@ pub async fn logout(
             .get("sub")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        hint_client_ids = Some(registered);
+        hint_clients = Some(registered);
     }
 
     // Fetch the registered participating clients (cookie-session list).
@@ -391,54 +381,56 @@ pub async fn logout(
         (Some(sub), Some(user)) if sub == user
     );
     if hint_is_active_session {
-        for client_id in hint_client_ids.iter().flatten() {
-            if participating.iter().any(|c| &c.client_id == client_id) {
-                continue;
-            }
-            if let Some(client) = storage.get_client(client_id).await? {
-                participating.push(client);
+        for client in hint_clients.iter().flatten() {
+            if !participating
+                .iter()
+                .any(|c| c.client_id == client.client_id)
+            {
+                participating.push(client.clone());
             }
         }
     }
 
-    // --- Validate `post_logout_redirect_uri` before any side effect: exact
-    // match against the initiating clients' registered
-    // `post_logout_redirect_uris` only. No `redirect_uris` fallback.
+    // --- Validate `post_logout_redirect_uri` before any side effect. With a
+    // hint, the hinted clients decide: the signature proves who asks, so this
+    // also works after the login session has expired. Without one, only a
+    // participating client can vouch for the redirect.
     let mut initiating_client_ids: Vec<String> = Vec::new();
-    let redirect_target: Option<String> = match query.post_logout_redirect_uri.as_deref() {
-        Some(uri) => Some(validate_logout_redirect(
+    let mut redirect_target: Option<String> = None;
+    if let Some(uri) = query.post_logout_redirect_uri.as_deref() {
+        let candidates = hint_clients.as_deref().unwrap_or(&participating);
+        redirect_target = Some(validate_logout_redirect(
             uri,
             query.state.as_deref(),
-            &participating,
-            hint_client_ids.as_deref(),
-            &mut initiating_client_ids,
-        )?),
-        None => {
-            initiating_client_ids.extend(hint_client_ids.iter().flatten().cloned());
-            None
-        }
-    };
+            candidates,
+        )?);
+        initiating_client_ids = candidates
+            .iter()
+            .filter(|c| hint_clients.is_some() || registered_post_logout_redirect(c, uri))
+            .map(|c| c.client_id.clone())
+            .collect();
+    }
 
-    // --- Side effects start here: revoke tokens, purge session.
-    let sub = hint_sub.or_else(|| session_user.clone());
-    if let Some(ref s) = sub {
-        let _ = storage.revoke_tokens_by_user_id(s).await;
+    // --- Side effects start here, and they act on the logged-in user only.
+    // Tokens are revoked when a hint proves that the user's own client asks. A
+    // plain link to this endpoint ends the browser session and nothing else.
+    if hint_is_active_session {
+        if let Some(ref user) = session_user {
+            let _ = storage.revoke_tokens_by_user_id(user).await;
+        }
     }
     session.purge();
 
-    let logout_sub = if session_user.is_some() || hint_is_active_session {
-        sub.as_deref()
-    } else {
-        None
-    };
-    send_backchannel_logout_tokens(
-        &participating,
-        &oidc.issuer,
-        logout_sub,
-        sid.as_deref(),
-        &oidc.jwt_secret,
-    )
-    .await;
+    if session_user.is_some() {
+        send_backchannel_logout_tokens(
+            &participating,
+            &oidc.issuer,
+            session_user.as_deref(),
+            sid.as_deref(),
+            &oidc.jwt_secret,
+        )
+        .await;
+    }
 
     // --- Front-channel: participating RPs with a frontchannel_logout_uri.
     // On a redirect the initiating RP is driving the navigation itself, so it
@@ -446,10 +438,7 @@ pub async fn logout(
     let frontchannel_clients: Vec<oauth2_core::Client> = participating
         .iter()
         .filter(|c| !c.frontchannel_logout_uri.is_empty())
-        .filter(|c| {
-            query.post_logout_redirect_uri.is_none()
-                || !initiating_client_ids.contains(&c.client_id)
-        })
+        .filter(|c| !initiating_client_ids.contains(&c.client_id))
         .cloned()
         .collect();
     if !frontchannel_clients.is_empty() {
