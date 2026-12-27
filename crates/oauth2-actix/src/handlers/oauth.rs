@@ -34,6 +34,35 @@ const DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_co
 /// RFC 8693: Token Exchange grant type URI.
 const TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 
+const MAX_SESSION_CLIENTS: usize = 32;
+const MAX_SESSION_CLIENTS_BYTES: usize = 1024;
+
+fn record_session_client(session: &Session, client_id: &str) {
+    let mut clients: Vec<String> = session
+        .get::<Vec<String>>("session_clients")
+        .unwrap_or(None)
+        .unwrap_or_default();
+    push_session_client(&mut clients, client_id);
+    let _ = session.insert("session_clients", clients);
+}
+
+/// Dedupe/move-to-back then FIFO-evict until both caps fit.
+pub fn push_session_client(clients: &mut Vec<String>, client_id: &str) {
+    clients.retain(|c| c != client_id);
+    clients.push(client_id.to_string());
+    while clients.len() > 1 && session_clients_too_big(clients) {
+        clients.remove(0);
+    }
+    if session_clients_too_big(clients) {
+        clients.clear();
+    }
+}
+
+fn session_clients_too_big(list: &[String]) -> bool {
+    list.len() > MAX_SESSION_CLIENTS
+        || serde_json::to_string(list).map_or(true, |j| j.len() > MAX_SESSION_CLIENTS_BYTES)
+}
+
 /// RFC 9449 §7.1: If the `cnf` claim carries a `jkt` (DPoP key thumbprint), the token
 /// response MUST use `token_type: "DPoP"` instead of `"Bearer"`.
 pub(crate) fn apply_dpop_token_type(
@@ -1395,6 +1424,8 @@ pub async fn authorize(
     // a foreign key to `clients(client_id)`.
     materialize_cimd_client(&client, client_actor.get_ref(), &agent).await?;
 
+    let sid: Option<String> = session.get::<String>("session_id").unwrap_or(None);
+    record_session_client(&session, &client.client_id);
     let auth_code = auth_actor
         .send(CreateAuthorizationCode {
             client_id: client.client_id.clone(),
@@ -1408,6 +1439,7 @@ pub async fn authorize(
             authorization_details: eff_authorization_details,
             claims_request: eff_claims,
             requested_actor: requested_actor.map(|c| c.client_id),
+            sid,
             span: tracing::Span::current(),
         })
         .await
@@ -1427,6 +1459,7 @@ pub async fn authorize(
                 None,
             );
             id_claims.nonce = auth_code.nonce.clone();
+            id_claims.sid = auth_code.sid.clone();
             // c_hash: OIDC Core §3.3.2.11 — base64url(left-half(SHA-256(ascii(code)))).
             {
                 use sha2::{Digest, Sha256};
@@ -2804,6 +2837,7 @@ async fn handle_authorization_code_grant(
             Some(&token.access_token),
         );
         id_claims.nonce = auth_code.nonce.clone();
+        id_claims.sid = auth_code.sid.clone();
         // Compute c_hash: left half of SHA-256 of the authorization code, base64url-encoded
         // (OIDC Core §3.3.2.11)
         {
@@ -3411,5 +3445,21 @@ mod client_auth_tests {
         assert!(!client_secret_matches(&stored, ""));
         assert!(!client_secret_matches(&stored, "wrong-secret"));
         assert!(client_secret_matches(&stored, "real-secret"));
+    }
+}
+
+#[cfg(test)]
+mod session_clients_cap_tests {
+    use super::*;
+    #[test]
+    fn session_clients_evicted_fifo_within_caps() {
+        let mut list = Vec::new();
+        for i in 0..40 {
+            push_session_client(&mut list, &format!("c{i:03}"));
+        }
+        assert_eq!(list.len(), MAX_SESSION_CLIENTS);
+        assert_eq!(list[0], "c008");
+        push_session_client(&mut list, "c008");
+        assert_eq!(list.last().unwrap(), "c008");
     }
 }

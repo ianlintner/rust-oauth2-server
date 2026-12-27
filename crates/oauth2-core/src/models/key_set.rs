@@ -78,21 +78,30 @@ impl SigningKey {
     /// `DecodingKey::from_rsa_components` sidesteps that without needing a
     /// second copy of the public key.
     pub fn rsa_public_components(&self) -> Result<(String, String), String> {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine;
-        use rsa::traits::PublicKeyParts;
-
         let pem = std::str::from_utf8(&self.key_material)
             .map_err(|e| format!("RSA key material is not UTF-8 PEM: {e}"))?;
-        // `key_material` is a private PEM (PKCS#1 "BEGIN RSA PRIVATE KEY" or
-        // PKCS#8 "BEGIN PRIVATE KEY"). Try PKCS#1 first, then PKCS#8.
-        let private: rsa::PrivateKey = rsa::pkcs1::DecodeRsaPrivateKey::from_pkcs1_pem(pem)
-            .or_else(|_| rsa::pkcs8::DecodePrivateKey::from_pkcs8_pem(pem))
-            .map_err(|e| format!("failed to parse RSA private PEM: {e}"))?;
-        let n = URL_SAFE_NO_PAD.encode(rsa_component_bytes(private.n().as_ref()));
-        let e = URL_SAFE_NO_PAD.encode(rsa_component_bytes(private.e()));
-        Ok((n, e))
+        rsa_public_components_from_pem(pem)
     }
+}
+
+/// Derive the base64url-encoded RSA public components (`n`, `e`) from a PEM
+/// carrying a private key (PKCS#1 "BEGIN RSA PRIVATE KEY" or PKCS#8 "BEGIN
+/// PRIVATE KEY"), as stored in `OidcConfig::id_token_private_key_pem`.
+///
+/// See [`SigningKey::rsa_public_components`] for why callers verify via
+/// `DecodingKey::from_rsa_components` rather than `DecodingKey::from_rsa_pem`.
+pub fn rsa_public_components_from_pem(pem: &str) -> Result<(String, String), String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use rsa::traits::PublicKeyParts;
+
+    // Try PKCS#1 first, then PKCS#8.
+    let private: rsa::PrivateKey = rsa::pkcs1::DecodeRsaPrivateKey::from_pkcs1_pem(pem)
+        .or_else(|_| rsa::pkcs8::DecodePrivateKey::from_pkcs8_pem(pem))
+        .map_err(|e| format!("failed to parse RSA private PEM: {e}"))?;
+    let n = URL_SAFE_NO_PAD.encode(rsa_component_bytes(private.n().as_ref()));
+    let e = URL_SAFE_NO_PAD.encode(rsa_component_bytes(private.e()));
+    Ok((n, e))
 }
 
 /// Big-endian, minimally-sized encoding of an RSA public component.

@@ -40,25 +40,47 @@ fn validate_post_logout_redirect_uri_shape(uri: &str) -> Result<Url, OAuth2Error
     Ok(parsed)
 }
 
-/// Check whether `candidate` is a registered `post_logout_redirect_uri` for any client.
-/// Also falls back to checking `redirect_uris` for backwards compatibility.
-async fn is_registered_post_logout_redirect(
-    storage: &DynStorage,
-    candidate: &str,
-) -> Result<bool, OAuth2Error> {
-    let clients = storage.list_all_clients().await?;
-    Ok(clients.iter().any(|client| {
-        // Prefer dedicated post_logout_redirect_uris field.
-        let plru = client.get_post_logout_redirect_uris();
-        if plru.iter().any(|uri| uri == candidate) {
-            return true;
+/// Validate `id_token_hint` and return its claims.
+///
+/// The server issues ID tokens as HS256 (signed with `jwt_secret`) or RS256
+/// (signed with the configured private key). The JOSE header picks only which
+/// *configured* key to verify with — never the token's own choice of key —
+/// and `Validation::new(alg)` pins the signature algorithm. Expiry is not
+/// checked: OIDC RP-Initiated Logout 1.0 §2 allows an expired hint.
+fn verify_id_token_hint(
+    id_token_hint: &str,
+    oidc: &OidcConfig,
+) -> Result<serde_json::Map<String, serde_json::Value>, ()> {
+    let header = jsonwebtoken::decode_header(id_token_hint).map_err(|_| ())?;
+    let (decoding_key, alg) = match header.alg {
+        jsonwebtoken::Algorithm::HS256 => (
+            jsonwebtoken::DecodingKey::from_secret(oidc.jwt_secret.as_bytes()),
+            jsonwebtoken::Algorithm::HS256,
+        ),
+        jsonwebtoken::Algorithm::RS256 => {
+            let pem = oidc.id_token_private_key_pem.as_deref().ok_or(())?;
+            let (n, e) = oauth2_core::models::key_set::rsa_public_components_from_pem(pem)
+                .map_err(|_| ())?;
+            (
+                jsonwebtoken::DecodingKey::from_rsa_components(&n, &e).map_err(|_| ())?,
+                jsonwebtoken::Algorithm::RS256,
+            )
         }
-        // Fallback: accept redirect_uris for backwards compatibility.
-        client
-            .get_redirect_uris()
-            .iter()
-            .any(|uri| uri == candidate)
-    }))
+        _ => return Err(()),
+    };
+    let mut validation = jsonwebtoken::Validation::new(alg);
+    validation.validate_aud = false;
+    validation.validate_exp = false;
+    validation.set_issuer(&[&oidc.issuer]);
+    let data = jsonwebtoken::decode::<serde_json::Value>(id_token_hint, &decoding_key, &validation)
+        .map_err(|_| ())?;
+    Ok(data.claims.as_object().cloned().unwrap_or_default())
+}
+
+/// Whether `uri` is a valid post-logout redirect URI shape (`http`/`https`,
+/// no fragment).
+fn valid_post_logout_redirect_shape(candidate: &str) -> bool {
+    validate_post_logout_redirect_uri_shape(candidate).is_ok()
 }
 
 /// Extract audiences from a JWT `aud` claim, handling both string and array forms.
@@ -128,10 +150,10 @@ fn build_logout_token(
         .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))
 }
 
-/// Send back-channel logout tokens to all clients that have
-/// `backchannel_logout_uri` configured.
+/// Send back-channel logout tokens, best-effort, only to the participating
+/// clients that registered a `backchannel_logout_uri`.
 async fn send_backchannel_logout_tokens(
-    storage: &DynStorage,
+    clients: &[oauth2_core::Client],
     issuer: &str,
     sub: Option<&str>,
     sid: Option<&str>,
@@ -141,12 +163,6 @@ async fn send_backchannel_logout_tokens(
     if sub.is_none() && sid.is_none() {
         return;
     }
-
-    let clients = match storage.list_all_clients().await {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
     let http_client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -154,8 +170,7 @@ async fn send_backchannel_logout_tokens(
         Ok(c) => c,
         Err(_) => return,
     };
-
-    for client in &clients {
+    for client in clients {
         if client.backchannel_logout_uri.is_empty() {
             continue;
         }
@@ -174,7 +189,6 @@ async fn send_backchannel_logout_tokens(
             Ok(t) => t,
             Err(_) => continue,
         };
-
         // POST the logout_token as application/x-www-form-urlencoded.
         let _ = http_client
             .post(target.as_str())
@@ -266,134 +280,181 @@ fn build_frontchannel_logout_page(
     )
 }
 
+/// Validate `post_logout_redirect_uri` against the initiating clients'
+/// registered `post_logout_redirect_uris` (exact match; no `redirect_uris`
+/// fallback) and return the redirect target with `state` appended.
+fn validate_logout_redirect(
+    uri: &str,
+    state: Option<&str>,
+    participating: &[oauth2_core::Client],
+    hint_client_ids: Option<&[String]>,
+    initiating_client_ids: &mut Vec<String>,
+) -> Result<String, OAuth2Error> {
+    if !valid_post_logout_redirect_shape(uri) {
+        return Err(OAuth2Error::invalid_request(
+            "Invalid post_logout_redirect_uri",
+        ));
+    }
+    for client in participating {
+        let candidate = hint_client_ids.is_none_or(|ids| ids.contains(&client.client_id));
+        if candidate
+            && client
+                .get_post_logout_redirect_uris()
+                .iter()
+                .any(|u| u == uri)
+        {
+            initiating_client_ids.push(client.client_id.clone());
+        }
+    }
+    if initiating_client_ids.is_empty() {
+        return Err(OAuth2Error::invalid_request(
+            "Unregistered post_logout_redirect_uri",
+        ));
+    }
+    let mut parsed = validate_post_logout_redirect_uri_shape(uri)?;
+    if let Some(state) = state {
+        parsed.query_pairs_mut().append_pair("state", state);
+    }
+    Ok(parsed.to_string())
+}
+
 /// OIDC RP-Initiated Logout endpoint.
 ///
 /// Implements:
-/// - OIDC RP-Initiated Logout 1.0
-/// - OIDC Back-Channel Logout 1.0 (sends logout_token to registered URIs)
-/// - OIDC Front-Channel Logout 1.0 (renders iframes for registered URIs)
+/// - OIDC RP-Initiated Logout 1.0 (fail-closed `id_token_hint` validation;
+///   `post_logout_redirect_uri` only on exact match with a registered URI of
+///   the initiating or participating client)
+/// - OIDC Back-Channel Logout 1.0 (logout_token to participating RPs only)
+/// - OIDC Front-Channel Logout 1.0 (iframes for participating RPs only)
 pub async fn logout(
     query: web::Query<LogoutQuery>,
     session: Session,
     storage: web::Data<DynStorage>,
     oidc: web::Data<OidcConfig>,
 ) -> Result<HttpResponse, OAuth2Error> {
-    let mut sub: Option<String> = None;
-    let sid: Option<String> = query.sid.clone().or_else(|| {
-        // Derive session ID from session if available.
-        session.get::<String>("session_id").unwrap_or(None)
-    });
+    let invalid_hint = || OAuth2Error::invalid_request("Invalid id_token_hint");
 
-    // If id_token_hint is provided, validate and extract claims.
-    //
-    // W2-H3: The server can issue id_tokens as either HS256 (signed with
-    // `jwt_secret`) or RS256 (signed with `id_token_private_key_pem`). The
-    // `alg` in the JOSE header is the authoritative source of truth for
-    // which key material to check against. Never trust the token to pick its
-    // own algorithm — that is the classic `alg` confusion attack. We read the
-    // header only to pick the matching *configured* key, then pin
-    // `Validation::new(alg)` so jsonwebtoken will reject any token whose
-    // signature algorithm does not match.
+    // Read the session BEFORE it is purged below.
+    let session_user: Option<String> = session.get("user_id").unwrap_or(None);
+    let session_id: Option<String> = session.get("session_id").unwrap_or(None);
+    let session_clients: Vec<String> = session
+        .get::<Vec<String>>("session_clients")
+        .unwrap_or(None)
+        .unwrap_or_default();
+    let sid: Option<String> = session_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| query.sid.clone().filter(|s| !s.is_empty()));
+
+    // --- Validate `id_token_hint` first and fail closed: an invalid hint is a
+    // 400 before any token revocation, session purge, notification or redirect.
+    let mut hint_sub: Option<String> = None;
+    let mut hint_client_ids: Option<Vec<String>> = None;
     if let Some(ref id_token_hint) = query.id_token_hint {
-        let token_result = (|| -> Result<jsonwebtoken::TokenData<serde_json::Value>, jsonwebtoken::errors::Error> {
-            let header = jsonwebtoken::decode_header(id_token_hint)?;
-            let (decoding_key, alg) = match header.alg {
-                jsonwebtoken::Algorithm::HS256 => (
-                    jsonwebtoken::DecodingKey::from_secret(oidc.jwt_secret.as_bytes()),
-                    jsonwebtoken::Algorithm::HS256,
-                ),
-                jsonwebtoken::Algorithm::RS256 => {
-                    let pem = oidc.id_token_private_key_pem.as_deref().ok_or_else(|| {
-                        jsonwebtoken::errors::Error::from(
-                            jsonwebtoken::errors::ErrorKind::InvalidAlgorithm,
-                        )
-                    })?;
-                    (
-                        jsonwebtoken::DecodingKey::from_rsa_pem(pem.as_bytes())?,
-                        jsonwebtoken::Algorithm::RS256,
-                    )
-                }
-                // Any other algorithm (including `none`) is rejected.
-                _ => {
-                    return Err(jsonwebtoken::errors::Error::from(
-                        jsonwebtoken::errors::ErrorKind::InvalidAlgorithm,
-                    ));
-                }
-            };
-            let mut validation = jsonwebtoken::Validation::new(alg);
-            validation.validate_aud = false;
-            validation.set_issuer(&[&oidc.issuer]);
-            jsonwebtoken::decode::<serde_json::Value>(id_token_hint, &decoding_key, &validation)
-        })();
-
-        if let Ok(token_data) = token_result {
-            let audiences = extract_audiences(&serde_json::Value::Object(
-                token_data.claims.as_object().cloned().unwrap_or_default(),
-            ));
-
-            if !audiences.is_empty() {
-                let mut has_registered_audience = false;
-                for aud in &audiences {
-                    if storage.get_client(aud).await?.is_some() {
-                        has_registered_audience = true;
-                        break;
-                    }
-                }
-                if !has_registered_audience {
-                    return Err(OAuth2Error::invalid_request(
-                        "id_token_hint audience does not match a registered client",
-                    ));
-                }
+        let claims = verify_id_token_hint(id_token_hint, &oidc).map_err(|_| invalid_hint())?;
+        let audiences = extract_audiences(&serde_json::Value::Object(claims.clone()));
+        if audiences.is_empty() {
+            return Err(invalid_hint());
+        }
+        let mut registered = Vec::new();
+        for aud in &audiences {
+            if storage.get_client(aud).await?.is_some() && !registered.contains(aud) {
+                registered.push(aud.clone());
             }
+        }
+        if registered.is_empty() {
+            return Err(invalid_hint());
+        }
+        hint_sub = claims
+            .get("sub")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        hint_client_ids = Some(registered);
+    }
 
-            if let Some(s) = token_data.claims.get("sub").and_then(|v| v.as_str()) {
-                sub = Some(s.to_string());
-                let _ = storage.revoke_tokens_by_user_id(s).await;
+    // Fetch the registered participating clients (cookie-session list).
+    let mut participating: Vec<oauth2_core::Client> = Vec::new();
+    for client_id in &session_clients {
+        if participating.iter().any(|c| &c.client_id == client_id) {
+            continue;
+        }
+        if let Some(client) = storage.get_client(client_id).await? {
+            participating.push(client);
+        }
+    }
+
+    // The conformance runner caches only the `/login` cookie and replays it
+    // at logout without an `/oauth/authorize` in the same cookie session, so
+    // `session_clients` arrives empty there. When the validated hint's `sub`
+    // matches the authenticated session user, its clients participated too.
+    let hint_is_active_session = matches!(
+        (&hint_sub, &session_user),
+        (Some(sub), Some(user)) if sub == user
+    );
+    if hint_is_active_session {
+        for client_id in hint_client_ids.iter().flatten() {
+            if participating.iter().any(|c| &c.client_id == client_id) {
+                continue;
+            }
+            if let Some(client) = storage.get_client(client_id).await? {
+                participating.push(client);
             }
         }
     }
 
-    // Invalidate local session.
+    // --- Validate `post_logout_redirect_uri` before any side effect: exact
+    // match against the initiating clients' registered
+    // `post_logout_redirect_uris` only. No `redirect_uris` fallback.
+    let mut initiating_client_ids: Vec<String> = Vec::new();
+    let redirect_target: Option<String> = match query.post_logout_redirect_uri.as_deref() {
+        Some(uri) => Some(validate_logout_redirect(
+            uri,
+            query.state.as_deref(),
+            &participating,
+            hint_client_ids.as_deref(),
+            &mut initiating_client_ids,
+        )?),
+        None => {
+            initiating_client_ids.extend(hint_client_ids.iter().flatten().cloned());
+            None
+        }
+    };
+
+    // --- Side effects start here: revoke tokens, purge session.
+    let sub = hint_sub.or_else(|| session_user.clone());
+    if let Some(ref s) = sub {
+        let _ = storage.revoke_tokens_by_user_id(s).await;
+    }
     session.purge();
 
-    // --- Back-channel logout: best-effort delivery to all registered clients ---
+    let logout_sub = if session_user.is_some() || hint_is_active_session {
+        sub.as_deref()
+    } else {
+        None
+    };
     send_backchannel_logout_tokens(
-        storage.get_ref(),
+        &participating,
         &oidc.issuer,
-        sub.as_deref(),
+        logout_sub,
         sid.as_deref(),
         &oidc.jwt_secret,
     )
     .await;
 
-    // --- Front-channel logout: if any client has frontchannel_logout_uri, render iframes ---
-    let clients = storage.list_all_clients().await.unwrap_or_default();
-    let has_frontchannel = clients
+    // --- Front-channel: participating RPs with a frontchannel_logout_uri.
+    // On a redirect the initiating RP is driving the navigation itself, so it
+    // is excluded from the iframes.
+    let frontchannel_clients: Vec<oauth2_core::Client> = participating
         .iter()
-        .any(|c| !c.frontchannel_logout_uri.is_empty());
-
-    if has_frontchannel {
-        // Validate post_logout_redirect_uri the SAME way the standard branch does,
-        // BEFORE rendering it — the previous code skipped this, enabling an open
-        // redirect and reflected XSS. Bake any `state` into the validated URL here.
-        let redirect_target: Option<String> = match query.post_logout_redirect_uri.as_deref() {
-            Some(uri) => {
-                let mut parsed = validate_post_logout_redirect_uri_shape(uri)?;
-                if !is_registered_post_logout_redirect(storage.get_ref(), uri).await? {
-                    return Err(OAuth2Error::invalid_request(
-                        "Unregistered post_logout_redirect_uri",
-                    ));
-                }
-                if let Some(state) = query.state.as_deref() {
-                    parsed.query_pairs_mut().append_pair("state", state);
-                }
-                Some(parsed.to_string())
-            }
-            None => None,
-        };
-
+        .filter(|c| !c.frontchannel_logout_uri.is_empty())
+        .filter(|c| {
+            query.post_logout_redirect_uri.is_none()
+                || !initiating_client_ids.contains(&c.client_id)
+        })
+        .cloned()
+        .collect();
+    if !frontchannel_clients.is_empty() {
         let html = build_frontchannel_logout_page(
-            &clients,
+            &frontchannel_clients,
             &oidc.issuer,
             sid.as_deref(),
             redirect_target.as_deref(),
@@ -403,25 +464,9 @@ pub async fn logout(
             .body(html));
     }
 
-    // --- Standard redirect flow (no front-channel) ---
-    if let Some(post_logout_redirect_uri) = query.post_logout_redirect_uri.as_deref() {
-        let mut parsed = validate_post_logout_redirect_uri_shape(post_logout_redirect_uri)?;
-
-        let is_registered =
-            is_registered_post_logout_redirect(storage.get_ref(), post_logout_redirect_uri).await?;
-
-        if !is_registered {
-            return Err(OAuth2Error::invalid_request(
-                "Unregistered post_logout_redirect_uri",
-            ));
-        }
-
-        if let Some(state) = query.state.as_deref() {
-            parsed.query_pairs_mut().append_pair("state", state);
-        }
-
+    if let Some(location) = redirect_target {
         return Ok(HttpResponse::Found()
-            .append_header(("Location", parsed.to_string()))
+            .append_header(("Location", location))
             .finish());
     }
 

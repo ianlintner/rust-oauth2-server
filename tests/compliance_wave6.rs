@@ -39,6 +39,14 @@ async fn test_set_session(session: Session) -> HttpResponse {
     session
         .insert("auth_time", chrono::Utc::now().timestamp())
         .unwrap();
+    session
+        .insert("session_id", "sid-user-123".to_string())
+        .unwrap();
+    // Empty: the logout endpoint must still find the initiating client via
+    // `id_token_hint` (the conformance runner's cookie arrives this way).
+    session
+        .insert("session_clients", Vec::<String>::new())
+        .unwrap();
     HttpResponse::Ok().finish()
 }
 
@@ -196,6 +204,22 @@ macro_rules! logout_app {
     };
 }
 
+macro_rules! authorize_client {
+    ($app:expr, $client_id:expr) => {{
+        let login = test::call_service(&$app, test::TestRequest::get().uri("/test/login").to_request()).await;
+        let mut cookie = extract_session_cookie(&login);
+        let ch = s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+        let uri = format!("/oauth/authorize?response_type=code&client_id={}&redirect_uri=https%3A%2F%2Fexample.com%2Fcallback&scope=openid&code_challenge={ch}&code_challenge_method=S256", $client_id);
+        let req = test::TestRequest::get().uri(&uri).insert_header(("Cookie", cookie.as_str())).to_request();
+        let resp = test::call_service(&$app, req).await;
+        assert_eq!(resp.status(), 302, "authorize must redirect");
+        let hdr = |n: actix_web::http::header::HeaderName| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+        assert!(hdr(actix_web::http::header::LOCATION).is_some_and(|l| l.contains("code=")));
+        if let Some(sc) = hdr(actix_web::http::header::SET_COOKIE) { cookie = sc.split(';').next().unwrap().to_string(); }
+        cookie
+    }};
+}
+
 // ---------------------------------------------------------------------------
 // Discovery document tests
 // ---------------------------------------------------------------------------
@@ -328,10 +352,8 @@ async fn wave6_logout_renders_frontchannel_iframes() {
         oidc_config
     );
 
-    // Establish session.
-    let login_req = test::TestRequest::get().uri("/test/login").to_request();
-    let login_resp = test::call_service(&app, login_req).await;
-    let cookie = extract_session_cookie(&login_resp);
+    // Establish session and authorize `fc_client` (the participating RP).
+    let cookie = authorize_client!(app, "fc_client");
 
     // Hit logout.
     let req = test::TestRequest::get()
@@ -379,10 +401,8 @@ async fn wave6_logout_accepts_registered_post_logout_redirect_uri() {
         oidc_config
     );
 
-    // Establish session.
-    let login_req = test::TestRequest::get().uri("/test/login").to_request();
-    let login_resp = test::call_service(&app, login_req).await;
-    let cookie = extract_session_cookie(&login_resp);
+    // Establish session and authorize `bc_client` (the participating RP).
+    let cookie = authorize_client!(app, "bc_client");
 
     // Logout with registered post_logout_redirect_uri.
     let req = test::TestRequest::get()
@@ -827,4 +847,104 @@ async fn wave6_simple_logout_returns_ok() {
 
     let body: Value = test::read_body_json(resp).await;
     assert_eq!(body["status"], "logged_out");
+}
+
+/// RS256 `id_token_hint` verifies against the configured PEM; a tampered hint
+/// is a fail-closed 400 `invalid_request`.
+#[actix_web::test]
+async fn logout_validates_rs256_hint_and_rejects_tampered_hint() {
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    let pem = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048)
+        .unwrap()
+        .to_pkcs1_pem(rsa::pkcs8::LineEnding::LF)
+        .unwrap()
+        .to_string();
+    let (ta, ca, aa, storage, secret, metrics, mut cfg) = setup_context(backchannel_client()).await;
+    cfg.id_token_alg = "RS256".into();
+    cfg.id_token_private_key_pem = Some(pem.clone());
+    let app = logout_app!(ta, ca, aa, storage, secret, metrics, cfg);
+    let now = chrono::Utc::now().timestamp();
+    let claims = serde_json::json!({"iss": "http://localhost", "sub": "user_123", "aud": "bc_client", "exp": now + 60, "iat": now});
+    let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+    let hint = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+        &claims,
+        &key,
+    )
+    .unwrap();
+    let login = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/test/login").to_request(),
+    )
+    .await;
+    let cookie = extract_session_cookie(&login);
+    let call = |h: String| {
+        let (app, c) = (&app, cookie.clone());
+        async move {
+            let uri = format!("/oauth/logout?id_token_hint={h}");
+            test::call_service(
+                app,
+                test::TestRequest::get()
+                    .uri(&uri)
+                    .insert_header(("Cookie", c))
+                    .to_request(),
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        call(hint.clone()).await.status(),
+        200,
+        "valid RS256 hint accepted"
+    );
+    let bad = call(format!("{hint}x")).await;
+    assert_eq!(bad.status(), 400, "tampered hint fails closed");
+    let body: Value = test::read_body_json(bad).await;
+    assert_eq!(body["error"], "invalid_request");
+}
+
+/// Empty `session_clients`: no hint + redirect is 400; a validated hint
+/// (matching session user) names the client and gives 302.
+#[actix_web::test]
+async fn logout_hint_needed_when_session_clients_empty() {
+    let (ta, ca, aa, storage, secret, metrics, cfg) = setup_context(backchannel_client()).await;
+    let app = logout_app!(ta, ca, aa, storage, secret, metrics, cfg);
+    let login = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/test/login").to_request(),
+    )
+    .await;
+    let cookie = extract_session_cookie(&login);
+    let hint = hs_hint("bc_client");
+    let uri = "/oauth/logout?post_logout_redirect_uri=https%3A%2F%2Fexample.com%2Flogged-out";
+    let one = |q: String| {
+        let (a, c) = (&app, cookie.clone());
+        async move {
+            test::call_service(
+                a,
+                test::TestRequest::get()
+                    .uri(&q)
+                    .insert_header(("Cookie", c))
+                    .to_request(),
+            )
+            .await
+        }
+    };
+    assert_eq!(one(uri.into()).await.status(), 400);
+    assert_eq!(
+        one(format!("{uri}&id_token_hint={hint}")).await.status(),
+        302
+    );
+}
+
+/// HS256 ID token for `aud`/`user_123` signed with the test secret.
+fn hs_hint(aud: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let claims = serde_json::json!({"iss": "http://localhost", "sub": "user_123", "aud": aud, "exp": now + 60, "iat": now});
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(b"test_jwt_secret"),
+    )
+    .unwrap()
 }

@@ -80,6 +80,26 @@ fn assert_redirect_error(
 async fn test_set_session(session: Session) -> HttpResponse {
     session.insert("user_id", "user_123").unwrap();
     session.insert("authenticated", true).unwrap();
+    session
+        .insert("session_id", "sid-user-123".to_string())
+        .unwrap();
+    session
+        .insert("session_clients", vec!["logout_client".to_string()])
+        .unwrap();
+    HttpResponse::Ok().finish()
+}
+
+/// Session with no participating RPs recorded (the conformance runner's
+/// replay cookie arrives this way).
+async fn test_set_session_no_clients(session: Session) -> HttpResponse {
+    session.insert("user_id", "user_123").unwrap();
+    session.insert("authenticated", true).unwrap();
+    session
+        .insert("session_id", "sid-user-123".to_string())
+        .unwrap();
+    session
+        .insert("session_clients", Vec::<String>::new())
+        .unwrap();
     HttpResponse::Ok().finish()
 }
 
@@ -2499,14 +2519,17 @@ async fn oidc_logout_redirects_to_registered_post_logout_redirect_uri_with_state
         .expect("create storage");
     storage.init().await.expect("init storage");
 
-    let client = Client::new(
+    let mut client = Client::new(
         "logout_client".to_string(),
         "logout_secret".to_string(),
-        vec!["https://app.example.com/logged-out".to_string()],
+        vec!["https://app.example.com/callback".to_string()],
         vec!["authorization_code".to_string()],
         "openid profile".to_string(),
         "logout client".to_string(),
     );
+    // Only `post_logout_redirect_uris` counts; `redirect_uris` is no fallback.
+    client.post_logout_redirect_uris =
+        serde_json::to_string(&vec!["https://app.example.com/logged-out".to_string()]).unwrap();
     storage.save_client(&client).await.expect("save client");
 
     let jwt_secret = "test_jwt_secret_at_least_32_chars".to_string();
@@ -2572,7 +2595,7 @@ async fn oidc_logout_rejects_unregistered_post_logout_redirect_uri() {
     let client = Client::new(
         "logout_client_reject".to_string(),
         "logout_secret_reject".to_string(),
-        vec!["https://app.example.com/logged-out".to_string()],
+        vec!["https://app.example.com/callback".to_string()],
         vec!["authorization_code".to_string()],
         "openid profile".to_string(),
         "logout client reject".to_string(),

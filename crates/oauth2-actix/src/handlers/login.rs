@@ -293,6 +293,15 @@ pub async fn login_submit(
     session
         .insert("auth_time", chrono::Utc::now().timestamp())
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    // OIDC Back-Channel Logout §2.2: one random session id (`sid`) per login,
+    // echoed on ID tokens and logout tokens. `session_clients` tracks the RPs
+    // that obtained an authorization code in this browser session.
+    session
+        .insert("session_id", uuid::Uuid::new_v4().to_string())
+        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    session
+        .insert("session_clients", Vec::<String>::new())
+        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
 
     tracing::info!(user_id = %user.id, username = %user.username, "User authenticated successfully");
 

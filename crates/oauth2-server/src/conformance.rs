@@ -92,6 +92,11 @@ const SUPPORTED_CLIENT_KEYS: &[&str] = &[
     "jwks",
     "tls_client_auth_subject_dn",
     "tls_client_certificate_bound_access_tokens",
+    "post_logout_redirect_uris",
+    "backchannel_logout_uri",
+    "backchannel_logout_session_required",
+    "frontchannel_logout_uri",
+    "frontchannel_logout_session_required",
 ];
 
 const SUPPORTED_TOKEN_AUTH_METHODS: &[&str] = &[
@@ -158,6 +163,19 @@ pub struct SeedClient {
     /// RFC 8705 §3: bind issued access tokens to the client certificate (`cnf.x5t#S256`).
     #[serde(default)]
     pub tls_client_certificate_bound_access_tokens: Option<bool>,
+    /// OIDC RP-Initiated Logout 1.0 §2: registered post-logout redirect URIs.
+    #[serde(default)]
+    pub post_logout_redirect_uris: Option<Vec<String>>,
+    /// OIDC Back-Channel Logout 1.0: registered logout notification URI.
+    #[serde(default)]
+    pub backchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub backchannel_logout_session_required: Option<bool>,
+    /// OIDC Front-Channel Logout 1.0: registered logout iframe URI.
+    #[serde(default)]
+    pub frontchannel_logout_uri: Option<String>,
+    #[serde(default)]
+    pub frontchannel_logout_session_required: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -233,6 +251,37 @@ fn validate_public_jwks(client_id: &str, jwks: &serde_json::Value) -> Result<(),
                 "client {client_id:?}: jwks key carries private key material ({private:?}); the seed is public-only"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validate a seeded logout URI: `http`/`https`, no fragment. Unless
+/// `allow_http` (post-logout redirect URIs), non-loopback hosts must use
+/// `https`; `127.0.0.1` / `localhost` / `::1` may use `http` in conformance
+/// seed loading.
+fn validate_logout_uri(
+    client_id: &str,
+    field: &str,
+    uri: &str,
+    allow_http: bool,
+) -> Result<(), String> {
+    let parsed = url::Url::parse(uri)
+        .map_err(|e| format!("client {client_id:?}: {field} {uri:?} is invalid: {e}"))?;
+    if parsed.fragment().is_some() {
+        return Err(format!(
+            "client {client_id:?}: {field} {uri:?} has a fragment"
+        ));
+    }
+    let loopback = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    );
+    let scheme_ok =
+        parsed.scheme() == "https" || (parsed.scheme() == "http" && (allow_http || loopback));
+    if !scheme_ok {
+        return Err(format!(
+            "client {client_id:?}: {field} {uri:?} must use https (http is allowed only for loopback)"
+        ));
     }
     Ok(())
 }
@@ -690,6 +739,17 @@ impl Seed {
                 ));
             }
         }
+        for uri in client.post_logout_redirect_uris.iter().flatten() {
+            validate_logout_uri(id, "post_logout_redirect_uri", uri, true)?;
+        }
+        for (field, uri) in [
+            ("backchannel_logout_uri", &client.backchannel_logout_uri),
+            ("frontchannel_logout_uri", &client.frontchannel_logout_uri),
+        ] {
+            if let Some(uri) = uri.as_deref() {
+                validate_logout_uri(id, field, uri, false)?;
+            }
+        }
         for scope in client.scopes.iter().flatten() {
             if scope.is_empty() || scope.contains(char::is_whitespace) {
                 return Err(format!("client {id:?}: invalid scope {scope:?}"));
@@ -821,6 +881,20 @@ pub async fn apply(seed: &Seed, storage: &DynStorage) -> Result<Applied, String>
         if let Some(subject_dn) = &seeded.tls_client_auth_subject_dn {
             client.tls_client_certificate_subject_dn = subject_dn.clone();
         }
+        if let Some(uris) = &seeded.post_logout_redirect_uris {
+            client.post_logout_redirect_uris =
+                serde_json::to_string(uris).unwrap_or_else(|_| "[]".to_string());
+        }
+        if let Some(uri) = &seeded.backchannel_logout_uri {
+            client.backchannel_logout_uri = uri.clone();
+        }
+        client.backchannel_logout_session_required =
+            seeded.backchannel_logout_session_required.unwrap_or(false);
+        if let Some(uri) = &seeded.frontchannel_logout_uri {
+            client.frontchannel_logout_uri = uri.clone();
+        }
+        client.frontchannel_logout_session_required =
+            seeded.frontchannel_logout_session_required.unwrap_or(false);
         storage
             .save_client(&client)
             .await
