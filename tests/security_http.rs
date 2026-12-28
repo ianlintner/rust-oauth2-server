@@ -2581,7 +2581,8 @@ async fn oidc_logout_redirects_to_registered_post_logout_redirect_uri_with_state
         .unwrap_or("");
     assert_eq!(location, "https://app.example.com/logged-out?state=xyz");
 
-    // Someone else's (expired) hint: the logout still acts on the logged-in user.
+    // Someone else's hint fails closed as a session proof (no revocation of
+    // user_123's tokens from it), but the logged-in user's session still ends.
     let claims = serde_json::json!({"iss": "http://localhost", "sub": "someone_else", "aud": "logout_client", "exp": 1});
     let key = jsonwebtoken::EncodingKey::from_secret(b"test_jwt_secret_at_least_32_chars");
     let hint = jsonwebtoken::encode(&Default::default(), &claims, &key).unwrap();

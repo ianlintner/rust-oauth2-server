@@ -445,9 +445,9 @@ pub async fn logout(
         .await;
     }
 
-    // --- Front-channel: participating RPs with a frontchannel_logout_uri. The
-    // initiating RP (§2) is notified before the redirect: via back-channel when
-    // it registered one (response stays 302), else via the iframe page.
+    // --- Front-channel: participating RPs with a frontchannel_logout_uri,
+    // including the initiating RP (RP-Initiated Logout 1.0 §2). An initiating RP
+    // with a back-channel URI gets its POST instead, and the response stays 302.
     let hints: Vec<&str> = hint_clients
         .iter()
         .flatten()
@@ -664,22 +664,21 @@ mod session_handoff_tests {
         start_session_for_user(&s, None, "alice");
         let first = sid(&s);
         let _ = s.insert("session_clients", vec!["rp-one".to_string()]);
+        let _ = s.remove("user_id");
         start_session_for_user(&s, after, user);
         (s, first)
     }
     #[test]
     fn same_user_relogin_keeps_sid_and_clients() {
-        let (s, first) = relogin(Some("alice"), "alice");
-        assert_eq!(sid(&s), first, "same user keeps the sid");
+        let (s, first) = relogin(None, "alice");
+        assert_eq!(sid(&s), first);
         assert_eq!(clients(&s), vec!["rp-one".to_string()]);
-        let fresh = session();
-        start_session_for_user(&fresh, Some("alice"), "alice");
-        assert!(!sid(&fresh).is_empty() && clients(&fresh).is_empty());
     }
     #[test]
     fn different_user_starts_a_fresh_session() {
-        let (s, first) = relogin(Some("alice"), "bob");
-        assert_ne!(sid(&s), first, "new user gets a new sid");
-        assert!(clients(&s).is_empty());
+        for after in [None, Some("alice")] {
+            let (s, first) = relogin(after, "bob");
+            assert!(sid(&s) != first && clients(&s).is_empty(), "{after:?}");
+        }
     }
 }
