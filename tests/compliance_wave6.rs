@@ -91,7 +91,7 @@ async fn setup_context(
     let user = User {
         id: "user_123".to_string(),
         username: "user_123".to_string(),
-        password_hash: oauth2_actix::handlers::login::hash_password("pw")
+        password_hash: oauth2_actix::handlers::login::hash_password(test_password())
             .expect("hash test password"),
         email: "user_123@example.test".to_string(),
         enabled: true,
@@ -155,6 +155,12 @@ fn frontchannel_client() -> Client {
     client.post_logout_redirect_uris =
         serde_json::to_string(&vec!["https://example.com/logged-out"]).unwrap();
     client
+}
+
+/// Per-run random password for the `user_123` fixture (never a fixed literal).
+fn test_password() -> &'static str {
+    static PW: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PW.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
 
 /// An authenticated session cookie from `/test/login`.
@@ -861,7 +867,8 @@ macro_rules! login_and_authorize {
     ($app:expr, $client:expr, $force:expr, $cookie:expr) => {{
         let mut r = test::TestRequest::post().uri("/auth/login");
         if let Some(c) = $cookie { r = r.insert_header(("Cookie", c)); }
-        let resp = test::call_service(&$app, r.set_form([("username", "user_123"), ("password", "pw")]).to_request()).await;
+        let pw = test_password();
+        let resp = test::call_service(&$app, r.set_form([("username", "user_123"), ("password", pw)]).to_request()).await;
         assert_eq!(resp.status(), 303);
         let mut cookie = extract_session_cookie(&resp);
         let ch = s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
@@ -873,7 +880,7 @@ macro_rules! login_and_authorize {
             let loc = resp.headers().get("Location").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             if resp.status() == 302 && loc.contains("code=") { ok = true; break; }
             assert_eq!(loc, "/auth/login");
-            let resp = test::call_service(&$app, test::TestRequest::post().uri("/auth/login").insert_header(("Cookie", cookie.as_str())).set_form([("username", "user_123"), ("password", "pw")]).to_request()).await;
+            let resp = test::call_service(&$app, test::TestRequest::post().uri("/auth/login").insert_header(("Cookie", cookie.as_str())).set_form([("username", "user_123"), ("password", test_password())]).to_request()).await;
             assert_eq!(resp.status(), 303);
             cookie = extract_session_cookie(&resp);
         }
