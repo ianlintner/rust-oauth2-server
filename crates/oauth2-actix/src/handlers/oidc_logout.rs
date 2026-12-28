@@ -445,19 +445,28 @@ pub async fn logout(
         .await;
     }
 
-    // --- Front-channel: participating RPs with a frontchannel_logout_uri,
-    // including the initiating RP. RP-Initiated Logout 1.0 §2: "The RP
-    // initiating the logout is to be included in these notifications before
-    // the post-logout redirection" — so on a redirect the iframes carry the
-    // initiating RP too, and the page redirects after them.
-    let frontchannel_clients: Vec<oauth2_core::Client> = participating
+    // --- Front-channel: participating RPs with a frontchannel_logout_uri. The
+    // initiating RP (§2) is notified before the redirect: via back-channel when
+    // it registered one (response stays 302), else via the iframe page.
+    let hints: Vec<&str> = hint_clients
         .iter()
-        .filter(|c| !c.frontchannel_logout_uri.is_empty())
+        .flatten()
+        .map(|h| h.client_id.as_str())
+        .collect();
+    let bc_ok = session_user.is_some() && redirect_target.is_some();
+    let fc_clients: Vec<oauth2_core::Client> = participating
+        .iter()
+        .filter(|c| {
+            !c.frontchannel_logout_uri.is_empty()
+                && !(bc_ok
+                    && hints.contains(&c.client_id.as_str())
+                    && !c.backchannel_logout_uri.is_empty())
+        })
         .cloned()
         .collect();
-    if !frontchannel_clients.is_empty() {
+    if !fc_clients.is_empty() {
         let html = build_frontchannel_logout_page(
-            &frontchannel_clients,
+            &fc_clients,
             &oidc.issuer,
             sid.as_deref(),
             redirect_target.as_deref(),
@@ -650,36 +659,27 @@ mod session_handoff_tests {
     fn clients(s: &Session) -> Vec<String> {
         s.get("session_clients").unwrap().unwrap()
     }
-
+    fn relogin(after: Option<&str>, user: &str) -> (Session, String) {
+        let s = session();
+        start_session_for_user(&s, None, "alice");
+        let first = sid(&s);
+        let _ = s.insert("session_clients", vec!["rp-one".to_string()]);
+        start_session_for_user(&s, after, user);
+        (s, first)
+    }
     #[test]
     fn same_user_relogin_keeps_sid_and_clients() {
-        let s = session();
-        start_session_for_user(&s, None, "alice");
-        let first = sid(&s);
-        s.insert("session_clients", vec!["rp-one".to_string()])
-            .unwrap();
-        start_session_for_user(&s, Some("alice"), "alice");
+        let (s, first) = relogin(Some("alice"), "alice");
         assert_eq!(sid(&s), first, "same user keeps the sid");
         assert_eq!(clients(&s), vec!["rp-one".to_string()]);
+        let fresh = session();
+        start_session_for_user(&fresh, Some("alice"), "alice");
+        assert!(!sid(&fresh).is_empty() && clients(&fresh).is_empty());
     }
-
     #[test]
     fn different_user_starts_a_fresh_session() {
-        let s = session();
-        start_session_for_user(&s, None, "alice");
-        let first = sid(&s);
-        s.insert("session_clients", vec!["rp-one".to_string()])
-            .unwrap();
-        start_session_for_user(&s, Some("alice"), "bob");
-        assert_ne!(sid(&s), first, "another user gets a new sid");
-        assert!(clients(&s).is_empty(), "must not inherit alice's clients");
-    }
-
-    #[test]
-    fn session_without_a_sid_gets_one_on_first_login() {
-        let s = session();
-        start_session_for_user(&s, Some("alice"), "alice");
-        assert!(!sid(&s).is_empty());
+        let (s, first) = relogin(Some("alice"), "bob");
+        assert_ne!(sid(&s), first, "new user gets a new sid");
         assert!(clients(&s).is_empty());
     }
 }

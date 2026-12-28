@@ -898,3 +898,25 @@ async fn logout_redirect_renders_the_initiating_rp_iframe() {
         "redirect: {body}"
     );
 }
+
+/// An initiating RP that also registered a back-channel URI is notified there
+/// before the redirect, so the logout response stays a 302 (contract expects
+/// 302 on the logout response; RP-Initiated Logout §2 notification still holds).
+#[actix_web::test]
+async fn logout_redirect_is_302_when_the_initiating_rp_has_backchannel() {
+    let mut client = frontchannel_client();
+    client.backchannel_logout_uri = "https://example.com/backchannel-logout".to_string();
+    let (ta, ca, aa, storage, secret, metrics, cfg) = setup_context(client).await;
+    let app = logout_app!(ta, ca, aa, storage, secret, metrics, cfg);
+    let cookie = authorize_client!(app, "fc_client");
+    let q = format!(
+        "post_logout_redirect_uri=https%3A%2F%2Fexample.com%2Flogged-out&id_token_hint={}",
+        hs_hint("fc_client", Some("sid-user-123"))
+    );
+    let resp = logout_with!(app, cookie, q);
+    assert_eq!(
+        resp.status(),
+        302,
+        "back-channel notification + 302 redirect"
+    );
+}
