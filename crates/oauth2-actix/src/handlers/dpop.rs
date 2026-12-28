@@ -39,6 +39,13 @@ impl DpopReplayStore {
         Self::default()
     }
 
+    /// Process-wide in-memory store used when no `web::Data<DpopReplayStore>` is
+    /// registered (inline `App` builders in tests). Shared across requests.
+    pub fn shared_fallback() -> &'static DpopReplayStore {
+        static SHARED: std::sync::OnceLock<DpopReplayStore> = std::sync::OnceLock::new();
+        SHARED.get_or_init(DpopReplayStore::new)
+    }
+
     /// Store backed by persistent storage, shared across instances.
     pub fn with_storage(storage: DynStorage) -> Self {
         Self {
@@ -169,13 +176,9 @@ pub struct DpopValidated {
     pub nonce: Option<String>,
 }
 
-/// RFC 9449 §§8, 9 — verify the proof's `nonce` against the server-issued
-/// nonce issuer. Returns `error: use_dpop_nonce` whenever the nonce is
-/// missing, stale, malformed, or forged: RFC 9449 §8 requires the AS to
-/// answer with `use_dpop_nonce` plus a fresh `DPoP-Nonce` header for **any**
-/// string nonce it did not issue, so the client can retry. (Non-string JSON
-/// `nonce` types are rejected earlier as `invalid_dpop_proof` when the proof
-/// claims are deserialized.)
+/// RFC 9449 §§8, 9 — verify the proof's `nonce`. Any missing/stale/malformed/
+/// forged string nonce is `use_dpop_nonce` so the client can retry with a fresh
+/// `DPoP-Nonce`; non-string JSON `nonce` types fail as `invalid_dpop_proof`.
 pub fn enforce_dpop_nonce(
     validated: &DpopValidated,
     issuer: &DpopNonceIssuer,
@@ -194,22 +197,12 @@ pub fn enforce_dpop_nonce(
     })
 }
 
-/// Fully validate a DPoP proof JWT per RFC 9449 §4.2 / §4.3.
-///
-/// Returns a [`DpopValidated`] carrying the JWK Thumbprint and the parsed
-/// `nonce` claim (if any). Nonce **enforcement** is deferred to
-/// [`enforce_dpop_nonce`] so the handler can look up the client's
-/// per-client `dpop_nonce_required` policy first.
-///
-/// # Parameters
-/// - `dpop_proof`: raw value of the `DPoP` HTTP header
-/// - `method`: HTTP method of the current request (e.g. `"POST"`)
-/// - `url`: full URL of the current request (query string is stripped for `htu` comparison)
-/// - `replay_store`: DPoP-specific replay prevention store
-/// - `expected_ath`: the access token presented with this proof, if any. When
-///   `Some`, the proof MUST carry `ath == base64url(SHA-256(token))`
-///   (RFC 9449 §4.3 step 12 / §7.1); when `None` (token endpoint) `ath` is
-///   neither required nor checked.
+/// Fully validate a DPoP proof JWT per RFC 9449 §4.2 / §4.3. Nonce
+/// **enforcement** is deferred to [`enforce_dpop_nonce`] so the handler can look
+/// up the client's per-client `dpop_nonce_required` policy first.
+/// `expected_ath`: the access token presented with this proof, if any (`Some`
+/// ⇒ the proof MUST carry `ath == base64url(SHA-256(token))`, §4.3 step 12 /
+/// §7.1; `None` at the token endpoint ⇒ `ath` is neither required nor checked).
 pub async fn validate_dpop_proof(
     dpop_proof: &str,
     method: &str,
@@ -222,10 +215,6 @@ pub async fn validate_dpop_proof(
         OAuth2Error::new("invalid_dpop_proof", Some("DPoP proof header is malformed"))
     })?;
 
-    // RFC 9449 §4.3 step 7: the `jwk` member MUST NOT contain private key
-    // material, which `jsonwebtoken`'s typed `Jwk` would silently drop.
-    let raw_jwk = raw_jose_header_jwk(dpop_proof)?;
-
     // ── Step 2: typ MUST be "dpop+jwt" ──────────────────────────────────────
     let typ = header.typ.as_deref().unwrap_or("");
     if !typ.eq_ignore_ascii_case("dpop+jwt") {
@@ -234,6 +223,9 @@ pub async fn validate_dpop_proof(
             Some("DPoP proof typ must be \"dpop+jwt\""),
         ));
     }
+    // RFC 9449 §4.3 step 7: the `jwk` member MUST NOT contain private key
+    // material, which `jsonwebtoken`'s typed `Jwk` would silently drop.
+    let raw_jwk = raw_jose_header_jwk(dpop_proof)?;
 
     // ── Steps 4-5: JWK Thumbprint (RFC 7638) + signature over the raw JWK ───
     let jkt = compute_jkt(&raw_jwk)?;

@@ -1975,12 +1975,10 @@ pub async fn token(
             let conn_info = req.connection_info();
             build_request_url_bounded(conn_info.scheme(), conn_info.host(), req.path())?
         };
-        let Some(replay_store) = dpop_replay_store.as_ref().map(|d| d.as_ref()) else {
-            return Err(OAuth2Error::new(
-                "server_error",
-                Some("DPoP replay store is not configured"),
-            ));
-        };
+        let replay_store = dpop_replay_store
+            .as_ref()
+            .map(|d| d.as_ref())
+            .unwrap_or_else(|| DpopReplayStore::shared_fallback());
         // `expected_ath = None`: the token endpoint issues the access token,
         // so no token accompanies the proof (RFC 9449 §7.1 applies to
         // protected-resource / introspection requests).

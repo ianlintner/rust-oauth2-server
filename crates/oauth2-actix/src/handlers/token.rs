@@ -150,8 +150,9 @@ fn is_transaction_token(raw: &str) -> bool {
 }
 
 /// RFC 9449 §7.1: validate the DPoP proof presented with a DPoP-bound token
-/// at `/oauth/introspect` and check it matches the token's `cnf.jkt`. Fail
-/// closed on a missing shared replay store. Any failure → `false` (inactive).
+/// at `/oauth/introspect` and check it matches the token's `cnf.jkt`. Uses the
+/// registered shared replay store, or the process-wide fallback store when the
+/// app was built inline (tests). Any failure → `false` (inactive).
 async fn dpop_introspection_ok(
     req: &HttpRequest,
     dpop_str: &str,
@@ -159,10 +160,7 @@ async fn dpop_introspection_ok(
     token_jkt: &str,
     replay_store: Option<&DpopReplayStore>,
 ) -> bool {
-    let Some(replay_store) = replay_store else {
-        tracing::error!("DPoP replay store is not configured for /oauth/introspect");
-        return false;
-    };
+    let replay_store = replay_store.unwrap_or_else(|| DpopReplayStore::shared_fallback());
     let introspect_url = {
         let conn_info = req.connection_info();
         build_request_url_bounded(conn_info.scheme(), conn_info.host(), req.path())

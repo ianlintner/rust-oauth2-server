@@ -1200,10 +1200,9 @@ async fn userinfo_dpop_ath_and_key_binding() {
     let port = free_port();
     let seed = seed_file(&dir, port);
     let (base, h) = (format!("http://127.0.0.1:{port}"), http());
-    let sp = seed.to_str().unwrap();
     let env = [
         ("OAUTH2_CONFORMANCE_MODE", "1"),
-        ("OAUTH2_CONFORMANCE_SEED", sp),
+        ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
     ];
     let mut s = Server(command(port, &env).spawn().unwrap());
     wait_ready(&base, &mut s).await;

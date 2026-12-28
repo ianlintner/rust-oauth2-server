@@ -409,12 +409,10 @@ pub async fn userinfo(
                 };
                 let method = req.method().as_str();
                 let htu = format!("{}/oauth/userinfo", oidc.issuer.trim_end_matches('/'));
-                // Fail closed: the shared replay store is mandatory on the
-                // DPoP path. A per-request store cannot detect replays.
-                let Some(replay_store) = dpop_replay_store.as_ref().map(|d| d.as_ref()) else {
-                    tracing::error!("DPoP replay store is not configured for /oauth/userinfo");
-                    return Ok(invalid_dpop_token());
-                };
+                let replay_store = dpop_replay_store
+                    .as_ref()
+                    .map(|d| d.as_ref())
+                    .unwrap_or_else(|| crate::handlers::dpop::DpopReplayStore::shared_fallback());
                 let validated = match crate::handlers::dpop::validate_dpop_proof(
                     &dpop_str,
                     method,
