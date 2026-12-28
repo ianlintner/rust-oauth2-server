@@ -80,6 +80,12 @@ fn assert_redirect_error(
 async fn test_set_session(session: Session) -> HttpResponse {
     session.insert("user_id", "user_123").unwrap();
     session.insert("authenticated", true).unwrap();
+    session
+        .insert("session_id", "sid-user-123".to_string())
+        .unwrap();
+    session
+        .insert("session_clients", vec!["logout_client".to_string()])
+        .unwrap();
     HttpResponse::Ok().finish()
 }
 
@@ -2494,19 +2500,33 @@ async fn well_known_metadata_advertises_standard_endpoint_auth_fields() {
 
 #[actix_web::test]
 async fn oidc_logout_redirects_to_registered_post_logout_redirect_uri_with_state() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
         .await
         .expect("create storage");
     storage.init().await.expect("init storage");
 
-    let client = Client::new(
+    let mut client = Client::new(
         "logout_client".to_string(),
         "logout_secret".to_string(),
-        vec!["https://app.example.com/logged-out".to_string()],
+        vec!["https://app.example.com/callback".to_string()],
         vec!["authorization_code".to_string()],
         "openid profile".to_string(),
         "logout client".to_string(),
     );
+    let receiver = httpmock::MockServer::start();
+    let names_session_user = receiver.mock(|when, then| {
+        when.path("/bc").is_true(|req| {
+            let body = req.body_string();
+            let claims = URL_SAFE_NO_PAD.decode(body.split('.').nth(1).unwrap());
+            String::from_utf8_lossy(&claims.unwrap()).contains(r#""sub":"user_123""#)
+        });
+        then.status(200);
+    });
+    client.backchannel_logout_uri = receiver.url("/bc");
+    // Only `post_logout_redirect_uris` counts; `redirect_uris` is no fallback.
+    client.post_logout_redirect_uris =
+        serde_json::to_string(&vec!["https://app.example.com/logged-out".to_string()]).unwrap();
     storage.save_client(&client).await.expect("save client");
 
     let jwt_secret = "test_jwt_secret_at_least_32_chars".to_string();
@@ -2560,6 +2580,18 @@ async fn oidc_logout_redirects_to_registered_post_logout_redirect_uri_with_state
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     assert_eq!(location, "https://app.example.com/logged-out?state=xyz");
+
+    // Someone else's hint fails closed as a session proof (no revocation of
+    // user_123's tokens from it), but the logged-in user's session still ends.
+    let claims = serde_json::json!({"iss": "http://localhost", "sub": "someone_else", "aud": "logout_client", "exp": 1});
+    let key = jsonwebtoken::EncodingKey::from_secret(b"test_jwt_secret_at_least_32_chars");
+    let hint = jsonwebtoken::encode(&Default::default(), &claims, &key).unwrap();
+    let req = test::TestRequest::get()
+        .uri(&format!("/oauth/logout?id_token_hint={hint}"))
+        .insert_header(("Cookie", session_cookie.as_str()))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+    names_session_user.assert_calls(2);
 }
 
 #[actix_web::test]
@@ -2572,7 +2604,7 @@ async fn oidc_logout_rejects_unregistered_post_logout_redirect_uri() {
     let client = Client::new(
         "logout_client_reject".to_string(),
         "logout_secret_reject".to_string(),
-        vec!["https://app.example.com/logged-out".to_string()],
+        vec!["https://app.example.com/callback".to_string()],
         vec!["authorization_code".to_string()],
         "openid profile".to_string(),
         "logout client reject".to_string(),

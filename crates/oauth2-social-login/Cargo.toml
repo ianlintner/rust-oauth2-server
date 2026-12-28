@@ -8,6 +8,7 @@ description = "Social login providers for the OAuth2 and OpenID Connect server"
 repository.workspace = true
 
 [dependencies]
+oauth2-actix = { path = "../oauth2-actix" }
 oauth2-core = { path = "../oauth2-core" }
 oauth2-config = { path = "../oauth2-config" }
 oauth2-ports = { path = "../oauth2-ports" }

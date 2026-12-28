@@ -69,8 +69,9 @@ def smoke_sqlite(image):
         with tempfile.NamedTemporaryFile() as db:
             docker("cp", f"{cid}:{DB}", db.name)
             with closing(sqlite3.connect(db.name)) as conn:
-                rows = conn.execute("SELECT version, name FROM schema_migrations").fetchall()
-                check(rows == [(1, "0001_v2_baseline")], "Missing SQLite baseline")
+                rows = conn.execute("SELECT version, name FROM schema_migrations ORDER BY version").fetchall()
+                check(rows == [(1, "0001_v2_baseline"), (2, "0002_auth_code_sid_and_auth_time")],
+                      f"Unexpected SQLite migrations: {rows}")
     # With HTTPS enforced, the HTTP listener redirects even probes unless a TLS proxy is trusted.
     opts += ("-e", "OAUTH2_SERVER_ENFORCE_HTTPS=true")
     with server(image, *opts) as cid:

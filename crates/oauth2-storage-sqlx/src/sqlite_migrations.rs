@@ -255,17 +255,48 @@ const UPGRADES: &[(&str, &str, &str)] = &[
     ("authorization_codes", "requested_actor", "TEXT"),
 ];
 
+/// SQLite schema version 2: `authorization_codes.sid` (OIDC Back-Channel
+/// Logout sid) and `authorization_codes.auth_time` (OIDC Core `auth_time`).
+/// Mirrors Postgres `V35__add_auth_time_and_sid_to_auth_codes.sql`.
+const V2_VERSION: i64 = 2;
+const V2_NAME: &str = "0002_auth_code_sid_and_auth_time";
+const V2_COLUMNS: &[(&str, &str, &str)] = &[
+    ("authorization_codes", "sid", "TEXT"),
+    ("authorization_codes", "auth_time", "INTEGER"),
+];
+const V2_CANONICAL: &[u8] = b"ALTER TABLE authorization_codes ADD COLUMN sid TEXT; ALTER TABLE authorization_codes ADD COLUMN auth_time INTEGER;";
+
+/// Add one column if `pragma_table_info` does not already list it.
+async fn add_col(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    (t, c, d): (&str, &str, &str),
+) -> Result<(), sqlx::Error> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)")
+            .bind(t)
+            .bind(c)
+            .fetch_one(&mut **tx)
+            .await?;
+    if !exists {
+        sqlx::query(&format!("ALTER TABLE {t} ADD COLUMN {c} {d}"))
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Serialize inspection and migration on one connection; dropping the transaction rolls back.
 pub async fn apply_sqlite_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let checksum = oauth2_core::at_rest::sha256_hex(BASELINE_DDL_CANONICAL);
+    let v2_checksum = oauth2_core::at_rest::sha256_hex(V2_CANONICAL);
     tx.execute(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,
                 name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)",
     )
     .await?;
     let rows = sqlx::query_as::<_, (i64, String, String)>(
-        "SELECT version, name, checksum FROM schema_migrations",
+        "SELECT version, name, checksum FROM schema_migrations ORDER BY version",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -275,13 +306,45 @@ pub async fn apply_sqlite_migrations(pool: &SqlitePool) -> Result<(), sqlx::Erro
     )
     .fetch_all(&mut *tx)
     .await?;
-    if !rows.is_empty() {
-        for (version, name, stored) in rows {
-            if version != 1 || name != NAME || stored != checksum {
+    if rows.is_empty() {
+        for table in tables {
+            if !TABLES.contains(&table.as_str()) {
                 return Err(sqlx::Error::Protocol(format!(
-                    "Unsupported or changed SQLite migration: {version}"
+                    "Unknown unversioned SQLite table: {table}"
                 )));
             }
+        }
+        tx.execute(BASELINE_DDL).await?;
+        for upgrade in UPGRADES {
+            add_col(&mut tx, *upgrade).await?;
+        }
+        sqlx::query("INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (1, ?, ?, ?)")
+        .bind(NAME)
+        .bind(&checksum)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        // Accept only (1, NAME, v1_checksum) alone (v1 awaiting upgrade) or
+        // that row plus (2, V2_NAME, v2_checksum).
+        let v2_applied = rows
+            .iter()
+            .any(|(v, n, c)| *v == V2_VERSION && n == V2_NAME && *c == v2_checksum);
+        let expect: Vec<(i64, &str, &str)> = if v2_applied {
+            vec![(1, NAME, &checksum), (V2_VERSION, V2_NAME, &v2_checksum)]
+        } else {
+            vec![(1, NAME, &checksum)]
+        };
+        let valid = rows.len() == expect.len()
+            && expect
+                .iter()
+                .zip(&rows)
+                .all(|((v, n, c), (rv, rn, rc))| v == rv && n == rn && *c == rc.as_str());
+        if !valid {
+            let version = rows.iter().map(|(v, _, _)| *v).max().unwrap_or_default();
+            return Err(sqlx::Error::Protocol(format!(
+                "Unsupported or changed SQLite migration: {version}"
+            )));
         }
         for table in TABLES {
             if !tables.iter().any(|name| name == table) {
@@ -290,37 +353,21 @@ pub async fn apply_sqlite_migrations(pool: &SqlitePool) -> Result<(), sqlx::Erro
                 )));
             }
         }
-        return tx.commit().await;
-    }
-    for table in tables {
-        if !TABLES.contains(&table.as_str()) {
-            return Err(sqlx::Error::Protocol(format!(
-                "Unknown unversioned SQLite table: {table}"
-            )));
+        if v2_applied {
+            return tx.commit().await;
         }
     }
-    tx.execute(BASELINE_DDL).await?;
-    for &(table, column, definition) in UPGRADES {
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)")
-                .bind(table)
-                .bind(column)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !exists {
-            // Identifiers and definitions come only from the fixed upgrade list.
-            sqlx::query(&format!(
-                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
-            ))
-            .execute(&mut *tx)
-            .await?;
-        }
+    // Fresh DB or an existing v1 DB: apply the v2 columns idempotently and
+    // record v2 in the ledger.
+    for column in V2_COLUMNS {
+        add_col(&mut tx, *column).await?;
     }
     sqlx::query(
-        "INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (1, ?, ?, ?)",
+        "INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
     )
-    .bind(NAME)
-    .bind(checksum)
+    .bind(V2_VERSION)
+    .bind(V2_NAME)
+    .bind(&v2_checksum)
     .bind(chrono::Utc::now().to_rfc3339())
     .execute(&mut *tx)
     .await?;
@@ -362,7 +409,7 @@ mod tests {
         let pool = database().await;
         apply_sqlite_migrations(&pool).await.unwrap();
         let rows = ledger(&pool).await;
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         let (version, name, checksum, applied) = &rows[0];
         assert_eq!(*version, 1);
         assert_eq!(name, "0001_v2_baseline");
@@ -374,6 +421,10 @@ mod tests {
                 .local_minus_utc(),
             0
         );
+        let (v2_version, v2_name, v2_checksum, _) = &rows[1];
+        assert_eq!(*v2_version, 2);
+        assert_eq!(v2_name, "0002_auth_code_sid_and_auth_time");
+        assert_eq!(v2_checksum.len(), 64);
         apply_sqlite_migrations(&pool).await.unwrap();
         assert_eq!(rows, ledger(&pool).await);
     }
@@ -392,7 +443,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(enabled, 1);
-        assert_eq!(ledger(&pool).await.len(), 1);
+        assert_eq!(ledger(&pool).await.len(), 2);
     }
 
     #[tokio::test]
@@ -415,8 +466,8 @@ mod tests {
         for change in [
             "UPDATE schema_migrations SET checksum='other'",
             "UPDATE schema_migrations SET name='other'",
-            "INSERT INTO schema_migrations SELECT 2, name, checksum, applied_at FROM schema_migrations",
-            "UPDATE schema_migrations SET version=0",
+            "INSERT INTO schema_migrations SELECT 3, '0003_future', checksum, applied_at FROM schema_migrations WHERE version=1",
+            "UPDATE schema_migrations SET version=0 WHERE version=1",
             "DROP TABLE audit_log",
         ] {
             let pool = database().await;
@@ -426,5 +477,30 @@ mod tests {
             assert!(apply_sqlite_migrations(&pool).await.is_err(), "{change}");
             assert_eq!(ledger(&pool).await, before);
         }
+    }
+
+    #[tokio::test]
+    async fn upgrades_v1_database_to_v2_adding_sid_and_auth_time() {
+        let pool = database().await;
+        apply_sqlite_migrations(&pool).await.unwrap();
+        // Roll the ledger and authorization_codes back to the v1 shape.
+        pool.execute("DELETE FROM schema_migrations WHERE version = 2; ALTER TABLE authorization_codes DROP COLUMN sid; ALTER TABLE authorization_codes DROP COLUMN auth_time;")
+            .await
+            .unwrap();
+        assert_eq!(ledger(&pool).await.len(), 1);
+        apply_sqlite_migrations(&pool).await.unwrap();
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('authorization_codes') WHERE name IN ('sid','auth_time')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(columns.len(), 2, "missing v2 columns: {columns:?}");
+        let rows = ledger(&pool).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].0, 2);
+        assert_eq!(rows[1].1, "0002_auth_code_sid_and_auth_time");
+        // Idempotent: re-running leaves the ledger untouched.
+        apply_sqlite_migrations(&pool).await.unwrap();
+        assert_eq!(rows, ledger(&pool).await);
     }
 }

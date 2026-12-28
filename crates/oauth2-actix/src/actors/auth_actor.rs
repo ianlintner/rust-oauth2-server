@@ -87,6 +87,9 @@ pub struct CreateAuthorizationCode {
     /// user consented to act on their behalf. The token endpoint requires a
     /// matching `actor_token` before it will honour the code.
     pub requested_actor: Option<String>,
+    /// OIDC Back-Channel Logout 1.0 §2.2: browser session id (`sid`) the code
+    /// was issued in — copied onto the ID token at redemption.
+    pub sid: Option<String>,
     pub span: tracing::Span,
 }
 
@@ -142,6 +145,7 @@ impl Handler<CreateAuthorizationCode> for AuthActor {
                     auth_code_ttl_secs,
                 );
                 auth_code.requested_actor = msg.requested_actor;
+                auth_code.sid = msg.sid;
 
                 db.save_authorization_code(&auth_code).await?;
 

@@ -54,6 +54,11 @@ pub struct AuthorizationCode {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "sqlx", sqlx(default))]
     pub requested_actor: Option<String>,
+    /// OIDC Back-Channel Logout 1.0 §2.2: the browser session id (`sid`) the
+    /// code was issued in, copied onto the ID token at redemption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "sqlx", sqlx(default))]
+    pub sid: Option<String>,
 }
 
 impl AuthorizationCode {
@@ -142,6 +147,7 @@ impl AuthorizationCode {
             token_family: Some(Uuid::new_v4().to_string()),
             dpop_jkt: None,
             requested_actor: None,
+            sid: None,
         }
     }
 

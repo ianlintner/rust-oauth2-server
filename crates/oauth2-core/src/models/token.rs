@@ -93,6 +93,10 @@ pub struct IdTokenClaims {
     /// OIDC Core §2: Time of last user authentication (seconds since epoch).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_time: Option<i64>,
+    /// OIDC Back-Channel Logout 1.0 §2.2: session identifier tying the ID
+    /// token to the OP session (same `sid` as the logout token).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 impl IdTokenClaims {
@@ -127,6 +131,7 @@ impl IdTokenClaims {
             preferred_username: None,
             acr: None,
             auth_time: None,
+            sid: None,
         }
     }
 

@@ -17,8 +17,30 @@ use oauth2_observability::Metrics;
 use oauth2_ports::DynStorage;
 use oauth2_ratelimit::RateLimiter;
 
-/// How long a pending `return_to` saved by the authorize endpoint stays valid.
-/// After this window a login no longer replays the stored authorize URL.
+pub(crate) fn ensure_session_id(session: &Session) -> String {
+    if let Ok(Some(sid)) = session.get::<String>("session_id") {
+        return sid;
+    }
+    let sid = uuid::Uuid::new_v4().to_string();
+    let _ = session.insert("session_id", &sid);
+    sid
+}
+
+/// Who owns `session_id`/`session_clients`; forced re-login never removes it.
+const SESSION_OWNER_KEY: &str = "session_owner";
+/// After `session.renew()`: same user keeps sid + clients, else fresh.
+pub fn start_session_for_user(session: &Session, previous_user: Option<&str>, user_id: &str) {
+    let owner: Option<String> = session.get(SESSION_OWNER_KEY).unwrap_or(None);
+    let keep = owner.as_deref() == Some(user_id)
+        && session.get::<String>("session_id").ok().flatten().is_some()
+        && !previous_user.is_some_and(|p| p != user_id);
+    if !keep {
+        let _ = session.insert("session_id", uuid::Uuid::new_v4().to_string());
+        let _ = session.insert("session_clients", Vec::<String>::new());
+    }
+    let _ = session.insert(SESSION_OWNER_KEY, user_id);
+}
+
 const RETURN_TO_MAX_AGE_SECS: i64 = 600;
 
 fn extract_client_ip(req: &HttpRequest, trust_proxy_headers: bool) -> String {
@@ -272,6 +294,7 @@ pub async fn login_submit(
     };
 
     // --- Credentials valid — establish session ---
+    let previous_user: Option<String> = session.get("user_id").unwrap_or(None);
     session.renew(); // Rotate session ID to prevent session fixation attacks
     session
         .insert("user_id", &user.id)
@@ -293,6 +316,8 @@ pub async fn login_submit(
     session
         .insert("auth_time", chrono::Utc::now().timestamp())
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    // OIDC BCL §2.2: `sid` + `session_clients` per signed-in user
+    start_session_for_user(&session, previous_user.as_deref(), &user.id);
 
     tracing::info!(user_id = %user.id, username = %user.username, "User authenticated successfully");
 

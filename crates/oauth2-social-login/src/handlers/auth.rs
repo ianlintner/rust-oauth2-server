@@ -239,6 +239,16 @@ pub async fn auth_callback(
 
     // Set the same session keys that the username/password login sets,
     // so the OAuth2 authorize handler recognises the user as authenticated.
+    // `sid` and `session_clients` belong to the user, not the form: read who
+    // was signed in before renewing the session, then let the shared helper
+    // keep them for the same user and reset them for a different one.
+    let previous_user: Option<String> = session.get("user_id").unwrap_or(None);
+    session.renew();
+    oauth2_actix::handlers::login::start_session_for_user(
+        &session,
+        previous_user.as_deref(),
+        &local_user.id,
+    );
     session
         .insert("user_id", &local_user.id)
         .map_err(|e| OAuth2Error::new("session_error", Some(&e.to_string())))?;
