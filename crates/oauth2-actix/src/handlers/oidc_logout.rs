@@ -414,7 +414,6 @@ pub async fn logout(
     // hint, the hinted clients decide: the signature proves who asks, so this
     // also works after the login session has expired. Without one, only a
     // participating client can vouch for the redirect.
-    let mut initiating_client_ids: Vec<String> = Vec::new();
     let mut redirect_target: Option<String> = None;
     if let Some(uri) = query.post_logout_redirect_uri.as_deref() {
         let candidates = hint_clients.as_deref().unwrap_or(&participating);
@@ -423,11 +422,6 @@ pub async fn logout(
             query.state.as_deref(),
             candidates,
         )?);
-        initiating_client_ids = candidates
-            .iter()
-            .filter(|c| hint_clients.is_some() || registered_post_logout_redirect(c, uri))
-            .map(|c| c.client_id.clone())
-            .collect();
     }
 
     // --- Side effects start here, and they act on the logged-in user only.
@@ -451,13 +445,14 @@ pub async fn logout(
         .await;
     }
 
-    // --- Front-channel: participating RPs with a frontchannel_logout_uri.
-    // On a redirect the initiating RP is driving the navigation itself, so it
-    // is excluded from the iframes.
+    // --- Front-channel: participating RPs with a frontchannel_logout_uri,
+    // including the initiating RP. RP-Initiated Logout 1.0 §2: "The RP
+    // initiating the logout is to be included in these notifications before
+    // the post-logout redirection" — so on a redirect the iframes carry the
+    // initiating RP too, and the page redirects after them.
     let frontchannel_clients: Vec<oauth2_core::Client> = participating
         .iter()
         .filter(|c| !c.frontchannel_logout_uri.is_empty())
-        .filter(|c| !initiating_client_ids.contains(&c.client_id))
         .cloned()
         .collect();
     if !frontchannel_clients.is_empty() {
@@ -636,5 +631,55 @@ mod tests {
         let clients = vec![client_with_frontchannel("https://rp.example/fc")];
         let html = build_frontchannel_logout_page(&clients, "https://issuer.example", None, None);
         assert!(!html.contains("window.location.href"));
+    }
+}
+
+#[cfg(test)]
+mod session_handoff_tests {
+    use super::*;
+    use crate::handlers::login::start_session_for_user;
+    use actix_session::SessionExt;
+    fn session() -> Session {
+        actix_web::test::TestRequest::default()
+            .to_srv_request()
+            .get_session()
+    }
+    fn sid(s: &Session) -> String {
+        s.get("session_id").unwrap().unwrap()
+    }
+    fn clients(s: &Session) -> Vec<String> {
+        s.get("session_clients").unwrap().unwrap()
+    }
+
+    #[test]
+    fn same_user_relogin_keeps_sid_and_clients() {
+        let s = session();
+        start_session_for_user(&s, None, "alice");
+        let first = sid(&s);
+        s.insert("session_clients", vec!["rp-one".to_string()])
+            .unwrap();
+        start_session_for_user(&s, Some("alice"), "alice");
+        assert_eq!(sid(&s), first, "same user keeps the sid");
+        assert_eq!(clients(&s), vec!["rp-one".to_string()]);
+    }
+
+    #[test]
+    fn different_user_starts_a_fresh_session() {
+        let s = session();
+        start_session_for_user(&s, None, "alice");
+        let first = sid(&s);
+        s.insert("session_clients", vec!["rp-one".to_string()])
+            .unwrap();
+        start_session_for_user(&s, Some("alice"), "bob");
+        assert_ne!(sid(&s), first, "another user gets a new sid");
+        assert!(clients(&s).is_empty(), "must not inherit alice's clients");
+    }
+
+    #[test]
+    fn session_without_a_sid_gets_one_on_first_login() {
+        let s = session();
+        start_session_for_user(&s, Some("alice"), "alice");
+        assert!(!sid(&s).is_empty());
+        assert!(clients(&s).is_empty());
     }
 }

@@ -3912,6 +3912,7 @@ dependencies = [
  "async-trait",
  "http 1.5.0",
  "oauth2",
+ "oauth2-actix",
  "oauth2-config",
  "oauth2-core",
  "oauth2-ports",

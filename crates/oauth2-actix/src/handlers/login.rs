@@ -28,6 +28,21 @@ pub(crate) fn ensure_session_id(session: &Session) -> String {
     sid
 }
 
+/// Call after `session.renew()` with the user who just signed in. `sid` and
+/// `session_clients` belong to the signed-in user, not to the login form: a
+/// re-login by the same user (prompt=login, max_age, select_account) keeps
+/// both, so earlier apps are still notified at logout; a different user (or a
+/// session without them) gets a fresh sid and an empty list. Both login paths
+/// (password and social) must call this.
+pub fn start_session_for_user(session: &Session, previous_user: Option<&str>, user_id: &str) {
+    let same_user = previous_user == Some(user_id)
+        && matches!(session.get::<String>("session_id"), Ok(Some(_)));
+    if !same_user {
+        let _ = session.insert("session_id", uuid::Uuid::new_v4().to_string());
+        let _ = session.insert("session_clients", Vec::<String>::new());
+    }
+}
+
 /// How long a pending `return_to` saved by the authorize endpoint stays valid.
 /// After this window a login no longer replays the stored authorize URL.
 const RETURN_TO_MAX_AGE_SECS: i64 = 600;
@@ -283,6 +298,8 @@ pub async fn login_submit(
     };
 
     // --- Credentials valid — establish session ---
+    // Who was signed in before `renew()` drops the old keys.
+    let previous_user: Option<String> = session.get("user_id").unwrap_or(None);
     session.renew(); // Rotate session ID to prevent session fixation attacks
     session
         .insert("user_id", &user.id)
@@ -306,13 +323,9 @@ pub async fn login_submit(
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
     // OIDC Back-Channel Logout §2.2: one random session id (`sid`) per login,
     // echoed on ID tokens and logout tokens. `session_clients` tracks the RPs
-    // that obtained an authorization code in this browser session.
-    session
-        .insert("session_id", uuid::Uuid::new_v4().to_string())
-        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-    session
-        .insert("session_clients", Vec::<String>::new())
-        .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
+    // that obtained an authorization code in this browser session. A re-login
+    // by the same user keeps both; a different user gets a fresh sid and list.
+    start_session_for_user(&session, previous_user.as_deref(), &user.id);
 
     tracing::info!(user_id = %user.id, username = %user.username, "User authenticated successfully");
 

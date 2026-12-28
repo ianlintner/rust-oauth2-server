@@ -340,17 +340,8 @@ async fn wave6_check_session_iframe_returns_html() {
 #[actix_web::test]
 async fn wave6_logout_renders_frontchannel_iframes() {
     let client = frontchannel_client();
-    let (token_actor, client_actor, auth_actor, storage, jwt_secret, metrics, oidc_config) =
-        setup_context(client).await;
-    let app = logout_app!(
-        token_actor,
-        client_actor,
-        auth_actor,
-        storage,
-        jwt_secret,
-        metrics,
-        oidc_config
-    );
+    let (ta, ca, aa, st, js, mt, oc) = setup_context(client).await;
+    let app = logout_app!(ta, ca, aa, st, js, mt, oc);
 
     // Establish session and authorize `fc_client` (the participating RP).
     let cookie = authorize_client!(app, "fc_client");
@@ -389,17 +380,8 @@ async fn wave6_logout_renders_frontchannel_iframes() {
 #[actix_web::test]
 async fn wave6_logout_accepts_registered_post_logout_redirect_uri() {
     let client = backchannel_client();
-    let (token_actor, client_actor, auth_actor, storage, jwt_secret, metrics, oidc_config) =
-        setup_context(client).await;
-    let app = logout_app!(
-        token_actor,
-        client_actor,
-        auth_actor,
-        storage,
-        jwt_secret,
-        metrics,
-        oidc_config
-    );
+    let (ta, ca, aa, st, js, mt, oc) = setup_context(client).await;
+    let app = logout_app!(ta, ca, aa, st, js, mt, oc);
 
     // Establish session and authorize `bc_client` (the participating RP).
     let cookie = authorize_client!(app, "bc_client");
@@ -427,17 +409,8 @@ async fn wave6_logout_accepts_registered_post_logout_redirect_uri() {
 #[actix_web::test]
 async fn wave6_logout_rejects_unregistered_post_logout_redirect_uri() {
     let client = backchannel_client();
-    let (token_actor, client_actor, auth_actor, storage, jwt_secret, metrics, oidc_config) =
-        setup_context(client).await;
-    let app = logout_app!(
-        token_actor,
-        client_actor,
-        auth_actor,
-        storage,
-        jwt_secret,
-        metrics,
-        oidc_config
-    );
+    let (ta, ca, aa, st, js, mt, oc) = setup_context(client).await;
+    let app = logout_app!(ta, ca, aa, st, js, mt, oc);
 
     // Establish session.
     let login_req = test::TestRequest::get().uri("/test/login").to_request();
@@ -548,17 +521,8 @@ async fn wave6_prompt_select_account_forces_reauth() {
         "test".to_string(),
     );
 
-    let (token_actor, client_actor, auth_actor, storage, jwt_secret, metrics, oidc_config) =
-        setup_context(client).await;
-    let app = logout_app!(
-        token_actor,
-        client_actor,
-        auth_actor,
-        storage,
-        jwt_secret,
-        metrics,
-        oidc_config
-    );
+    let (ta, ca, aa, st, js, mt, oc) = setup_context(client).await;
+    let app = logout_app!(ta, ca, aa, st, js, mt, oc);
 
     // Establish session.
     let login_req = test::TestRequest::get().uri("/test/login").to_request();
@@ -634,17 +598,8 @@ async fn wave6_backchannel_logout_posts_valid_token() {
     client.backchannel_logout_uri = format!("{}/bc-logout", mock_server.base_url());
     client.backchannel_logout_session_required = false;
 
-    let (token_actor, client_actor, auth_actor, storage, jwt_secret, metrics, oidc_config) =
-        setup_context(client).await;
-    let app = logout_app!(
-        token_actor,
-        client_actor,
-        auth_actor,
-        storage,
-        jwt_secret,
-        metrics,
-        oidc_config
-    );
+    let (ta, ca, aa, st, js, mt, oc) = setup_context(client).await;
+    let app = logout_app!(ta, ca, aa, st, js, mt, oc);
 
     // Establish a session so the handler can derive sub.
     let login_req = test::TestRequest::get().uri("/test/login").to_request();
@@ -766,17 +721,12 @@ async fn wave6_client_registration_includes_logout_fields() {
     .await;
 
     let reg_body = serde_json::json!({
-        "redirect_uris": ["https://example.com/callback"],
-        "grant_types": ["authorization_code"],
-        "scope": "openid",
-        "client_name": "test_logout_client",
-        "backchannel_logout_uri": "https://example.com/bc-logout",
-        "backchannel_logout_session_required": true,
-        "frontchannel_logout_uri": "https://example.com/fc-logout",
-        "frontchannel_logout_session_required": true,
+        "redirect_uris": ["https://example.com/callback"], "grant_types": ["authorization_code"],
+        "scope": "openid", "client_name": "test_logout_client",
+        "backchannel_logout_uri": "https://example.com/bc-logout", "backchannel_logout_session_required": true,
+        "frontchannel_logout_uri": "https://example.com/fc-logout", "frontchannel_logout_session_required": true,
         "post_logout_redirect_uris": ["https://example.com/logged-out"]
     });
-
     let req = test::TestRequest::post()
         .uri("/connect/register")
         .set_json(&reg_body)
@@ -786,21 +736,15 @@ async fn wave6_client_registration_includes_logout_fields() {
 
     let body: Value = test::read_body_json(resp).await;
     assert_eq!(
-        body["backchannel_logout_uri"], "https://example.com/bc-logout",
-        "response must echo backchannel_logout_uri"
+        body["backchannel_logout_uri"],
+        "https://example.com/bc-logout"
     );
+    assert_eq!(body["backchannel_logout_session_required"], true);
     assert_eq!(
-        body["backchannel_logout_session_required"], true,
-        "response must echo backchannel_logout_session_required"
+        body["frontchannel_logout_uri"],
+        "https://example.com/fc-logout"
     );
-    assert_eq!(
-        body["frontchannel_logout_uri"], "https://example.com/fc-logout",
-        "response must echo frontchannel_logout_uri"
-    );
-    assert_eq!(
-        body["frontchannel_logout_session_required"], true,
-        "response must echo frontchannel_logout_session_required"
-    );
+    assert_eq!(body["frontchannel_logout_session_required"], true);
 }
 
 /// OIDC RP-Initiated Logout: simple logout without id_token_hint or redirect returns 200.
@@ -821,17 +765,8 @@ async fn wave6_simple_logout_returns_ok() {
         "test".to_string(),
     );
 
-    let (token_actor, client_actor, auth_actor, storage, jwt_secret, metrics, oidc_config) =
-        setup_context(client).await;
-    let app = logout_app!(
-        token_actor,
-        client_actor,
-        auth_actor,
-        storage,
-        jwt_secret,
-        metrics,
-        oidc_config
-    );
+    let (ta, ca, aa, st, js, mt, oc) = setup_context(client).await;
+    let app = logout_app!(ta, ca, aa, st, js, mt, oc);
 
     // Establish session.
     let login_req = test::TestRequest::get().uri("/test/login").to_request();
@@ -939,4 +874,27 @@ fn hs_hint(aud: &str, sid: Option<&str>) -> String {
         &jsonwebtoken::EncodingKey::from_secret(b"test_jwt_secret"),
     )
     .unwrap()
+}
+
+/// RP-Initiated Logout 1.0 §2: with a `post_logout_redirect_uri` the initiating RP still gets its iframe.
+#[actix_web::test]
+async fn logout_redirect_renders_the_initiating_rp_iframe() {
+    let (ta, ca, aa, storage, secret, metrics, cfg) = setup_context(frontchannel_client()).await;
+    let app = logout_app!(ta, ca, aa, storage, secret, metrics, cfg);
+    let cookie = authorize_client!(app, "fc_client");
+    let q = format!(
+        "post_logout_redirect_uri=https%3A%2F%2Fexample.com%2Flogged-out&id_token_hint={}",
+        hs_hint("fc_client", Some("sid-user-123"))
+    );
+    let resp = logout_with!(app, cookie, q);
+    assert_eq!(resp.status(), 200, "iframes + redirect page is 200 HTML");
+    let body = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
+    assert!(
+        body.contains("https://example.com/frontchannel-logout"),
+        "iframe: {body}"
+    );
+    assert!(
+        body.contains("logged-out") && body.contains("window.location.href"),
+        "redirect: {body}"
+    );
 }
