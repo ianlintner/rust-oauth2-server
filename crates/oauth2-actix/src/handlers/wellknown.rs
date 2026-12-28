@@ -315,24 +315,43 @@ pub async fn jwks(
 }
 
 /// OIDC UserInfo endpoint – returns claims about the authenticated user.
+///
+/// RFC 9449 §7.1: when the access token is DPoP-bound (`cnf.jkt`), the token is
+/// presented with the `DPoP` authentication scheme and accompanied by a `DPoP`
+/// proof whose `ath` hashes the token and whose key thumbprint matches `jkt`.
 pub async fn userinfo(
     req: HttpRequest,
     token_actor: web::Data<TokenActorPool>,
     oidc: web::Data<OidcConfig>,
     storage: Option<web::Data<DynStorage>>,
+    dpop_replay_store: Option<web::Data<crate::handlers::dpop::DpopReplayStore>>,
+    dpop_nonce_issuer: Option<web::Data<crate::handlers::dpop_nonce::DpopNonceIssuer>>,
+    conformance: Option<web::Data<crate::handlers::conformance::ConformanceControls>>,
 ) -> Result<HttpResponse> {
-    // Extract Bearer token from the Authorization header only.
-    let token_str = req
+    // Extract the access token from the Authorization header, accepting both
+    // the `Bearer` and `DPoP` schemes (ASCII case-insensitive, RFC 9110 §11.1).
+    // `scheme` is `"dpop"` or `"bearer"` (lowercased); anything else is ignored.
+    let (scheme, token_str) = req
         .headers()
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
+        .and_then(|v| {
+            let (scheme, rest) = v.split_once(' ')?;
+            let rest = rest.trim();
+            if rest.is_empty() {
+                return None;
+            }
+            match scheme.to_ascii_lowercase().as_str() {
+                "bearer" => Some(("bearer", rest.to_string())),
+                "dpop" => Some(("dpop", rest.to_string())),
+                _ => None,
+            }
+        })
+        .map(|(s, t)| (Some(s), t))
+        .unwrap_or((None, String::new()));
 
-    let token_str = match token_str {
-        Some(t) => t,
+    let token_str = match scheme {
+        Some(_) => token_str,
         None => {
             return Ok(HttpResponse::Unauthorized()
                 .insert_header((
@@ -344,11 +363,12 @@ pub async fn userinfo(
                 ));
         }
     };
+    let scheme_is_dpop = matches!(scheme, Some("dpop"));
 
     let token_result = token_actor
         .route(&token_str)
         .send(ValidateToken {
-            token: token_str,
+            token: token_str.clone(),
             span: tracing::Span::current(),
         })
         .await
@@ -356,6 +376,96 @@ pub async fn userinfo(
 
     match token_result {
         Ok(token) => {
+            // RFC 9449 §7.1: resource-endpoint enforcement for DPoP-bound tokens.
+            // `ath` must hash the presented token, the proof must be signed by the
+            // key whose thumbprint is `cnf.jkt`, and it must be presented with the
+            // `DPoP` scheme. Non-DPoP tokens (no `cnf.jkt`) keep the Bearer path.
+            let expected_jkt: Option<String> = token
+                .cnf_value()
+                .and_then(|c| c.get("jkt").and_then(|v| v.as_str()).map(str::to_string))
+                .filter(|s| !s.is_empty());
+            let mut dpop_nonce_value: Option<String> = None;
+            if let Some(expected_jkt) = expected_jkt {
+                // Every failure below is a §7.1 invalid_token (or use_dpop_nonce)
+                // 401 carrying a `DPoP` challenge.
+                let dpop_challenge = |error: &str| {
+                    format!("DPoP error=\"{error}\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"", oidc.issuer.trim_end_matches('/'))
+                };
+                let invalid_dpop_token = || {
+                    HttpResponse::Unauthorized()
+                        .insert_header(("WWW-Authenticate", dpop_challenge("invalid_token")))
+                        .json(json!({
+                            "error": "invalid_token",
+                            "error_description": "DPoP proof validation failed"
+                        }))
+                };
+                if !scheme_is_dpop {
+                    return Ok(invalid_dpop_token());
+                }
+                let Some(dpop_header) = req.headers().get("DPoP") else {
+                    return Ok(invalid_dpop_token());
+                };
+                let Ok(dpop_str) = dpop_header.to_str() else {
+                    return Ok(invalid_dpop_token());
+                };
+                let method = req.method().as_str();
+                let htu = format!("{}/oauth/userinfo", oidc.issuer.trim_end_matches('/'));
+                let store_ref = dpop_replay_store.as_ref().map(|d| d.as_ref());
+                let default_store;
+                let replay_store = match store_ref {
+                    Some(s) => s,
+                    None => {
+                        default_store = crate::handlers::dpop::DpopReplayStore::new();
+                        &default_store
+                    }
+                };
+                let validated = match crate::handlers::dpop::validate_dpop_proof(
+                    dpop_str,
+                    method,
+                    &htu,
+                    replay_store,
+                    Some(&token_str),
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => return Ok(invalid_dpop_token()),
+                };
+                // Constant-time thumbprint comparison against the token's `jkt`.
+                use subtle::ConstantTimeEq as _;
+                if validated.jkt.as_bytes().ct_eq(expected_jkt.as_bytes()).unwrap_u8() != 1 {
+                    return Ok(invalid_dpop_token());
+                }
+                // RFC 9449 §§7.1, 8: nonce policy — forced by conformance
+                // `dpop-nonce-mode`, or the token's client `dpop_nonce_required`.
+                let client = match &storage {
+                    Some(s) => s.get_client(&token.client_id).await.ok().flatten(),
+                    None => None,
+                };
+                let nonce_required = crate::handlers::conformance::dpop_nonce_forced(
+                    conformance.as_ref(),
+                ) || client.as_ref().is_some_and(|c| c.dpop_nonce_required);
+                if nonce_required {
+                    if let Some(issuer) = dpop_nonce_issuer.as_deref() {
+                        match crate::handlers::dpop::enforce_dpop_nonce(&validated, issuer) {
+                            Ok(()) => dpop_nonce_value = Some(issuer.issue()),
+                            Err(_) => {
+                                return Ok(HttpResponse::Unauthorized()
+                                    .insert_header((
+                                        "WWW-Authenticate",
+                                        dpop_challenge("use_dpop_nonce"),
+                                    ))
+                                    .insert_header(("DPoP-Nonce", issuer.issue()))
+                                    .json(json!({
+                                        "error": "use_dpop_nonce",
+                                        "error_description": "DPoP proof requires a server-issued nonce"
+                                    })));
+                            }
+                        }
+                    }
+                }
+            }
+
             // RFC 8705 §3: enforce client-certificate confirmation (`cnf.x5t#S256`)
             // when the access token is sender-constrained to an mTLS certificate.
             if let Some(expected_x5t) = token
@@ -425,7 +535,16 @@ pub async fn userinfo(
                 }
             }
 
-            Ok(HttpResponse::Ok().json(serde_json::Value::Object(response)))
+            let mut http_response =
+                HttpResponse::Ok().json(serde_json::Value::Object(response));
+            if let Some(nonce) = dpop_nonce_value {
+                http_response.headers_mut().insert(
+                    actix_web::http::header::HeaderName::from_static("dpop-nonce"),
+                    actix_web::http::header::HeaderValue::from_str(&nonce)
+                        .expect("issued DPoP nonce is base64url ASCII"),
+                );
+            }
+            Ok(http_response)
         }
         Err(_) => Ok(HttpResponse::Unauthorized()
             .insert_header((

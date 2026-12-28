@@ -165,9 +165,12 @@ pub struct DpopValidated {
 }
 
 /// RFC 9449 §§8, 9 — verify the proof's `nonce` against the server-issued
-/// nonce issuer. Returns `error: use_dpop_nonce` when the nonce is missing
-/// or stale (caller must include a fresh `DPoP-Nonce` response header) and
-/// `error: invalid_dpop_proof` when the nonce is forged.
+/// nonce issuer. Returns `error: use_dpop_nonce` whenever the nonce is
+/// missing, stale, malformed, or forged: RFC 9449 §8 requires the AS to
+/// answer with `use_dpop_nonce` plus a fresh `DPoP-Nonce` header for **any**
+/// string nonce it did not issue, so the client can retry. (Non-string JSON
+/// `nonce` types are rejected earlier as `invalid_dpop_proof` when the proof
+/// claims are deserialized.)
 pub fn enforce_dpop_nonce(
     validated: &DpopValidated,
     issuer: &DpopNonceIssuer,
@@ -178,22 +181,12 @@ pub fn enforce_dpop_nonce(
             Some("DPoP proof must include a server-issued nonce"),
         ));
     };
-    match issuer.verify(nonce) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // Distinguish "stale/missing" from "forged" so callers know
-            // whether to re-issue a nonce or to reject outright.
-            let desc = e.error_description.as_deref().unwrap_or("");
-            if desc.contains("expired") || desc.contains("not yet valid") {
-                Err(OAuth2Error::new(
-                    "use_dpop_nonce",
-                    Some("DPoP nonce is expired; retry with a fresh nonce"),
-                ))
-            } else {
-                Err(e)
-            }
-        }
-    }
+    issuer.verify(nonce).map_err(|_| {
+        OAuth2Error::new(
+            "use_dpop_nonce",
+            Some("DPoP nonce is not one this server issued; retry with a fresh nonce"),
+        )
+    })
 }
 
 /// Fully validate a DPoP proof JWT per RFC 9449 §4.2 / §4.3.

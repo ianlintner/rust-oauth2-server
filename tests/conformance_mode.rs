@@ -462,41 +462,54 @@ users:
 }
 
 fn dpop_proof(htu: &str, jti: &str, nonce: Option<&str>) -> String {
+    let mut extra: Vec<(&str, serde_json::Value)> = vec![("jti", jti.into())];
+    if let Some(n) = nonce {
+        extra.push(("nonce", n.into()));
+    }
+    dpop_proof_ex("POST", htu, &extra, 0)
+}
+
+/// DPoP proof for an arbitrary `method`/`htu`; `key` 1 signs with a second,
+/// unrelated key (wrong-key tests). Extra claims (jti, ath, nonce, …) merge in.
+fn dpop_proof_ex(method: &str, htu: &str, extra: &[(&str, serde_json::Value)], key: u8) -> String {
     use base64::{engine::general_purpose, Engine as _};
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     use oauth2_core::models::key_set::RsaComponentBytes;
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use rsa::traits::PublicKeyParts;
-    static KEY: std::sync::OnceLock<(String, serde_json::Value)> = std::sync::OnceLock::new();
-    let (pem, jwk) = KEY.get_or_init(|| {
-        let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
-        let public = rsa::PublicKey::from(&private);
-        let pem = private
-            .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
-            .unwrap()
-            .to_string();
-        let jwk = serde_json::json!({
-            "kty": "RSA",
-            "n": general_purpose::URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
-            "e": general_purpose::URL_SAFE_NO_PAD.encode(public.e().to_bytes_be()),
-        });
-        (pem, jwk)
+    static KEYS: std::sync::OnceLock<Vec<(String, serde_json::Value)>> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(|| {
+        (0..2)
+            .map(|_| {
+                let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
+                let public = rsa::PublicKey::from(&private);
+                let pem = private
+                    .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+                    .unwrap()
+                    .to_string();
+                let n = general_purpose::URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
+                let e = general_purpose::URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+                (pem, serde_json::json!({"kty": "RSA", "n": n, "e": e}))
+            })
+            .collect()
     });
-    let mut header = Header::new(Algorithm::RS256);
-    header.typ = Some("dpop+jwt".to_string());
-    header.jwk = Some(serde_json::from_value(jwk.clone()).unwrap());
-    let mut claims = serde_json::json!({
-        "htm": "POST", "htu": htu, "iat": chrono::Utc::now().timestamp(), "jti": jti,
+    let (pem, jwk) = &keys[usize::from(key)];
+    let mut h = Header::new(Algorithm::RS256);
+    h.typ = Some("dpop+jwt".to_string());
+    h.jwk = Some(serde_json::from_value(jwk.clone()).unwrap());
+    let mut c = serde_json::json!({
+        "htm": method, "htu": htu, "iat": chrono::Utc::now().timestamp(),
     });
-    if let Some(n) = nonce {
-        claims["nonce"] = n.into();
+    for (k, v) in extra {
+        c[*k] = v.clone();
     }
-    encode(
-        &header,
-        &claims,
-        &EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
-    )
-    .unwrap()
+    encode(&h, &c, &EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap()).unwrap()
+}
+
+fn ath_of(at: &str) -> String {
+    use base64::{engine::general_purpose, Engine as _};
+    use sha2::Digest as _;
+    general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(at.as_bytes()))
 }
 
 async fn cc_token(base: &str, proof: &str) -> reqwest::Response {
@@ -1162,4 +1175,89 @@ async fn logout_seed_registers_the_redirect_and_the_loopback_receiver() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(notice.join().unwrap().starts_with("POST /bc-logout "));
+}
+
+/// userinfo GET with an `Authorization` value and optional DPoP proof → status.
+async fn ui_status(htu: &str, auth: &str, proof: Option<&str>) -> u16 {
+    let r = http().get(htu).header("authorization", auth);
+    let r = match proof {
+        Some(p) => r.header("dpop", p),
+        None => r,
+    };
+    r.send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn userinfo_dpop_ath_and_key_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let seed = seed_file(&dir, port);
+    let base = format!("http://127.0.0.1:{port}");
+    let mut s = Server(
+        command(
+            port,
+            &[
+                ("OAUTH2_CONFORMANCE_MODE", "1"),
+                ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
+                ("OAUTH2_ENV", "test"),
+            ],
+        )
+        .spawn()
+        .unwrap(),
+    );
+    wait_ready(&base, &mut s).await;
+    let url = format!("{base}/oauth/authorize?response_type=code&client_id=client-a&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback&scope=openid&state=xyz&code_challenge={CHALLENGE}&code_challenge_method=S256");
+    let c = cookie_of(&http().get(&url).send().await.unwrap()).expect("session");
+    let login = post_form(
+        &http(),
+        &format!("{base}/auth/login"),
+        &[("username", "alice"), ("password", "test-only-password")],
+    );
+    let c = cookie_of(&login.header("cookie", &c).send().await.unwrap()).unwrap_or(c);
+    let resp = http().get(&url).header("cookie", &c).send().await.unwrap();
+    let loc = resp.headers()["location"].to_str().unwrap();
+    let q: std::collections::HashMap<_, _> = reqwest::Url::parse(loc)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", q["code"].as_str()),
+        ("code_verifier", VERIFIER),
+        ("redirect_uri", "https://client.example/callback"),
+    ];
+    let r = post_form(&http(), &format!("{base}/oauth/token"), &form)
+        .basic_auth("client-a", Some("test-only-secret"));
+    let pf = dpop_proof(&format!("{base}/oauth/token"), "jti-code", None);
+    let resp = r.header("DPoP", pf).send().await.unwrap();
+    let b: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(b["token_type"], "DPoP");
+    let at = b["access_token"].as_str().unwrap().to_string();
+    let id = b["id_token"].as_str().unwrap().to_string();
+    let idc = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(&id)
+        .unwrap()
+        .claims;
+    assert!(idc["auth_time"].as_i64().is_some_and(|t| t > 0), "{idc}");
+    let htu = format!("{base}/oauth/userinfo");
+    let auth = format!("DPoP {at}");
+    let ath = ath_of(&at);
+    let p = |jti: &str, a: Option<&str>, k: u8| {
+        let mut e: Vec<(&str, serde_json::Value)> = vec![("jti", jti.into())];
+        e.extend(a.map(|a| ("ath", a.into())));
+        dpop_proof_ex("GET", &htu, &e, k)
+    };
+    let ok = p("ok", Some(&ath), 0);
+    assert_eq!(ui_status(&htu, &auth, Some(&ok)).await, 200);
+    assert_eq!(ui_status(&htu, &auth, None).await, 401);
+    assert_eq!(ui_status(&htu, &auth, Some(&p("na", None, 0))).await, 401);
+    assert_eq!(
+        ui_status(&htu, &auth, Some(&p("ba", Some(&ath_of("other")), 0))).await,
+        401
+    );
+    assert_eq!(
+        ui_status(&htu, &auth, Some(&p("wk", Some(&ath), 1))).await,
+        401
+    );
+    assert_eq!(ui_status(&htu, &format!("Bearer {at}"), None).await, 401);
 }

@@ -59,6 +59,12 @@ pub struct AuthorizationCode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "sqlx", sqlx(default))]
     pub sid: Option<String>,
+    /// OIDC Core §3.1.2.1: the authentication time (unix seconds) of the
+    /// browser session the code was issued in, copied onto the ID token at
+    /// hybrid minting and at code redemption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "sqlx", sqlx(default))]
+    pub auth_time: Option<i64>,
 }
 
 impl AuthorizationCode {
@@ -148,6 +154,7 @@ impl AuthorizationCode {
             dpop_jkt: None,
             requested_actor: None,
             sid: None,
+            auth_time: None,
         }
     }
 

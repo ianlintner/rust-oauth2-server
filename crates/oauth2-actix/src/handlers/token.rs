@@ -884,7 +884,26 @@ pub async fn introspect(
             let user_id = token.user_id.clone();
             let scope = token.scope.clone();
             let client_id = token.client_id.clone();
-            let token_type = token.token_type.clone();
+            // Prefer the JWT `cnf` claim (source of truth for JWT access tokens);
+            // fall back to the value persisted on the token row (needed for opaque
+            // access tokens, which have no JWT payload to decode). Resolved once so
+            // the DPoP `token_type` and the response's `cnf` always agree.
+            let resolved_cnf: Option<serde_json::Value> = claims
+                .as_ref()
+                .and_then(|c| c.cnf.clone())
+                .or_else(|| token.cnf_value());
+            // RFC 9449 §6.2: a DPoP-bound token introspects as `token_type: DPoP`,
+            // not the `Bearer` stored for every access token row.
+            let has_jkt = resolved_cnf
+                .as_ref()
+                .and_then(|v| v.get("jkt"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            let token_type = if has_jkt {
+                "DPoP".to_string()
+            } else {
+                token.token_type.clone()
+            };
 
             // RFC 7662 §5 / RFC 9700 §2.5: limit PII returned to callers who
             // do not own the token. The cross-client case is already rejected
@@ -938,10 +957,7 @@ pub async fn introspect(
                 // access tokens); fall back to the values persisted on the
                 // token row (needed for opaque access tokens, which have no
                 // JWT payload to decode).
-                cnf: claims
-                    .as_ref()
-                    .and_then(|c| c.cnf.clone())
-                    .or_else(|| token.cnf_value()),
+                cnf: resolved_cnf,
                 // `act` names the delegating agent, so it is PII on the same
                 // footing as `sub`/`username`: only the authenticated owner
                 // sees it (the transaction-token path below already gates it).

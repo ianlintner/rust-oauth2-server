@@ -40,22 +40,28 @@ fn valid_nonce_accepted() {
     enforce_dpop_nonce(&validated, &issuer).expect("freshly issued nonce verifies");
 }
 
-/// Vector 3: forged nonce (signature mismatch) → `invalid_dpop_proof`.
+/// Vector 3: forged nonce (well-formed, unissued; signature mismatch) →
+/// `use_dpop_nonce` (RFC 9449 §8: any nonce the AS did not issue is answered
+/// with `use_dpop_nonce` plus a fresh `DPoP-Nonce` header so the client can
+/// retry). A malformed string nonce takes the same path.
 #[test]
-fn forged_nonce_rejected_as_invalid_proof() {
+fn forged_nonce_returns_use_dpop_nonce() {
     use base64::{engine::general_purpose, Engine as _};
     let issuer = issuer();
     let nonce = issuer.issue();
     let mut bytes = general_purpose::URL_SAFE_NO_PAD.decode(&nonce).unwrap();
     bytes[10] ^= 0x01; // flip a bit in the HMAC tag
     let forged = general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
-    let validated = validated_with(Some(forged));
-
-    let err = enforce_dpop_nonce(&validated, &issuer).expect_err("forged nonce rejected");
-    // `invalid_dpop_proof` (not `use_dpop_nonce`): we deliberately do NOT
-    // hand out a fresh nonce when the client tampered with the value, to
-    // avoid signaling that the secret is the only thing they're missing.
-    assert_eq!(err.error, "invalid_dpop_proof");
+    for candidate in [
+        forged,
+        "AAECAwQFBgcICQoLDA0ODw".to_string(),
+        "AAAA".to_string(),
+    ] {
+        let validated = validated_with(Some(candidate.clone()));
+        let err = enforce_dpop_nonce(&validated, &issuer)
+            .expect_err("a nonce the server did not issue must be rejected");
+        assert_eq!(err.error, "use_dpop_nonce", "nonce {candidate}");
+    }
 }
 
 /// Vector 4: nonce from a clearly stale bucket (3 lifetimes ago) →

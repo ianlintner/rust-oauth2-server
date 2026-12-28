@@ -1426,6 +1426,7 @@ pub async fn authorize(
 
     let sid = Some(crate::handlers::login::ensure_session_id(&session));
     record_session_client(&session, &client.client_id);
+    let auth_time: Option<i64> = session.get("auth_time").unwrap_or(None);
     let auth_code = auth_actor
         .send(CreateAuthorizationCode {
             client_id: client.client_id.clone(),
@@ -1440,6 +1441,7 @@ pub async fn authorize(
             claims_request: eff_claims,
             requested_actor: requested_actor.map(|c| c.client_id),
             sid,
+            auth_time,
             span: tracing::Span::current(),
         })
         .await
@@ -1460,6 +1462,7 @@ pub async fn authorize(
             );
             id_claims.nonce = auth_code.nonce.clone();
             id_claims.sid = auth_code.sid.clone();
+            id_claims.auth_time = auth_code.auth_time;
             // c_hash: OIDC Core §3.3.2.11 — base64url(left-half(SHA-256(ascii(code)))).
             {
                 use sha2::{Digest, Sha256};
@@ -2838,6 +2841,7 @@ async fn handle_authorization_code_grant(
         );
         id_claims.nonce = auth_code.nonce.clone();
         id_claims.sid = auth_code.sid.clone();
+        id_claims.auth_time = auth_code.auth_time;
         // Compute c_hash: left half of SHA-256 of the authorization code, base64url-encoded
         // (OIDC Core §3.3.2.11)
         {
