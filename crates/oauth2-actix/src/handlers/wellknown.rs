@@ -402,25 +402,21 @@ pub async fn userinfo(
                 if !scheme_is_dpop {
                     return Ok(invalid_dpop_token());
                 }
-                let Some(dpop_header) = req.headers().get("DPoP") else {
-                    return Ok(invalid_dpop_token());
-                };
-                let Ok(dpop_str) = dpop_header.to_str() else {
-                    return Ok(invalid_dpop_token());
+                let dpop_str = match crate::handlers::dpop::single_dpop_header(&req) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return Ok(invalid_dpop_token()),
+                    Err(_) => return Ok(invalid_dpop_token()),
                 };
                 let method = req.method().as_str();
                 let htu = format!("{}/oauth/userinfo", oidc.issuer.trim_end_matches('/'));
-                let store_ref = dpop_replay_store.as_ref().map(|d| d.as_ref());
-                let default_store;
-                let replay_store = match store_ref {
-                    Some(s) => s,
-                    None => {
-                        default_store = crate::handlers::dpop::DpopReplayStore::new();
-                        &default_store
-                    }
+                // Fail closed: the shared replay store is mandatory on the
+                // DPoP path. A per-request store cannot detect replays.
+                let Some(replay_store) = dpop_replay_store.as_ref().map(|d| d.as_ref()) else {
+                    tracing::error!("DPoP replay store is not configured for /oauth/userinfo");
+                    return Ok(invalid_dpop_token());
                 };
                 let validated = match crate::handlers::dpop::validate_dpop_proof(
-                    dpop_str,
+                    &dpop_str,
                     method,
                     &htu,
                     replay_store,
@@ -438,29 +434,43 @@ pub async fn userinfo(
                 }
                 // RFC 9449 §§7.1, 8: nonce policy — forced by conformance
                 // `dpop-nonce-mode`, or the token's client `dpop_nonce_required`.
+                // Fail closed: a failed policy lookup must not silently drop a
+                // required nonce, and a required nonce with no issuer wired
+                // cannot be answered (§8 says the AS MUST use `use_dpop_nonce`).
                 let client = match &storage {
-                    Some(s) => s.get_client(&token.client_id).await.ok().flatten(),
+                    Some(s) => match s.get_client(&token.client_id).await {
+                        Ok(c) => c,
+                        Err(_) => {
+                            tracing::error!(
+                                client_id = %token.client_id,
+                                "DPoP client policy lookup failed for /oauth/userinfo"
+                            );
+                            return Ok(invalid_dpop_token());
+                        }
+                    },
                     None => None,
                 };
                 let nonce_required = crate::handlers::conformance::dpop_nonce_forced(
                     conformance.as_ref(),
                 ) || client.as_ref().is_some_and(|c| c.dpop_nonce_required);
                 if nonce_required {
-                    if let Some(issuer) = dpop_nonce_issuer.as_deref() {
-                        match crate::handlers::dpop::enforce_dpop_nonce(&validated, issuer) {
-                            Ok(()) => dpop_nonce_value = Some(issuer.issue()),
-                            Err(_) => {
-                                return Ok(HttpResponse::Unauthorized()
-                                    .insert_header((
-                                        "WWW-Authenticate",
-                                        dpop_challenge("use_dpop_nonce"),
-                                    ))
-                                    .insert_header(("DPoP-Nonce", issuer.issue()))
-                                    .json(json!({
-                                        "error": "use_dpop_nonce",
-                                        "error_description": "DPoP proof requires a server-issued nonce"
-                                    })));
-                            }
+                    let Some(issuer) = dpop_nonce_issuer.as_deref() else {
+                        tracing::error!(
+                            "DPoP nonce enforcement required but no nonce issuer is configured"
+                        );
+                        return Ok(invalid_dpop_token());
+                    };
+                    match crate::handlers::dpop::enforce_dpop_nonce(&validated, issuer) {
+                        Ok(()) => dpop_nonce_value = Some(issuer.issue()),
+                        Err(_) => {
+                            return Ok(HttpResponse::Unauthorized()
+                                .insert_header(("WWW-Authenticate", dpop_challenge("use_dpop_nonce")))
+                                .insert_header(("DPoP-Nonce", issuer.issue()))
+                                .insert_header(("Cache-Control", "no-store"))
+                                .json(json!({
+                                    "error": "use_dpop_nonce",
+                                    "error_description": "DPoP proof requires a server-issued nonce"
+                                })));
                         }
                     }
                 }
@@ -542,6 +552,10 @@ pub async fn userinfo(
                     actix_web::http::header::HeaderName::from_static("dpop-nonce"),
                     actix_web::http::header::HeaderValue::from_str(&nonce)
                         .expect("issued DPoP nonce is base64url ASCII"),
+                );
+                http_response.headers_mut().insert(
+                    actix_web::http::header::CACHE_CONTROL,
+                    actix_web::http::header::HeaderValue::from_static("no-store"),
                 );
             }
             Ok(http_response)

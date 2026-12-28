@@ -138,6 +138,11 @@ pub fn build_request_url_bounded(
     Ok(out)
 }
 
+/// Reject explicit JSON `null` for `nonce` (only an omitted claim is `None`).
+fn reject_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct DpopClaims {
     htm: String,
@@ -146,7 +151,7 @@ struct DpopClaims {
     jti: String,
     /// RFC 9449 §8.1 — server-issued nonce. Optional in the proof; only
     /// enforced when the client has `dpop_nonce_required = true`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "reject_null")]
     nonce: Option<String>,
     /// RFC 9449 §4.2 — hash of the access token this proof accompanies.
     /// Required whenever an access token is presented alongside the proof
@@ -217,6 +222,10 @@ pub async fn validate_dpop_proof(
         OAuth2Error::new("invalid_dpop_proof", Some("DPoP proof header is malformed"))
     })?;
 
+    // RFC 9449 §4.3 step 7: the `jwk` member MUST NOT contain private key
+    // material, which `jsonwebtoken`'s typed `Jwk` would silently drop.
+    let raw_jwk = raw_jose_header_jwk(dpop_proof)?;
+
     // ── Step 2: typ MUST be "dpop+jwt" ──────────────────────────────────────
     let typ = header.typ.as_deref().unwrap_or("");
     if !typ.eq_ignore_ascii_case("dpop+jwt") {
@@ -226,23 +235,9 @@ pub async fn validate_dpop_proof(
         ));
     }
 
-    // ── Step 3: extract embedded JWK ────────────────────────────────────────
-    let jwk_obj = header.jwk.ok_or_else(|| {
-        OAuth2Error::new(
-            "invalid_dpop_proof",
-            Some("DPoP proof missing 'jwk' header claim"),
-        )
-    })?;
-    let jwk_str = serde_json::to_string(&jwk_obj)
-        .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))?;
-    let jwk_val: serde_json::Value = serde_json::from_str(&jwk_str)
-        .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))?;
-
-    // ── Step 4: compute JWK Thumbprint (RFC 7638) ───────────────────────────
-    let jkt = compute_jkt(&jwk_val)?;
-
-    // ── Step 5: verify JWT signature against embedded public key ────────────
-    let claims = verify_dpop_signature(dpop_proof, &header.alg, &jwk_val)?;
+    // ── Steps 4-5: JWK Thumbprint (RFC 7638) + signature over the raw JWK ───
+    let jkt = compute_jkt(&raw_jwk)?;
+    let claims = verify_dpop_signature(dpop_proof, &header.alg, &raw_jwk)?;
 
     // ── Step 6: htm must match current HTTP method ──────────────────────────
     if !claims.htm.eq_ignore_ascii_case(method) {
@@ -263,9 +258,10 @@ pub async fn validate_dpop_proof(
     }
 
     // ── Step 8: iat freshness check ─────────────────────────────────────────
+    // `claims.iat` is untrusted: `checked_sub` avoids overflow on `i64::MIN/MAX`.
     let now_secs = chrono::Utc::now().timestamp();
-    let delta = now_secs - claims.iat;
-    if !(-DPOP_IAT_SKEW_SECS..=DPOP_IAT_SKEW_SECS).contains(&delta) {
+    let delta = now_secs.checked_sub(claims.iat);
+    if !delta.is_some_and(|d| (-DPOP_IAT_SKEW_SECS..=DPOP_IAT_SKEW_SECS).contains(&d)) {
         return Err(OAuth2Error::new(
             "invalid_dpop_proof",
             Some("DPoP proof iat is outside the acceptance window"),
@@ -361,6 +357,47 @@ fn build_jwk_canonical(jwk: &serde_json::Value) -> Result<String, OAuth2Error> {
         }
     };
     serde_json::to_string(&obj).map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))
+}
+
+/// RFC 9449 §4.3 step 1: a request MUST carry exactly one `DPoP` header.
+/// `Ok(None)` = absent; `Err` = repeated header or a non-UTF-8 value.
+pub fn single_dpop_header(req: &actix_web::HttpRequest) -> Result<Option<String>, OAuth2Error> {
+    let mut values = req.headers().get_all("DPoP");
+    let Some(v) = values.next() else {
+        return Ok(None);
+    };
+    let first = v
+        .to_str()
+        .map(str::to_string)
+        .map_err(|_| OAuth2Error::invalid_request("DPoP header is not valid UTF-8"))?;
+    if values.next().is_some() {
+        let m = "multiple DPoP headers are not allowed";
+        return Err(OAuth2Error::new("invalid_dpop_proof", Some(m)));
+    }
+    Ok(Some(first))
+}
+
+/// Decode the RAW JOSE header JSON and return its `jwk` member, rejecting
+/// private-key parameters (RFC 9449 §4.3 step 7) the typed `Jwk` decode drops.
+fn raw_jose_header_jwk(dpop_proof: &str) -> Result<serde_json::Value, OAuth2Error> {
+    let bad = |m: &str| OAuth2Error::new("invalid_dpop_proof", Some(m));
+    let malformed = || bad("DPoP proof header is malformed");
+    let b64 = dpop_proof.split('.').next().ok_or_else(malformed)?;
+    let bytes = general_purpose::URL_SAFE_NO_PAD
+        .decode(b64)
+        .map_err(|_| malformed())?;
+    let header: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+    let jwk = header
+        .get("jwk")
+        .ok_or_else(|| bad("DPoP proof missing 'jwk'"))?;
+    let obj = jwk
+        .as_object()
+        .ok_or_else(|| bad("DPoP jwk must be a JSON object"))?;
+    let private = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
+    if private.iter().any(|k| obj.contains_key(*k)) {
+        return Err(bad("DPoP proof jwk must not contain private key material"));
+    }
+    Ok(jwk.clone())
 }
 
 /// Verify the DPoP proof JWT signature and extract claims.

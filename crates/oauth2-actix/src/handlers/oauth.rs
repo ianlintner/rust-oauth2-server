@@ -20,7 +20,8 @@ use crate::handlers::client_resolver::{
     canonical_cimd_client_id, materialize_cimd_client, resolve_client,
 };
 use crate::handlers::dpop::{
-    build_request_url_bounded, enforce_dpop_nonce, validate_dpop_proof, DpopReplayStore,
+    build_request_url_bounded, enforce_dpop_nonce, single_dpop_header, validate_dpop_proof,
+    DpopReplayStore,
 };
 use crate::handlers::dpop_nonce::{use_dpop_nonce_response, DpopNonceIssuer};
 use crate::handlers::jwks_cache::JwksCache;
@@ -1963,10 +1964,10 @@ pub async fn token(
     };
 
     // RFC 9449: DPoP — fully validate the DPoP proof and extract JWK Thumbprint.
-    let dpop_validated = if let Some(dpop_header) = req.headers().get("DPoP") {
-        let dpop_str = dpop_header
-            .to_str()
-            .map_err(|_| OAuth2Error::invalid_request("DPoP header is not valid UTF-8"))?;
+    // Failed-closed: duplicate `DPoP` headers are rejected (§4.3 step 1), and
+    // the shared replay store is mandatory when a proof is presented.
+    let raw_dpop_header = single_dpop_header(&req)?;
+    let dpop_validated = if let Some(dpop_str) = raw_dpop_header {
         let method = req.method().as_str();
         // Build the token endpoint URL for `htu` validation. Scoped so the
         // `connection_info()` Ref is released before the await below.
@@ -1974,19 +1975,16 @@ pub async fn token(
             let conn_info = req.connection_info();
             build_request_url_bounded(conn_info.scheme(), conn_info.host(), req.path())?
         };
-        let store_ref = dpop_replay_store.as_ref().map(|d| d.as_ref());
-        let default_store;
-        let replay_store = match store_ref {
-            Some(s) => s,
-            None => {
-                default_store = DpopReplayStore::new();
-                &default_store
-            }
+        let Some(replay_store) = dpop_replay_store.as_ref().map(|d| d.as_ref()) else {
+            return Err(OAuth2Error::new(
+                "server_error",
+                Some("DPoP replay store is not configured"),
+            ));
         };
         // `expected_ath = None`: the token endpoint issues the access token,
         // so no token accompanies the proof (RFC 9449 §7.1 applies to
         // protected-resource / introspection requests).
-        Some(validate_dpop_proof(dpop_str, method, &token_url, replay_store, None).await?)
+        Some(validate_dpop_proof(&dpop_str, method, &token_url, replay_store, None).await?)
     } else {
         None
     };
@@ -1997,8 +1995,10 @@ pub async fn token(
     // a fresh server-issued `nonce`; otherwise we respond with
     // `error: use_dpop_nonce` and a `DPoP-Nonce` header so the client can
     // retry. Skipped when no proof is presented (DPoP itself is optional).
-    if let (Some(validated), Some(issuer_data)) = (&dpop_validated, &dpop_nonce_issuer) {
-        let issuer = issuer_data.as_ref();
+    // Fail closed: when nonce enforcement is required, the issuer must be
+    // wired; a failed client lookup falls through only because the grant
+    // handler itself rejects an unknown client as `invalid_client`.
+    if let Some(validated) = &dpop_validated {
         let lookup = resolve_client(
             &form.client_id,
             client_actor.get_ref(),
@@ -2010,6 +2010,12 @@ pub async fn token(
             if client.dpop_nonce_required
                 || crate::handlers::conformance::dpop_nonce_forced(conformance_controls.as_ref())
             {
+                let Some(issuer) = dpop_nonce_issuer.as_ref().map(|d| d.as_ref()) else {
+                    return Err(OAuth2Error::new(
+                        "server_error",
+                        Some("DPoP nonce enforcement required but no nonce issuer is configured"),
+                    ));
+                };
                 match enforce_dpop_nonce(validated, issuer) {
                     Ok(()) => {}
                     Err(e) if e.error == "use_dpop_nonce" => {
@@ -2022,8 +2028,6 @@ pub async fn token(
                 }
             }
         }
-        // If lookup returned an error (unknown client), fall through —
-        // the per-grant handler will produce the proper `invalid_client`.
     }
 
     // RFC 8705: mTLS certificate-bound tokens — trust the reverse proxy thumbprint header.

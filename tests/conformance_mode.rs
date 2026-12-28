@@ -469,8 +469,8 @@ fn dpop_proof(htu: &str, jti: &str, nonce: Option<&str>) -> String {
     dpop_proof_ex("POST", htu, &extra, 0)
 }
 
-/// DPoP proof for an arbitrary `method`/`htu`; `key` 1 signs with a second,
-/// unrelated key (wrong-key tests). Extra claims (jti, ath, nonce, …) merge in.
+/// DPoP proof (`dpop+jwt`) over `method`/`htu`; extra claims merge in. `key` 1
+/// signs with a second, unrelated RSA key (wrong-key tests).
 fn dpop_proof_ex(method: &str, htu: &str, extra: &[(&str, serde_json::Value)], key: u8) -> String {
     use base64::{engine::general_purpose, Engine as _};
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
@@ -481,14 +481,14 @@ fn dpop_proof_ex(method: &str, htu: &str, extra: &[(&str, serde_json::Value)], k
     let keys = KEYS.get_or_init(|| {
         (0..2)
             .map(|_| {
-                let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
-                let public = rsa::PublicKey::from(&private);
-                let pem = private
+                let sk = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
+                let pk = rsa::PublicKey::from(&sk);
+                let pem = sk
                     .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
                     .unwrap()
                     .to_string();
-                let n = general_purpose::URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-                let e = general_purpose::URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
+                let n = general_purpose::URL_SAFE_NO_PAD.encode(pk.n().to_bytes_be());
+                let e = general_purpose::URL_SAFE_NO_PAD.encode(pk.e().to_bytes_be());
                 (pem, serde_json::json!({"kty": "RSA", "n": n, "e": e}))
             })
             .collect()
@@ -497,9 +497,8 @@ fn dpop_proof_ex(method: &str, htu: &str, extra: &[(&str, serde_json::Value)], k
     let mut h = Header::new(Algorithm::RS256);
     h.typ = Some("dpop+jwt".to_string());
     h.jwk = Some(serde_json::from_value(jwk.clone()).unwrap());
-    let mut c = serde_json::json!({
-        "htm": method, "htu": htu, "iat": chrono::Utc::now().timestamp(),
-    });
+    let mut c =
+        serde_json::json!({"htm": method, "htu": htu, "iat": chrono::Utc::now().timestamp()});
     for (k, v) in extra {
         c[*k] = v.clone();
     }
@@ -1177,14 +1176,22 @@ async fn logout_seed_registers_the_redirect_and_the_loopback_receiver() {
     assert!(notice.join().unwrap().starts_with("POST /bc-logout "));
 }
 
-/// userinfo GET with an `Authorization` value and optional DPoP proof → status.
-async fn ui_status(htu: &str, auth: &str, proof: Option<&str>) -> u16 {
-    let r = http().get(htu).header("authorization", auth);
-    let r = match proof {
-        Some(p) => r.header("dpop", p),
-        None => r,
-    };
-    r.send().await.unwrap().status().as_u16()
+/// GET `htu` with `Authorization: auth` (+ optional `DPoP` proof) → response.
+async fn dpop_get(htu: &str, auth: &str, proof: Option<&str>) -> (u16, reqwest::header::HeaderMap) {
+    let mut r = http().get(htu).header("authorization", auth);
+    if let Some(p) = proof {
+        r = r.header("dpop", p);
+    }
+    let resp = r.send().await.unwrap();
+    (resp.status().as_u16(), resp.headers().clone())
+}
+
+/// POST `/conformance/dpop-nonce` with `{"required": v}` → HTTP status.
+async fn nonce_toggle(h: &reqwest::Client, base: &str, v: bool) -> u16 {
+    let j = serde_json::json!({"required": v});
+    let url = format!("{base}/conformance/dpop-nonce");
+    let resp = h.post(&url).json(&j).send().await.unwrap();
+    resp.status().as_u16()
 }
 
 #[tokio::test]
@@ -1192,72 +1199,89 @@ async fn userinfo_dpop_ath_and_key_binding() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
     let seed = seed_file(&dir, port);
-    let base = format!("http://127.0.0.1:{port}");
-    let mut s = Server(
-        command(
-            port,
-            &[
-                ("OAUTH2_CONFORMANCE_MODE", "1"),
-                ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
-                ("OAUTH2_ENV", "test"),
-            ],
-        )
-        .spawn()
-        .unwrap(),
-    );
+    let (base, h) = (format!("http://127.0.0.1:{port}"), http());
+    let sp = seed.to_str().unwrap();
+    let env = [
+        ("OAUTH2_CONFORMANCE_MODE", "1"),
+        ("OAUTH2_CONFORMANCE_SEED", sp),
+    ];
+    let mut s = Server(command(port, &env).spawn().unwrap());
     wait_ready(&base, &mut s).await;
-    let url = format!("{base}/oauth/authorize?response_type=code&client_id=client-a&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback&scope=openid&state=xyz&code_challenge={CHALLENGE}&code_challenge_method=S256");
-    let c = cookie_of(&http().get(&url).send().await.unwrap()).expect("session");
-    let login = post_form(
-        &http(),
-        &format!("{base}/auth/login"),
-        &[("username", "alice"), ("password", "test-only-password")],
-    );
+    let q0 = "response_type=code&client_id=client-a&scope=openid&state=xyz";
+    let url = format!("{base}/oauth/authorize?{q0}&code_challenge_method=S256&code_challenge={CHALLENGE}&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback");
+    let c = cookie_of(&h.get(&url).send().await.unwrap()).expect("session");
+    let lp = [("username", "alice"), ("password", "test-only-password")];
+    let login = post_form(&h, &format!("{base}/auth/login"), &lp);
     let c = cookie_of(&login.header("cookie", &c).send().await.unwrap()).unwrap_or(c);
-    let resp = http().get(&url).header("cookie", &c).send().await.unwrap();
-    let loc = resp.headers()["location"].to_str().unwrap();
-    let q: std::collections::HashMap<_, _> = reqwest::Url::parse(loc)
-        .unwrap()
-        .query_pairs()
-        .into_owned()
-        .collect();
+    let r = h.get(&url).header("cookie", &c).send().await.unwrap();
+    let loc = r.headers()["location"].to_str().unwrap().to_string();
+    let part = loc.split("code=").nth(1).unwrap();
+    let code = part.split('&').next().unwrap();
+    let (cv, ru) = (VERIFIER, "https://client.example/callback");
     let form = [
         ("grant_type", "authorization_code"),
-        ("code", q["code"].as_str()),
-        ("code_verifier", VERIFIER),
-        ("redirect_uri", "https://client.example/callback"),
+        ("code", code),
+        ("code_verifier", cv),
+        ("redirect_uri", ru),
     ];
-    let r = post_form(&http(), &format!("{base}/oauth/token"), &form)
-        .basic_auth("client-a", Some("test-only-secret"));
     let pf = dpop_proof(&format!("{base}/oauth/token"), "jti-code", None);
-    let resp = r.header("DPoP", pf).send().await.unwrap();
-    let b: serde_json::Value = resp.json().await.unwrap();
+    let resp = post_form(&h, &format!("{base}/oauth/token"), &form)
+        .basic_auth("client-a", Some("test-only-secret"))
+        .header("DPoP", pf);
+    let b: serde_json::Value = resp.send().await.unwrap().json().await.unwrap();
     assert_eq!(b["token_type"], "DPoP");
     let at = b["access_token"].as_str().unwrap().to_string();
-    let id = b["id_token"].as_str().unwrap().to_string();
-    let idc = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(&id)
-        .unwrap()
-        .claims;
+    let dec = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>;
+    let idc = dec(b["id_token"].as_str().unwrap()).unwrap().claims;
     assert!(idc["auth_time"].as_i64().is_some_and(|t| t > 0), "{idc}");
     let htu = format!("{base}/oauth/userinfo");
-    let auth = format!("DPoP {at}");
-    let ath = ath_of(&at);
-    let p = |jti: &str, a: Option<&str>, k: u8| {
+    let (auth, ath) = (format!("DPoP {at}"), ath_of(&at));
+    let p = |jti: &str, a: Option<&str>, n: Option<&str>, k: u8| {
         let mut e: Vec<(&str, serde_json::Value)> = vec![("jti", jti.into())];
         e.extend(a.map(|a| ("ath", a.into())));
+        e.extend(n.map(|n| ("nonce", n.into())));
         dpop_proof_ex("GET", &htu, &e, k)
     };
-    let ok = p("ok", Some(&ath), 0);
-    assert_eq!(ui_status(&htu, &auth, Some(&ok)).await, 200);
-    assert_eq!(ui_status(&htu, &auth, None).await, 401);
-    assert_eq!(ui_status(&htu, &auth, Some(&p("na", None, 0))).await, 401);
-    assert_eq!(
-        ui_status(&htu, &auth, Some(&p("ba", Some(&ath_of("other")), 0))).await,
-        401
+    let bad = ath_of("other");
+    for (jti, a, k, want) in [
+        ("ok", Some(ath.as_str()), 0u8, 200),
+        ("na", None, 0, 401),
+        ("ba", Some(bad.as_str()), 0, 401),
+        ("wk", Some(ath.as_str()), 1, 401),
+    ] {
+        let got = dpop_get(&htu, &auth, Some(&p(jti, a, None, k))).await.0;
+        assert_eq!(got, want, "{jti}");
+    }
+    assert_eq!(dpop_get(&htu, &auth, None).await.0, 401);
+    let bearer = format!("Bearer {at}");
+    assert_eq!(dpop_get(&htu, &bearer, None).await.0, 401);
+    // RFC 9449 §6.2: introspection of a DPoP-bound token (with a matching DPoP
+    // proof) reports token_type DPoP.
+    let iurl = format!("{base}/oauth/introspect");
+    let ip = dpop_proof_ex(
+        "POST",
+        &iurl,
+        &[("ath", ath.clone().into()), ("jti", "i1".into())],
+        0,
     );
-    assert_eq!(
-        ui_status(&htu, &auth, Some(&p("wk", Some(&ath), 1))).await,
-        401
-    );
-    assert_eq!(ui_status(&htu, &format!("Bearer {at}"), None).await, 401);
+    let ir = post_form(&h, &iurl, &[("token", at.as_str())]);
+    let ir = ir
+        .basic_auth("client-a", Some("test-only-secret"))
+        .header("DPoP", ip);
+    let ib: serde_json::Value = ir.send().await.unwrap().json().await.unwrap();
+    assert_eq!(&ib["active"], &serde_json::Value::Bool(true), "{ib}");
+    assert_eq!(&ib["token_type"], &serde_json::Value::from("DPoP"), "{ib}");
+    // RFC 9449 §8: nonce enforcement challenges an un-nonced DPoP-bound request
+    // with 401 use_dpop_nonce (+ no-store + DPoP-Nonce); the retry succeeds.
+    assert_eq!(nonce_toggle(&h, &base, true).await, 200);
+    let chal = dpop_get(&htu, &auth, Some(&p("ch", Some(&ath), None, 0))).await;
+    assert_eq!(chal.0, 401);
+    let hh = chal.1;
+    let www = hh["www-authenticate"].to_str().unwrap().to_string();
+    assert!(www.contains("use_dpop_nonce"), "{www}");
+    assert_eq!(hh["cache-control"], "no-store");
+    let nonce = hh["dpop-nonce"].to_str().unwrap().to_string();
+    let pr = p("ch2", Some(&ath), Some(&nonce), 0);
+    assert_eq!(dpop_get(&htu, &auth, Some(&pr)).await.0, 200);
+    assert_eq!(nonce_toggle(&h, &base, false).await, 200);
 }
