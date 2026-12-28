@@ -458,6 +458,13 @@ pub async fn userinfo(
                         );
                         return Ok(invalid_dpop_token());
                     };
+                    // RFC 9449 §8: when a request needs a nonce the AS answers
+                    // with `error: use_dpop_nonce` and a fresh `DPoP-Nonce`.
+                    // On this resource endpoint the challenge also carries the
+                    // `DPoP` scheme in `WWW-Authenticate` (like `invalid_token`
+                    // above) and `Cache-Control: no-store` so the nonce is not
+                    // cached. The token endpoint answers the same condition
+                    // with `400` (see `oauth::token` / `use_dpop_nonce_response`).
                     match crate::handlers::dpop::enforce_dpop_nonce(&validated, issuer) {
                         Ok(()) => dpop_nonce_value = Some(issuer.issue()),
                         Err(_) => {

@@ -89,10 +89,9 @@ async fn use_dpop_nonce_response_includes_header_and_body() {
     let resp = use_dpop_nonce_response(&issuer, Some("hint"));
 
     assert_eq!(resp.status(), actix_web::http::StatusCode::BAD_REQUEST);
-    let header = resp
-        .headers()
-        .get("DPoP-Nonce")
-        .expect("DPoP-Nonce header must be present");
+    let chal = resp.headers().get("WWW-Authenticate").expect("challenge");
+    assert_eq!(chal, "DPoP error=\"use_dpop_nonce\"");
+    let header = resp.headers().get("DPoP-Nonce").expect("DPoP-Nonce");
     let nonce = header.to_str().unwrap().to_string();
     // The header value must verify against the same issuer.
     issuer
@@ -119,6 +118,48 @@ fn previous_bucket_nonce_within_grace() {
     let nonce = issuer.issue();
     let validated = validated_with(Some(nonce));
     enforce_dpop_nonce(&validated, &issuer).expect("fresh nonce verifies");
+}
+
+/// RFC 9449 §4.3 step 7: a proof whose `jwk` header carries private-key
+/// material (`"d"` etc.) is rejected as `invalid_dpop_proof`.
+#[actix_web::test]
+async fn jwk_with_private_member_is_rejected() {
+    use base64::{engine::general_purpose, Engine as _};
+    use oauth2_actix::handlers::dpop::{validate_dpop_proof, DpopReplayStore};
+    let hdr = r#"{"typ":"dpop+jwt","alg":"ES256","jwk":{"kty":"EC","crv":"P-256","x":"AA","y":"AA","d":"AA"}}"#;
+    let proof = format!("{}.e30.sig", general_purpose::URL_SAFE_NO_PAD.encode(hdr));
+    let store = DpopReplayStore::new();
+    let err = validate_dpop_proof(
+        &proof,
+        "POST",
+        "https://as.example/oauth/token",
+        &store,
+        None,
+    )
+    .await
+    .expect_err("private jwk member must be rejected");
+    assert_eq!(err.error, "invalid_dpop_proof");
+    assert!(err
+        .error_description
+        .unwrap_or_default()
+        .contains("private"));
+}
+
+/// RFC 9449 §4.3 step 1: more than one `DPoP` request header is rejected.
+#[actix_web::test]
+async fn duplicate_dpop_headers_are_rejected() {
+    use actix_web::test::TestRequest;
+    use oauth2_actix::handlers::dpop::single_dpop_header;
+    let req = TestRequest::default()
+        .append_header(("DPoP", "a.b.c"))
+        .append_header(("DPoP", "d.e.f"))
+        .to_http_request();
+    let err = single_dpop_header(&req).expect_err("two DPoP headers must fail");
+    assert_eq!(err.error, "invalid_dpop_proof");
+    let one = TestRequest::default()
+        .insert_header(("DPoP", "a.b.c"))
+        .to_http_request();
+    assert_eq!(single_dpop_header(&one).unwrap().as_deref(), Some("a.b.c"));
 }
 
 /// `DpopNonceIssuer::from_env()` returns a working issuer even when no

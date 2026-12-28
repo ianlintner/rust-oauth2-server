@@ -184,6 +184,7 @@ pub fn use_dpop_nonce_response(
     );
     HttpResponse::BadRequest()
         .insert_header(("DPoP-Nonce", issuer.issue()))
+        .insert_header(("WWW-Authenticate", "DPoP error=\"use_dpop_nonce\""))
         .json(body)
 }
 

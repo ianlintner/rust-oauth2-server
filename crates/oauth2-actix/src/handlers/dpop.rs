@@ -1,12 +1,7 @@
-/// RFC 9449 DPoP Proof Validation
-///
-/// Provides full DPoP proof validation:
-/// - `typ: "dpop+jwt"` header claim check
-/// - JWT signature verification against embedded JWK (RS256 / ES256)
-/// - `htm` (HTTP method) binding
-/// - `htu` (HTTP URI, scheme+host+path, no query) binding
-/// - `iat` freshness window (±5 minutes)
-/// - `jti` replay prevention via `DpopReplayStore`
+/// RFC 9449 DPoP Proof Validation — `typ: "dpop+jwt"` header, JWT signature
+/// against the embedded JWK (RS256 / ES256), `htm`/`htu` binding, `iat`
+/// freshness window (±5 minutes), and `jti` replay prevention via
+/// `DpopReplayStore`.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,14 +28,17 @@ pub struct DpopReplayStore {
     storage: Option<DynStorage>,
 }
 
+/// Hard cap on in-memory `jti` entries (bounds growth from arbitrary `jti`s).
+const MAX_REPLAY_ENTRIES: usize = 100_000;
+
 impl DpopReplayStore {
     /// In-memory store, scoped to this process.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Process-wide in-memory store used when no `web::Data<DpopReplayStore>` is
-    /// registered (inline `App` builders in tests). Shared across requests.
+    /// Process-wide in-memory store for inline `App` builders (tests only; the
+    /// server always registers a storage-backed store).
     pub fn shared_fallback() -> &'static DpopReplayStore {
         static SHARED: std::sync::OnceLock<DpopReplayStore> = std::sync::OnceLock::new();
         SHARED.get_or_init(DpopReplayStore::new)
@@ -87,6 +85,10 @@ impl DpopReplayStore {
 
         if store.contains_key(jti) {
             return Err(replay_error());
+        }
+        if store.len() >= MAX_REPLAY_ENTRIES {
+            let e = OAuth2Error::new("server_error", Some("DPoP replay store full"));
+            return Err(e);
         }
         store.insert(jti.to_string(), expiry);
         Ok(())
