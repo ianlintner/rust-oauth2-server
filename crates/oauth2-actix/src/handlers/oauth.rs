@@ -1964,8 +1964,8 @@ pub async fn token(
     };
 
     // RFC 9449: DPoP — fully validate the DPoP proof and extract JWK Thumbprint.
-    // Failed-closed: duplicate `DPoP` headers are rejected (§4.3 step 1), and
-    // the shared replay store is mandatory when a proof is presented.
+    // Duplicate `DPoP` headers are rejected (§4.3 step 1); inline tests without
+    // a registered store fall back to the process-wide `shared_fallback()`.
     let raw_dpop_header = single_dpop_header(&req)?;
     let dpop_validated = if let Some(dpop_str) = raw_dpop_header {
         let method = req.method().as_str();
@@ -1988,42 +1988,40 @@ pub async fn token(
     };
     let dpop_jkt: Option<String> = dpop_validated.as_ref().map(|v| v.jkt.clone());
 
-    // RFC 9449 §§8, 9: per-client nonce enforcement. When the calling
-    // client has `dpop_nonce_required = true`, the DPoP proof must carry
-    // a fresh server-issued `nonce`; otherwise we respond with
-    // `error: use_dpop_nonce` and a `DPoP-Nonce` header so the client can
-    // retry. Skipped when no proof is presented (DPoP itself is optional).
-    // Fail closed: when nonce enforcement is required, the issuer must be
-    // wired; a failed client lookup falls through only because the grant
-    // handler itself rejects an unknown client as `invalid_client`.
+    // RFC 9449 §§8, 9: per-client / conformance-forced nonce enforcement.
+    // Fail closed: storage or actor errors abort before grant dispatch, and a
+    // required nonce without a wired issuer returns `server_error`; only an
+    // unknown/disabled `invalid_client` falls through to the grant handler.
     if let Some(validated) = &dpop_validated {
-        let lookup = resolve_client(
+        let forced = crate::handlers::conformance::dpop_nonce_forced(conformance_controls.as_ref());
+        let client_requires_nonce = match resolve_client(
             &form.client_id,
             client_actor.get_ref(),
             cimd.as_ref().map(|d| d.get_ref()),
             &agent,
         )
-        .await;
-        if let Ok(client) = lookup {
-            if client.dpop_nonce_required
-                || crate::handlers::conformance::dpop_nonce_forced(conformance_controls.as_ref())
-            {
-                let Some(issuer) = dpop_nonce_issuer.as_ref().map(|d| d.as_ref()) else {
-                    return Err(OAuth2Error::new(
-                        "server_error",
-                        Some("DPoP nonce enforcement required but no nonce issuer is configured"),
+        .await
+        {
+            Ok(client) => client.dpop_nonce_required,
+            Err(e) if e.error == "invalid_client" => false,
+            Err(e) => return Err(e),
+        };
+        if client_requires_nonce || forced {
+            let Some(issuer) = dpop_nonce_issuer.as_ref().map(|d| d.as_ref()) else {
+                return Err(OAuth2Error::new(
+                    "server_error",
+                    Some("DPoP nonce enforcement required but no nonce issuer is configured"),
+                ));
+            };
+            match enforce_dpop_nonce(validated, issuer) {
+                Ok(()) => {}
+                Err(e) if e.error == "use_dpop_nonce" => {
+                    return Ok(use_dpop_nonce_response(
+                        issuer,
+                        e.error_description.as_deref(),
                     ));
-                };
-                match enforce_dpop_nonce(validated, issuer) {
-                    Ok(()) => {}
-                    Err(e) if e.error == "use_dpop_nonce" => {
-                        return Ok(use_dpop_nonce_response(
-                            issuer,
-                            e.error_description.as_deref(),
-                        ));
-                    }
-                    Err(e) => return Err(e),
                 }
+                Err(e) => return Err(e),
             }
         }
     }

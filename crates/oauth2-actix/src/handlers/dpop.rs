@@ -225,13 +225,19 @@ pub async fn validate_dpop_proof(
             Some("DPoP proof typ must be \"dpop+jwt\""),
         ));
     }
-    // RFC 9449 §4.3 step 7: the `jwk` member MUST NOT contain private key
-    // material, which `jsonwebtoken`'s typed `Jwk` would silently drop.
-    let raw_jwk = raw_jose_header_jwk(dpop_proof)?;
-
-    // ── Steps 4-5: JWK Thumbprint (RFC 7638) + signature over the raw JWK ───
-    let jkt = compute_jkt(&raw_jwk)?;
-    let claims = verify_dpop_signature(dpop_proof, &header.alg, &raw_jwk)?;
+    // RFC 9449 §4.3 step 7: check raw header for private JWK members (which
+    // typed `Jwk` drops), then verify alg/kty/crv + signature + jkt on typed `Jwk`.
+    reject_private_jwk_members(dpop_proof)?;
+    let jwk = header.jwk.as_ref().ok_or_else(|| {
+        OAuth2Error::new(
+            "invalid_dpop_proof",
+            Some("DPoP proof header missing 'jwk'"),
+        )
+    })?;
+    let jwk_value = serde_json::to_value(jwk)
+        .map_err(|_| OAuth2Error::new("invalid_dpop_proof", Some("Invalid JWK in DPoP header")))?;
+    let claims = verify_dpop_signature(dpop_proof, &header.alg, &jwk_value)?;
+    let jkt = compute_jkt(&jwk_value)?;
 
     // ── Step 6: htm must match current HTTP method ──────────────────────────
     if !claims.htm.eq_ignore_ascii_case(method) {
@@ -371,9 +377,8 @@ pub fn single_dpop_header(req: &actix_web::HttpRequest) -> Result<Option<String>
     Ok(Some(first))
 }
 
-/// Decode the RAW JOSE header JSON and return its `jwk` member, rejecting
-/// private-key parameters (RFC 9449 §4.3 step 7) the typed `Jwk` decode drops.
-fn raw_jose_header_jwk(dpop_proof: &str) -> Result<serde_json::Value, OAuth2Error> {
+/// Reject private/symmetric JWK members in the raw JOSE header (RFC 9449 §4.3 step 7).
+fn reject_private_jwk_members(dpop_proof: &str) -> Result<(), OAuth2Error> {
     let bad = |m: &str| OAuth2Error::new("invalid_dpop_proof", Some(m));
     let malformed = || bad("DPoP proof header is malformed");
     let b64 = dpop_proof.split('.').next().ok_or_else(malformed)?;
@@ -381,82 +386,67 @@ fn raw_jose_header_jwk(dpop_proof: &str) -> Result<serde_json::Value, OAuth2Erro
         .decode(b64)
         .map_err(|_| malformed())?;
     let header: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
-    let jwk = header
+    let obj = header
         .get("jwk")
-        .ok_or_else(|| bad("DPoP proof missing 'jwk'"))?;
-    let obj = jwk
+        .ok_or_else(|| bad("DPoP proof missing 'jwk'"))?
         .as_object()
         .ok_or_else(|| bad("DPoP jwk must be a JSON object"))?;
-    let private = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
-    if private.iter().any(|k| obj.contains_key(*k)) {
+    if ["d", "p", "q", "dp", "dq", "qi", "oth", "k"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+    {
         return Err(bad("DPoP proof jwk must not contain private key material"));
     }
-    Ok(jwk.clone())
+    Ok(())
 }
 
-/// Verify the DPoP proof JWT signature and extract claims.
+/// Verify the DPoP proof JWT signature (enforcing `kty`/`crv` match `alg`) and extract claims.
 fn verify_dpop_signature(
     dpop_proof: &str,
     alg: &jsonwebtoken::Algorithm,
     jwk: &serde_json::Value,
 ) -> Result<DpopClaims, OAuth2Error> {
-    use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+    use jsonwebtoken::{Algorithm as A, DecodingKey, Validation};
+    let bad = |m: &str| OAuth2Error::new("invalid_dpop_proof", Some(m));
+    let get = |k: &str| jwk.get(k).and_then(|v| v.as_str());
+    let kty = get("kty");
 
     let decoding_key = match alg {
-        Algorithm::RS256
-        | Algorithm::RS384
-        | Algorithm::RS512
-        | Algorithm::PS256
-        | Algorithm::PS384
-        | Algorithm::PS512 => {
-            let n = jwk.get("n").and_then(|v| v.as_str()).ok_or_else(|| {
-                OAuth2Error::new("invalid_dpop_proof", Some("RSA JWK missing 'n'"))
-            })?;
-            let e = jwk.get("e").and_then(|v| v.as_str()).ok_or_else(|| {
-                OAuth2Error::new("invalid_dpop_proof", Some("RSA JWK missing 'e'"))
-            })?;
-            DecodingKey::from_rsa_components(n, e).map_err(|e| {
-                OAuth2Error::new("invalid_dpop_proof", Some(&format!("Invalid RSA key: {e}")))
-            })?
+        A::RS256 | A::RS384 | A::RS512 | A::PS256 | A::PS384 | A::PS512 => {
+            if kty != Some("RSA") {
+                return Err(bad("DPoP proof jwk kty does not match RSA alg"));
+            }
+            let n = get("n").ok_or_else(|| bad("RSA JWK missing 'n'"))?;
+            let e = get("e").ok_or_else(|| bad("RSA JWK missing 'e'"))?;
+            DecodingKey::from_rsa_components(n, e)
+                .map_err(|e| bad(&format!("Invalid RSA key: {e}")))?
         }
-        Algorithm::ES256 | Algorithm::ES384 => {
-            let x = jwk.get("x").and_then(|v| v.as_str()).ok_or_else(|| {
-                OAuth2Error::new("invalid_dpop_proof", Some("EC JWK missing 'x'"))
-            })?;
-            let y = jwk.get("y").and_then(|v| v.as_str()).ok_or_else(|| {
-                OAuth2Error::new("invalid_dpop_proof", Some("EC JWK missing 'y'"))
-            })?;
-            DecodingKey::from_ec_components(x, y).map_err(|e| {
-                OAuth2Error::new("invalid_dpop_proof", Some(&format!("Invalid EC key: {e}")))
-            })?
+        A::ES256 | A::ES384 => {
+            let want_crv = if *alg == A::ES256 { "P-256" } else { "P-384" };
+            if kty != Some("EC") || get("crv") != Some(want_crv) {
+                return Err(bad("DPoP proof jwk kty/crv does not match EC alg"));
+            }
+            let x = get("x").ok_or_else(|| bad("EC JWK missing 'x'"))?;
+            let y = get("y").ok_or_else(|| bad("EC JWK missing 'y'"))?;
+            DecodingKey::from_ec_components(x, y)
+                .map_err(|e| bad(&format!("Invalid EC key: {e}")))?
         }
         _ => {
-            return Err(OAuth2Error::new(
-                "invalid_dpop_proof",
-                Some("DPoP proof uses unsupported algorithm (only RS256/RS384/RS512/PS256/PS384/PS512/ES256/ES384 allowed)"),
+            return Err(bad(
+                "DPoP proof uses unsupported algorithm (only RS256/RS384/RS512/PS256/PS384/PS512/ES256/ES384 allowed)",
             ));
         }
     };
 
     let mut validation = Validation::new(*alg);
-    // DPoP proofs have no audience claim; disable aud validation.
-    validation.set_audience(&[""]); // will be overridden below
+    validation.set_audience(&[""]);
     validation.validate_aud = false;
-    // We check iat manually for the ±5 min window.
     validation.validate_exp = false;
-    // No iss claim required in DPoP proofs — simply leave issuer validation disabled.
-    // Required claims per RFC 9449 §4.2.
     validation.set_required_spec_claims(&["htm", "htu", "iat", "jti"]);
 
-    let token_data = jsonwebtoken::decode::<DpopClaims>(dpop_proof, &decoding_key, &validation)
-        .map_err(|e| {
-            OAuth2Error::new(
-                "invalid_dpop_proof",
-                Some(&format!("DPoP proof signature invalid: {e}")),
-            )
-        })?;
-
-    Ok(token_data.claims)
+    jsonwebtoken::decode::<DpopClaims>(dpop_proof, &decoding_key, &validation)
+        .map(|td| td.claims)
+        .map_err(|e| bad(&format!("DPoP proof signature invalid: {e}")))
 }
 
 /// Strip the query string and fragment from a URL for `htu` comparison.

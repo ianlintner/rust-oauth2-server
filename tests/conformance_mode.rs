@@ -166,24 +166,40 @@ fn post_form(
         .body(body)
 }
 
+fn spawn_conformance(port: u16, seed: &std::path::Path) -> (String, Server) {
+    let env = [
+        ("OAUTH2_CONFORMANCE_MODE", "1"),
+        ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
+        ("OAUTH2_ENV", "test"),
+    ];
+    (
+        format!("http://127.0.0.1:{port}"),
+        Server(command(port, &env).spawn().unwrap()),
+    )
+}
+
+async fn get_json(url: &str) -> serde_json::Value {
+    http().get(url).send().await.unwrap().json().await.unwrap()
+}
+
+async fn post_json(url: &str, body: &serde_json::Value) -> serde_json::Value {
+    http()
+        .post(url)
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn conformance_mode_serves_seeded_flow_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
     let seed = seed_file(&dir, port);
-    let base = format!("http://127.0.0.1:{port}");
-    let mut server = Server(
-        command(
-            port,
-            &[
-                ("OAUTH2_CONFORMANCE_MODE", "1"),
-                ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
-                ("OAUTH2_ENV", "test"),
-            ],
-        )
-        .spawn()
-        .unwrap(),
-    );
+    let (base, mut server) = spawn_conformance(port, &seed);
 
     // Readiness reports the applied seed (counts and kids only).
     let ready = wait_ready(&base, &mut server).await;
@@ -198,30 +214,13 @@ async fn conformance_mode_serves_seeded_flow_end_to_end() {
     );
 
     // Seeded issuer and signing key are what the server publishes.
-    let disco: serde_json::Value = http()
-        .get(format!("{base}/.well-known/openid-configuration"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let disco = get_json(&format!("{base}/.well-known/openid-configuration")).await;
     assert_eq!(disco["issuer"], base);
-    // RFC 8725 §3.1: the conformance seed provides an RS256 key, so discovery
-    // must advertise RS256 (never HMAC) and ID tokens must really be signed
-    // with that key — not merely claim an algorithm the server cannot use.
     assert_eq!(
         disco["id_token_signing_alg_values_supported"],
         serde_json::json!(["RS256"])
     );
-    let jwks: serde_json::Value = http()
-        .get(format!("{base}/.well-known/jwks.json"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let jwks = get_json(&format!("{base}/.well-known/jwks.json")).await;
     assert!(jwks["keys"]
         .as_array()
         .unwrap()
@@ -321,27 +320,16 @@ async fn mode_off_by_default_ignores_seed_and_reports_no_conformance() {
     let seed = seed_file(&dir, port);
     let base = format!("http://127.0.0.1:{port}");
     // Seed path present, mode switch absent: the seed must be ignored.
-    let mut server = Server(
-        command(
-            port,
-            &[
-                ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
-                ("OAUTH2_SEED_PASSWORD", "a-real-seed-password-1"),
-            ],
-        )
-        .spawn()
-        .unwrap(),
-    );
-    let ready = wait_ready(&base, &mut server).await;
-    assert!(ready.get("conformance").is_none());
-    let jwks: serde_json::Value = http()
-        .get(format!("{base}/.well-known/jwks.json"))
-        .send()
+    let env = [
+        ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
+        ("OAUTH2_SEED_PASSWORD", "a-real-seed-password-1"),
+    ];
+    let mut server = Server(command(port, &env).spawn().unwrap());
+    assert!(wait_ready(&base, &mut server)
         .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .get("conformance")
+        .is_none());
+    let jwks = get_json(&format!("{base}/.well-known/jwks.json")).await;
     assert!(!jwks.to_string().contains("conf-rs256"));
 }
 
@@ -383,51 +371,30 @@ fn persistent_database_with_conformance_mode_fails_closed() {
 #[test]
 fn invalid_or_missing_seed_fails_closed() {
     let port = free_port();
-    let (ok, out) = run_expecting_exit(command(
-        port,
-        &[
-            ("OAUTH2_CONFORMANCE_MODE", "1"),
-            ("OAUTH2_CONFORMANCE_SEED", "/nonexistent/seed.yaml"),
-        ],
-    ));
-    assert!(!ok);
-    assert!(out.contains("cannot read seed file"), "{out}");
-
     let (ok, out) = run_expecting_exit(command(port, &[("OAUTH2_CONFORMANCE_MODE", "1")]));
-    assert!(!ok);
-    assert!(out.contains("OAUTH2_CONFORMANCE_SEED"), "{out}");
+    assert!(!ok && out.contains("OAUTH2_CONFORMANCE_SEED"), "{out}");
 
     let dir = tempfile::tempdir().unwrap();
     let bad = dir.path().join("bad.yaml");
     std::fs::write(&bad, "issuer: http://x\nclients: []\nusers: []\nextra: 1\n").unwrap();
-    let (ok, out) = run_expecting_exit(command(
-        port,
-        &[
-            ("OAUTH2_CONFORMANCE_MODE", "1"),
-            ("OAUTH2_CONFORMANCE_SEED", bad.to_str().unwrap()),
-        ],
-    ));
-    assert!(!ok);
-    assert!(
-        out.contains("clients must contain at least one client"),
-        "{out}"
-    );
-
     let bad_ver = dir.path().join("bad-ver.yaml");
-    std::fs::write(
-        &bad_ver,
-        "seed_version: 2\nissuer: http://x\nclients: []\nusers: []\n",
-    )
-    .unwrap();
-    let (ok, out) = run_expecting_exit(command(
-        port,
-        &[
+    let ver_yaml = "seed_version: 2\nissuer: http://x\nclients: []\nusers: []\n";
+    std::fs::write(&bad_ver, ver_yaml).unwrap();
+    for (path, expect) in [
+        ("/nonexistent/seed.yaml", "cannot read seed file"),
+        (
+            bad.to_str().unwrap(),
+            "clients must contain at least one client",
+        ),
+        (bad_ver.to_str().unwrap(), "unsupported seed_version"),
+    ] {
+        let env = [
             ("OAUTH2_CONFORMANCE_MODE", "1"),
-            ("OAUTH2_CONFORMANCE_SEED", bad_ver.to_str().unwrap()),
-        ],
-    ));
-    assert!(!ok);
-    assert!(out.contains("unsupported seed_version"), "{out}");
+            ("OAUTH2_CONFORMANCE_SEED", path),
+        ];
+        let (ok, out) = run_expecting_exit(command(port, &env));
+        assert!(!ok && out.contains(expect), "expected {expect:?} in: {out}");
+    }
 }
 
 // ── SUT interface v2 (contract §7): capabilities + DPoP nonce mode ──────────
@@ -469,16 +436,15 @@ fn dpop_proof(htu: &str, jti: &str, nonce: Option<&str>) -> String {
     dpop_proof_ex("POST", htu, &extra, 0)
 }
 
-/// DPoP proof (`dpop+jwt`) over `method`/`htu`; extra claims merge in. `key` 1
-/// signs with a second, unrelated RSA key (wrong-key tests).
-fn dpop_proof_ex(method: &str, htu: &str, extra: &[(&str, serde_json::Value)], key: u8) -> String {
+fn dpop_keys() -> &'static [(String, serde_json::Value, String)] {
     use base64::{engine::general_purpose, Engine as _};
-    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     use oauth2_core::models::key_set::RsaComponentBytes;
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use rsa::traits::PublicKeyParts;
-    static KEYS: std::sync::OnceLock<Vec<(String, serde_json::Value)>> = std::sync::OnceLock::new();
-    let keys = KEYS.get_or_init(|| {
+    use sha2::Digest as _;
+    static KEYS: std::sync::OnceLock<Vec<(String, serde_json::Value, String)>> =
+        std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
         (0..2)
             .map(|_| {
                 let sk = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
@@ -489,11 +455,19 @@ fn dpop_proof_ex(method: &str, htu: &str, extra: &[(&str, serde_json::Value)], k
                     .to_string();
                 let n = general_purpose::URL_SAFE_NO_PAD.encode(pk.n().to_bytes_be());
                 let e = general_purpose::URL_SAFE_NO_PAD.encode(pk.e().to_bytes_be());
-                (pem, serde_json::json!({"kty": "RSA", "n": n, "e": e}))
+                let canon = format!("{{\"e\":\"{e}\",\"kty\":\"RSA\",\"n\":\"{n}\"}}");
+                let jkt = general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(canon));
+                (pem, serde_json::json!({"kty": "RSA", "n": n, "e": e}), jkt)
             })
             .collect()
-    });
-    let (pem, jwk) = &keys[usize::from(key)];
+    })
+}
+
+/// DPoP proof (`dpop+jwt`) over `method`/`htu`; extra claims merge in. `key` 1
+/// signs with a second, unrelated RSA key (wrong-key tests).
+fn dpop_proof_ex(method: &str, htu: &str, extra: &[(&str, serde_json::Value)], key: u8) -> String {
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    let (pem, jwk, _) = &dpop_keys()[usize::from(key)];
     let mut h = Header::new(Algorithm::RS256);
     h.typ = Some("dpop+jwt".to_string());
     h.jwk = Some(serde_json::from_value(jwk.clone()).unwrap());
@@ -529,32 +503,11 @@ async fn v2_capabilities_and_dpop_nonce_mode_in_conformance_mode() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
     let seed = v2_seed_file(&dir, port);
-    let base = format!("http://127.0.0.1:{port}");
-    let mut server = Server(
-        command(
-            port,
-            &[
-                ("OAUTH2_CONFORMANCE_MODE", "1"),
-                ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
-                ("OAUTH2_ENV", "test"),
-            ],
-        )
-        .spawn()
-        .unwrap(),
-    );
-    // Seed with a private_key_jwt client + public jwks is applied (ready).
+    let (base, mut server) = spawn_conformance(port, &seed);
     let ready = wait_ready(&base, &mut server).await;
     assert_eq!(ready["conformance"]["clients"], 2);
 
-    // Advertisement only lists what is implemented; no mtls/instances keys.
-    let caps: serde_json::Value = http()
-        .get(format!("{base}/conformance/capabilities"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let caps = get_json(&format!("{base}/conformance/capabilities")).await;
     assert_eq!(caps["interface_version"], 2);
     assert_eq!(
         caps["capabilities"],
@@ -584,15 +537,11 @@ async fn v2_capabilities_and_dpop_nonce_mode_in_conformance_mode() {
     }
 
     // Toggle on.
-    let on: serde_json::Value = http()
-        .post(format!("{base}/conformance/dpop-nonce"))
-        .json(&serde_json::json!({"required": true}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let on = post_json(
+        &format!("{base}/conformance/dpop-nonce"),
+        &serde_json::json!({"required": true}),
+    )
+    .await;
     assert_eq!(on["required"], true);
 
     // Proof without nonce → use_dpop_nonce + fresh DPoP-Nonce header.
@@ -610,18 +559,26 @@ async fn v2_capabilities_and_dpop_nonce_mode_in_conformance_mode() {
     let ok_body: serde_json::Value = serde_json::from_str(&ok_text).unwrap();
     assert_eq!(ok_body["token_type"], "DPoP");
 
-    // Forged nonce is rejected.
-    let forged = cc_token(&base, &dpop_proof(&htu, "jti-forged", Some("AAAA"))).await;
-    assert_eq!(forged.status(), 400);
+    // Forged nonce → 400 use_dpop_nonce + fresh DPoP-Nonce header (RFC 9449 §8).
+    for bad in ["AAECAwQFBgcICQoLDA0ODw", "AAAA"] {
+        let forged = cc_token(&base, &dpop_proof(&htu, &format!("jti-f-{bad}"), Some(bad))).await;
+        assert_eq!(forged.status(), 400);
+        let hdr = forged
+            .headers()
+            .get("dpop-nonce")
+            .and_then(|v| v.to_str().ok());
+        assert!(hdr.is_some_and(|s| !s.is_empty()), "missing DPoP-Nonce");
+        let fb: serde_json::Value = forged.json().await.unwrap();
+        assert_eq!(fb["error"], "use_dpop_nonce");
+    }
 
     // Toggle off restores the default.
-    let off = http()
-        .post(format!("{base}/conformance/dpop-nonce"))
-        .json(&serde_json::json!({"required": false}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(off.status(), 200);
+    let off = post_json(
+        &format!("{base}/conformance/dpop-nonce"),
+        &serde_json::json!({"required": false}),
+    )
+    .await;
+    assert_eq!(off["required"], false);
     assert_eq!(
         cc_token(&base, &dpop_proof(&htu, "jti-off", None))
             .await
@@ -634,114 +591,72 @@ async fn v2_capabilities_and_dpop_nonce_mode_in_conformance_mode() {
 async fn v2_endpoints_do_not_exist_outside_conformance_mode() {
     let port = free_port();
     let base = format!("http://127.0.0.1:{port}");
-    let mut server = Server(
-        command(port, &[("OAUTH2_SEED_PASSWORD", "a-real-seed-password-1")])
-            .spawn()
-            .unwrap(),
-    );
+    let env = [("OAUTH2_SEED_PASSWORD", "a-real-seed-password-1")];
+    let mut server = Server(command(port, &env).spawn().unwrap());
     wait_ready(&base, &mut server).await;
-    assert_eq!(
-        http()
-            .get(format!("{base}/conformance/capabilities"))
+    let h = http();
+    let caps = h
+        .get(format!("{base}/conformance/capabilities"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(caps.status(), 404);
+    for (p, b) in [
+        ("dpop-nonce", serde_json::json!({"required": true})),
+        ("storage-fault", serde_json::json!({"enabled": true})),
+    ] {
+        let r = h
+            .post(format!("{base}/conformance/{p}"))
+            .json(&b)
             .send()
             .await
-            .unwrap()
-            .status(),
-        404
-    );
-    let toggle = http()
-        .post(format!("{base}/conformance/dpop-nonce"))
-        .json(&serde_json::json!({"required": true}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(toggle.status(), 404, "toggle must not exist in normal mode");
-
-    let fault = http()
-        .post(format!("{base}/conformance/storage-fault"))
-        .json(&serde_json::json!({"enabled": true}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        fault.status(),
-        404,
-        "storage-fault must not exist in normal mode"
-    );
+            .unwrap();
+        assert_eq!(r.status(), 404, "{p} must not exist in normal mode");
+    }
 }
 
 // ── SUT interface v2 §7.9: storage-fault + readiness 503 ─────────────────────
 
-/// POST /conformance/storage-fault makes the SUT's own /ready answer 503 with
-/// a storage-unhealthy body; clearing it restores 200 with checks.database:ok.
-/// /health stays 200 throughout (contract §7.9).
+/// POST /conformance/storage-fault makes /ready answer 503 with
+/// storage-unhealthy body; clearing restores 200. /health stays 200 (§7.9).
 #[tokio::test]
 async fn v2_storage_fault_flips_ready_to_503_and_back() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
     let seed = v2_seed_file(&dir, port);
-    let base = format!("http://127.0.0.1:{port}");
-    let mut server = Server(
-        command(
-            port,
-            &[
-                ("OAUTH2_CONFORMANCE_MODE", "1"),
-                ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
-                ("OAUTH2_ENV", "test"),
-            ],
-        )
-        .spawn()
-        .unwrap(),
+    let (base, mut server) = spawn_conformance(port, &seed);
+    assert_eq!(
+        wait_ready(&base, &mut server).await["checks"]["database"],
+        "ok"
     );
-    let ready = wait_ready(&base, &mut server).await;
-    assert_eq!(ready["checks"]["database"], "ok");
-
-    let on: serde_json::Value = http()
-        .post(format!("{base}/conformance/storage-fault"))
-        .json(&serde_json::json!({"enabled": true}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(on["enabled"], true);
-
-    let failing = http()
-        .get(format!("{base}/ready"))
-        .header("accept", "application/json")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(failing.status(), 503, "fault must be observed by /ready");
-    let failing_body: serde_json::Value = failing.json().await.unwrap();
-    assert_eq!(failing_body["checks"]["database"], "unavailable");
-
-    // Liveness is independent of storage health.
-    let health = http().get(format!("{base}/health")).send().await.unwrap();
-    assert_eq!(health.status(), 200, "/health must stay 200 during a fault");
-
-    let off: serde_json::Value = http()
-        .post(format!("{base}/conformance/storage-fault"))
-        .json(&serde_json::json!({"enabled": false}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(off["enabled"], false);
-
-    let restored = http()
-        .get(format!("{base}/ready"))
-        .header("accept", "application/json")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(restored.status(), 200);
-    let restored_body: serde_json::Value = restored.json().await.unwrap();
-    assert_eq!(restored_body["status"], "ready");
-    assert_eq!(restored_body["checks"]["database"], "ok");
+    let (h, sf) = (http(), format!("{base}/conformance/storage-fault"));
+    let ready_url = format!("{base}/ready");
+    let get_ready = || {
+        h.get(&ready_url)
+            .header("accept", "application/json")
+            .send()
+    };
+    assert_eq!(
+        post_json(&sf, &serde_json::json!({"enabled": true})).await["enabled"],
+        true
+    );
+    let f = get_ready().await.unwrap();
+    assert_eq!(f.status(), 503, "fault must be observed by /ready");
+    let fb: serde_json::Value = f.json().await.unwrap();
+    assert_eq!(fb["checks"]["database"], "unavailable");
+    let health = h.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    assert_eq!(
+        post_json(&sf, &serde_json::json!({"enabled": false})).await["enabled"],
+        false
+    );
+    let r = get_ready().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let rb: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        (&rb["status"], &rb["checks"]["database"]),
+        (&"ready".into(), &"ok".into())
+    );
 }
 
 /// Malformed bodies are 400 and leave the fault state unchanged.
@@ -750,19 +665,7 @@ async fn v2_storage_fault_rejects_bad_bodies_without_changing_state() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
     let seed = v2_seed_file(&dir, port);
-    let base = format!("http://127.0.0.1:{port}");
-    let mut server = Server(
-        command(
-            port,
-            &[
-                ("OAUTH2_CONFORMANCE_MODE", "1"),
-                ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
-                ("OAUTH2_ENV", "test"),
-            ],
-        )
-        .spawn()
-        .unwrap(),
-    );
+    let (base, mut server) = spawn_conformance(port, &seed);
     wait_ready(&base, &mut server).await;
 
     for body in [
@@ -803,138 +706,48 @@ async fn v2_mtls_listener_enforces_client_certs_and_advertises_capability() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();
 
-    let run_openssl = |args: &[&str]| {
+    let run_openssl = |args: &str| {
         let out = Command::new("openssl")
-            .args(args)
+            .current_dir(p)
+            .args(args.split_whitespace())
             .output()
             .expect("openssl binary available");
         assert!(
             out.status.success(),
-            "openssl exited with status {:?}",
+            "openssl exited {:?}",
             out.status.code()
         );
     };
 
     // 1. CA key + self-signed CA cert
-    let ca_key = p.join("ca.key.pem");
     let ca_cert = p.join("ca.pem");
-    run_openssl(&[
-        "req",
-        "-x509",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
-        "-nodes",
-        "-keyout",
-        ca_key.to_str().unwrap(),
-        "-out",
-        ca_cert.to_str().unwrap(),
-        "-days",
-        "30",
-        "-subj",
-        "/CN=test-mtls-ca",
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
-        "-addext",
-        "keyUsage=critical,keyCertSign,cRLSign",
-    ]);
+    run_openssl("req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ca.key.pem -out ca.pem -days 30 -subj /CN=test-mtls-ca -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign");
 
     // 2. Server cert (SAN=IP:127.0.0.1,DNS:localhost) signed by CA
-    let srv_key = p.join("server.key.pem");
-    let srv_csr = p.join("server.csr");
-    let srv_ext = p.join("server.ext");
-    let srv_cert = p.join("server.pem");
+    let (srv_key, srv_cert) = (p.join("server.key.pem"), p.join("server.pem"));
     std::fs::write(
-        &srv_ext,
+        p.join("server.ext"),
         "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
     )
     .unwrap();
-    run_openssl(&[
-        "req",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
-        "-nodes",
-        "-keyout",
-        srv_key.to_str().unwrap(),
-        "-out",
-        srv_csr.to_str().unwrap(),
-        "-subj",
-        "/CN=localhost",
-    ]);
-    run_openssl(&[
-        "x509",
-        "-req",
-        "-in",
-        srv_csr.to_str().unwrap(),
-        "-CA",
-        ca_cert.to_str().unwrap(),
-        "-CAkey",
-        ca_key.to_str().unwrap(),
-        "-CAcreateserial",
-        "-out",
-        srv_cert.to_str().unwrap(),
-        "-days",
-        "30",
-        "-extfile",
-        srv_ext.to_str().unwrap(),
-    ]);
+    run_openssl("req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout server.key.pem -out server.csr -subj /CN=localhost");
+    run_openssl("x509 -req -in server.csr -CA ca.pem -CAkey ca.key.pem -CAcreateserial -out server.pem -days 30 -extfile server.ext");
 
     // 3. Two CA-trusted client certs: matching DN and wrong DN
-    let cli_ext = p.join("client.ext");
     std::fs::write(
-        &cli_ext,
+        p.join("client.ext"),
         "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n",
     )
     .unwrap();
     let issue_client = |name: &str, subj: &str| {
-        let key = p.join(format!("{name}.key.pem"));
-        let csr = p.join(format!("{name}.csr"));
-        let cert = p.join(format!("{name}.pem"));
-        let der = p.join(format!("{name}.der"));
-        run_openssl(&[
-            "req",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-nodes",
-            "-keyout",
-            key.to_str().unwrap(),
-            "-out",
-            csr.to_str().unwrap(),
-            "-subj",
-            subj,
-        ]);
-        run_openssl(&[
-            "x509",
-            "-req",
-            "-in",
-            csr.to_str().unwrap(),
-            "-CA",
-            ca_cert.to_str().unwrap(),
-            "-CAkey",
-            ca_key.to_str().unwrap(),
-            "-CAcreateserial",
-            "-out",
-            cert.to_str().unwrap(),
-            "-days",
-            "30",
-            "-extfile",
-            cli_ext.to_str().unwrap(),
-        ]);
-        run_openssl(&[
-            "x509",
-            "-in",
-            cert.to_str().unwrap(),
-            "-outform",
-            "DER",
-            "-out",
-            der.to_str().unwrap(),
-        ]);
-        (cert, key, der)
+        run_openssl(&format!("req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout {name}.key.pem -out {name}.csr -subj {subj}"));
+        run_openssl(&format!("x509 -req -in {name}.csr -CA ca.pem -CAkey ca.key.pem -CAcreateserial -out {name}.pem -days 30 -extfile client.ext"));
+        run_openssl(&format!("x509 -in {name}.pem -outform DER -out {name}.der"));
+        (
+            p.join(format!("{name}.pem")),
+            p.join(format!("{name}.key.pem")),
+            p.join(format!("{name}.der")),
+        )
     };
     let (cert_a, key_a, der_a) = issue_client("client-a", "/O=oauth2-conformance/CN=client-mtls");
     let (cert_wrong, key_wrong, _) =
@@ -996,14 +809,7 @@ users:
     wait_ready(&base, &mut server).await;
 
     // Capabilities advertises `mtls` and `mtls.base_url`.
-    let caps: serde_json::Value = http()
-        .get(format!("{base}/conformance/capabilities"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let caps = get_json(&format!("{base}/conformance/capabilities")).await;
     assert!(
         caps["capabilities"]
             .as_array()
@@ -1031,62 +837,63 @@ users:
     };
 
     // Valid client cert A succeeds and returns a JWT with matching cnf.x5t#S256.
-    let cli_a = build_mtls_client(Some(&cert_a), Some(&key_a));
-    let ok_resp = cli_a
-        .post(format!("{mtls_base}/oauth/token"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("grant_type=client_credentials&client_id=client-mtls")
-        .send()
-        .await
-        .unwrap();
+    let tok_url = format!("{mtls_base}/oauth/token");
+    let form = [
+        ("grant_type", "client_credentials"),
+        ("client_id", "client-mtls"),
+    ];
+    let ok_resp = post_form(
+        &build_mtls_client(Some(&cert_a), Some(&key_a)),
+        &tok_url,
+        &form,
+    )
+    .send()
+    .await
+    .unwrap();
     let ok_status = ok_resp.status();
     let ok_json: serde_json::Value = ok_resp.json().await.unwrap();
     assert_eq!(ok_status, 200, "mTLS token failed: {ok_json}");
     let at = ok_json["access_token"].as_str().unwrap();
-    let payload_b64 = at.split('.').nth(1).unwrap();
-    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).unwrap();
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(at.split('.').nth(1).unwrap())
+        .unwrap();
     let payload_json: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
     let expected_x5t = URL_SAFE_NO_PAD.encode(Sha256::digest(std::fs::read(&der_a).unwrap()));
     assert_eq!(payload_json["cnf"]["x5t#S256"], expected_x5t);
 
     // Wrong Subject DN cert fails at app level with 401 invalid_client.
-    let cli_wrong = build_mtls_client(Some(&cert_wrong), Some(&key_wrong));
-    let wrong_resp = cli_wrong
-        .post(format!("{mtls_base}/oauth/token"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("grant_type=client_credentials&client_id=client-mtls")
-        .send()
-        .await
-        .unwrap();
+    let wrong_resp = post_form(
+        &build_mtls_client(Some(&cert_wrong), Some(&key_wrong)),
+        &tok_url,
+        &form,
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(wrong_resp.status(), 401);
-    let wrong_json: serde_json::Value = wrong_resp.json().await.unwrap();
-    assert_eq!(wrong_json["error"], "invalid_client");
+    assert_eq!(
+        wrong_resp.json::<serde_json::Value>().await.unwrap()["error"],
+        "invalid_client"
+    );
 
     // No client cert completes TLS handshake (`allow_unauthenticated`) and fails cleanly (401).
-    let cli_none = build_mtls_client(None, None);
-    let no_cert_resp = cli_none
-        .post(format!("{mtls_base}/oauth/token"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("grant_type=client_credentials&client_id=client-mtls")
+    let no_cert_resp = post_form(&build_mtls_client(None, None), &tok_url, &form)
         .send()
         .await
         .unwrap();
     assert_eq!(no_cert_resp.status(), 401);
 
     // Plain HTTP port strips spoofed X-Client-Cert-Thumbprint / X-SSL-Client-S-DN headers.
-    let spoof_resp = http()
-        .post(format!("{base}/oauth/token"))
+    let spoof_resp = post_form(&http(), &format!("{base}/oauth/token"), &form)
         .header("X-Client-Cert-Thumbprint", &expected_x5t)
         .header("X-SSL-Client-S-DN", "CN=client-mtls,O=oauth2-conformance")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body("grant_type=client_credentials&client_id=client-mtls")
         .send()
         .await
         .unwrap();
     assert_eq!(
         spoof_resp.status(),
         401,
-        "spoofed client cert headers on plain HTTP must be stripped when mTLS proxy is active"
+        "spoofed client cert headers must be stripped"
     );
 }
 
@@ -1176,7 +983,7 @@ async fn logout_seed_registers_the_redirect_and_the_loopback_receiver() {
     assert!(notice.join().unwrap().starts_with("POST /bc-logout "));
 }
 
-/// GET `htu` with `Authorization: auth` (+ optional `DPoP` proof) → response.
+/// GET `htu` with `Authorization` (+ optional `DPoP` proof) → response.
 async fn dpop_get(htu: &str, auth: &str, proof: Option<&str>) -> (u16, reqwest::header::HeaderMap) {
     let mut r = http().get(htu).header("authorization", auth);
     if let Some(p) = proof {
@@ -1186,42 +993,40 @@ async fn dpop_get(htu: &str, auth: &str, proof: Option<&str>) -> (u16, reqwest::
     (resp.status().as_u16(), resp.headers().clone())
 }
 
-/// POST `/conformance/dpop-nonce` with `{"required": v}` → HTTP status.
-async fn nonce_toggle(h: &reqwest::Client, base: &str, v: bool) -> u16 {
-    let j = serde_json::json!({"required": v});
-    let url = format!("{base}/conformance/dpop-nonce");
-    let resp = h.post(&url).json(&j).send().await.unwrap();
-    resp.status().as_u16()
-}
-
 #[tokio::test]
 async fn userinfo_dpop_ath_and_key_binding() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
     let seed = seed_file(&dir, port);
-    let (base, h) = (format!("http://127.0.0.1:{port}"), http());
-    let env = [
-        ("OAUTH2_CONFORMANCE_MODE", "1"),
-        ("OAUTH2_CONFORMANCE_SEED", seed.to_str().unwrap()),
-    ];
-    let mut s = Server(command(port, &env).spawn().unwrap());
+    let (base, mut s) = spawn_conformance(port, &seed);
+    let h = http();
     wait_ready(&base, &mut s).await;
     let q0 = "response_type=code&client_id=client-a&scope=openid&state=xyz";
     let url = format!("{base}/oauth/authorize?{q0}&code_challenge_method=S256&code_challenge={CHALLENGE}&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback");
     let c = cookie_of(&h.get(&url).send().await.unwrap()).expect("session");
     let lp = [("username", "alice"), ("password", "test-only-password")];
-    let login = post_form(&h, &format!("{base}/auth/login"), &lp);
-    let c = cookie_of(&login.header("cookie", &c).send().await.unwrap()).unwrap_or(c);
+    let c = cookie_of(
+        &post_form(&h, &format!("{base}/auth/login"), &lp)
+            .header("cookie", &c)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .unwrap_or(c);
     let r = h.get(&url).header("cookie", &c).send().await.unwrap();
     let loc = r.headers()["location"].to_str().unwrap().to_string();
-    let part = loc.split("code=").nth(1).unwrap();
-    let code = part.split('&').next().unwrap();
-    let (cv, ru) = (VERIFIER, "https://client.example/callback");
+    let code = loc
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
     let form = [
         ("grant_type", "authorization_code"),
         ("code", code),
-        ("code_verifier", cv),
-        ("redirect_uri", ru),
+        ("code_verifier", VERIFIER),
+        ("redirect_uri", "https://client.example/callback"),
     ];
     let pf = dpop_proof(&format!("{base}/oauth/token"), "jti-code", None);
     let resp = post_form(&h, &format!("{base}/oauth/token"), &form)
@@ -1230,8 +1035,11 @@ async fn userinfo_dpop_ath_and_key_binding() {
     let b: serde_json::Value = resp.send().await.unwrap().json().await.unwrap();
     assert_eq!(b["token_type"], "DPoP");
     let at = b["access_token"].as_str().unwrap().to_string();
-    let dec = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>;
-    let idc = dec(b["id_token"].as_str().unwrap()).unwrap().claims;
+    let idc = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(
+        b["id_token"].as_str().unwrap(),
+    )
+    .unwrap()
+    .claims;
     assert!(idc["auth_time"].as_i64().is_some_and(|t| t > 0), "{idc}");
     let htu = format!("{base}/oauth/userinfo");
     let (auth, ath) = (format!("DPoP {at}"), ath_of(&at));
@@ -1248,14 +1056,15 @@ async fn userinfo_dpop_ath_and_key_binding() {
         ("ba", Some(bad.as_str()), 0, 401),
         ("wk", Some(ath.as_str()), 1, 401),
     ] {
-        let got = dpop_get(&htu, &auth, Some(&p(jti, a, None, k))).await.0;
-        assert_eq!(got, want, "{jti}");
+        assert_eq!(
+            dpop_get(&htu, &auth, Some(&p(jti, a, None, k))).await.0,
+            want,
+            "{jti}"
+        );
     }
     assert_eq!(dpop_get(&htu, &auth, None).await.0, 401);
-    let bearer = format!("Bearer {at}");
-    assert_eq!(dpop_get(&htu, &bearer, None).await.0, 401);
-    // RFC 9449 §6.2: introspection of a DPoP-bound token (with a matching DPoP
-    // proof) reports token_type DPoP.
+    assert_eq!(dpop_get(&htu, &format!("Bearer {at}"), None).await.0, 401);
+    // RFC 9449 §6.2: introspection of a DPoP-bound token reports token_type DPoP.
     let iurl = format!("{base}/oauth/introspect");
     let ip = dpop_proof_ex(
         "POST",
@@ -1263,24 +1072,186 @@ async fn userinfo_dpop_ath_and_key_binding() {
         &[("ath", ath.clone().into()), ("jti", "i1".into())],
         0,
     );
-    let ir = post_form(&h, &iurl, &[("token", at.as_str())]);
-    let ir = ir
+    let ib: serde_json::Value = post_form(&h, &iurl, &[("token", at.as_str())])
         .basic_auth("client-a", Some("test-only-secret"))
-        .header("DPoP", ip);
-    let ib: serde_json::Value = ir.send().await.unwrap().json().await.unwrap();
-    assert_eq!(&ib["active"], &serde_json::Value::Bool(true), "{ib}");
-    assert_eq!(&ib["token_type"], &serde_json::Value::from("DPoP"), "{ib}");
-    // RFC 9449 §8: nonce enforcement challenges an un-nonced DPoP-bound request
-    // with 401 use_dpop_nonce (+ no-store + DPoP-Nonce); the retry succeeds.
-    assert_eq!(nonce_toggle(&h, &base, true).await, 200);
-    let chal = dpop_get(&htu, &auth, Some(&p("ch", Some(&ath), None, 0))).await;
-    assert_eq!(chal.0, 401);
-    let hh = chal.1;
-    let www = hh["www-authenticate"].to_str().unwrap().to_string();
-    assert!(www.contains("use_dpop_nonce"), "{www}");
+        .header("DPoP", ip)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ib["active"], true, "{ib}");
+    assert_eq!(ib["token_type"], "DPoP", "{ib}");
+    // RFC 9449 §8: nonce challenge returns 401 use_dpop_nonce + no-store + DPoP-Nonce.
+    post_json(
+        &format!("{base}/conformance/dpop-nonce"),
+        &serde_json::json!({"required": true}),
+    )
+    .await;
+    let (st, hh) = dpop_get(&htu, &auth, Some(&p("ch", Some(&ath), None, 0))).await;
+    assert_eq!(st, 401);
+    assert!(hh["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .contains("use_dpop_nonce"));
     assert_eq!(hh["cache-control"], "no-store");
     let nonce = hh["dpop-nonce"].to_str().unwrap().to_string();
-    let pr = p("ch2", Some(&ath), Some(&nonce), 0);
-    assert_eq!(dpop_get(&htu, &auth, Some(&pr)).await.0, 200);
-    assert_eq!(nonce_toggle(&h, &base, false).await, 200);
+    assert_eq!(
+        dpop_get(&htu, &auth, Some(&p("ch2", Some(&ath), Some(&nonce), 0)))
+            .await
+            .0,
+        200
+    );
+    post_json(
+        &format!("{base}/conformance/dpop-nonce"),
+        &serde_json::json!({"required": false}),
+    )
+    .await;
+}
+
+/// Per-client `dpop_nonce_required` on `/oauth/userinfo` via `storage.get_client`,
+/// plus fail-closed `/oauth/token` when `resolve_client` encounters a storage error.
+#[actix_web::test]
+async fn userinfo_per_client_dpop_nonce_and_token_lookup_fail_closed() {
+    use actix::Actor;
+    use actix_web::{test, web, App};
+    use oauth2_actix::actors::{AuthActor, ClientActor, CreateToken, TokenActor, TokenActorPool};
+    use oauth2_actix::handlers::{
+        dpop::DpopReplayStore, dpop_nonce::DpopNonceIssuer, wellknown::OidcConfig,
+    };
+    use oauth2_core::{models::key_set::KeySet, Client, User};
+    use std::sync::{Arc, RwLock};
+
+    let issuer = "https://as.example";
+    let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .unwrap();
+    storage.init().await.unwrap();
+    let user = User::new("alice".into(), "h".into(), "alice@example.test".into());
+    storage.save_user(&user).await.unwrap();
+    let mut client = Client::new(
+        "c-nonce".into(),
+        "sec".into(),
+        vec!["https://client.example/cb".into()],
+        vec!["authorization_code".into()],
+        "openid email".into(),
+        "Nonce Client".into(),
+    );
+    client.dpop_nonce_required = true;
+    storage.save_client(&client).await.unwrap();
+    let ta = TokenActor::new(storage.clone(), JWT_SECRET.into(), issuer.into()).start();
+    let msg = CreateToken {
+        user_id: Some(user.id),
+        client_id: client.client_id,
+        scope: "openid email".into(),
+        include_refresh: false,
+        token_family: None,
+        resources: vec![],
+        cnf: Some(serde_json::json!({"jkt": &dpop_keys()[0].2})),
+        authorization_details: None,
+        act: None,
+        ttl_override_secs: None,
+        sub_profile: None,
+        txn: None,
+        span: tracing::Span::current(),
+    };
+    let tok = ta.send(msg).await.unwrap().unwrap();
+    let oidc = OidcConfig {
+        issuer: issuer.into(),
+        jwt_secret: JWT_SECRET.into(),
+        id_token_alg: "HS256".into(),
+        id_token_kid: None,
+        id_token_private_key_pem: None,
+    };
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(TokenActorPool::new(vec![ta])))
+            .app_data(web::Data::new(oidc.clone()))
+            .app_data(web::Data::new(storage))
+            .app_data(web::Data::new(DpopReplayStore::new()))
+            .app_data(web::Data::new(DpopNonceIssuer::new([0x33u8; 32], 300)))
+            .route(
+                "/oauth/userinfo",
+                web::get().to(oauth2_actix::handlers::wellknown::userinfo),
+            ),
+    )
+    .await;
+    let htu = format!("{issuer}/oauth/userinfo");
+    let (ath, auth) = (
+        ath_of(&tok.access_token),
+        format!("DPoP {}", tok.access_token),
+    );
+    let ui_req = |p: &str| {
+        test::TestRequest::get()
+            .uri("/oauth/userinfo")
+            .insert_header(("Authorization", auth.as_str()))
+            .insert_header(("DPoP", p))
+            .to_request()
+    };
+    let p1 = dpop_proof_ex(
+        "GET",
+        &htu,
+        &[("jti", "pc-1".into()), ("ath", ath.clone().into())],
+        0,
+    );
+    let r1 = test::call_service(&app, ui_req(&p1)).await;
+    assert_eq!(r1.status(), 401);
+    let hdr = |r: &actix_web::dev::ServiceResponse, k: &str| {
+        r.headers().get(k).unwrap().to_str().unwrap().to_string()
+    };
+    assert!(hdr(&r1, "www-authenticate").contains("use_dpop_nonce"));
+    assert_eq!(hdr(&r1, "cache-control"), "no-store");
+    let nonce = hdr(&r1, "dpop-nonce");
+    let p2 = dpop_proof_ex(
+        "GET",
+        &htu,
+        &[
+            ("jti", "pc-2".into()),
+            ("ath", ath.into()),
+            ("nonce", nonce.into()),
+        ],
+        0,
+    );
+    let r2 = test::call_service(&app, ui_req(&p2)).await;
+    assert_eq!(r2.status(), 200);
+    assert!(!hdr(&r2, "dpop-nonce").is_empty());
+    assert_eq!(hdr(&r2, "cache-control"), "no-store");
+
+    // Fail-closed `/oauth/token` when `storage.get_client` errors (uninitialized DB).
+    let broken = oauth2_storage_factory::create_storage("sqlite::memory:")
+        .await
+        .unwrap();
+    let bta = TokenActor::new(broken.clone(), JWT_SECRET.into(), issuer.into()).start();
+    let tok_app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(TokenActorPool::new(vec![bta])))
+            .app_data(web::Data::new(ClientActor::new(broken.clone()).start()))
+            .app_data(web::Data::new(AuthActor::new(broken).start()))
+            .app_data(web::Data::new(JWT_SECRET.to_string()))
+            .app_data(web::Data::new(
+                oauth2_observability::Metrics::new().unwrap(),
+            ))
+            .app_data(web::Data::new(oidc))
+            .app_data(web::Data::new(Arc::new(RwLock::new(KeySet::default()))))
+            .app_data(web::Data::new(false))
+            .app_data(web::Data::new(DpopReplayStore::new()))
+            .app_data(web::Data::new(DpopNonceIssuer::new([0x33u8; 32], 300)))
+            .route(
+                "/oauth/token",
+                web::post().to(oauth2_actix::handlers::oauth::token),
+            ),
+    )
+    .await;
+    let tp = dpop_proof("http://127.0.0.1:8080/oauth/token", "jti-err", None);
+    let req = test::TestRequest::post()
+        .uri("/oauth/token")
+        .insert_header(("Host", "127.0.0.1:8080"))
+        .insert_header(("DPoP", tp.as_str()))
+        .set_form([
+            ("grant_type", "unsupported_grant_type"),
+            ("client_id", "c-nonce"),
+        ])
+        .to_request();
+    assert_eq!(test::call_service(&tok_app, req).await.status(), 500);
 }
