@@ -127,7 +127,7 @@ impl AuthorizationCode {
         claims_request: Option<String>,
         ttl_seconds: i64,
     ) -> Self {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let clamped_ttl = ttl_seconds.clamp(1, 600);
         let expires_at = now + Duration::seconds(clamped_ttl);
 
@@ -159,7 +159,7 @@ impl AuthorizationCode {
     }
 
     pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        crate::clock::now() > self.expires_at
     }
 
     pub fn is_valid(&self) -> bool {

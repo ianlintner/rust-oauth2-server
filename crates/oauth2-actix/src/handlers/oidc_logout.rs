@@ -122,7 +122,7 @@ fn build_logout_token(
         ));
     }
 
-    let now = chrono::Utc::now().timestamp();
+    let now = oauth2_core::clock::now_timestamp();
     let jti = uuid::Uuid::new_v4().to_string();
 
     let mut claims: HashMap<String, serde_json::Value> = HashMap::new();

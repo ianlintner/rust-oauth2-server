@@ -501,7 +501,7 @@ async fn build_introspection_response(
     }
 
     let iss = oidc_config.map(|c| c.issuer.as_str()).unwrap_or("");
-    let iat = chrono::Utc::now().timestamp();
+    let iat = oauth2_core::clock::now_timestamp();
     let aud = caller_client_id.map(|s| s.to_string());
     let jwt_claims = IntrospectionJwtClaims {
         iss,

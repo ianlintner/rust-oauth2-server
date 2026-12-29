@@ -5,6 +5,7 @@
 
 pub mod at_rest;
 pub mod chrono_serde;
+pub mod clock;
 pub mod models;
 pub mod token_types;
 pub mod utils;

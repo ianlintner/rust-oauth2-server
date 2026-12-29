@@ -2050,6 +2050,11 @@ pub async fn run() -> std::io::Result<()> {
                                 "/storage-fault",
                                 web::post()
                                     .to(oauth2_actix::handlers::conformance::set_storage_fault),
+                            )
+                            .route(
+                                "/clock",
+                                web::post()
+                                    .to(oauth2_actix::handlers::conformance::advance_clock),
                             ),
                     );
                 }

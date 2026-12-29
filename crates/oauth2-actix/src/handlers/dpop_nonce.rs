@@ -116,7 +116,7 @@ impl DpopNonceIssuer {
     }
 
     fn current_bucket(&self) -> u64 {
-        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let now = oauth2_core::clock::now_timestamp().max(0) as u64;
         now / self.lifetime_secs
     }
 

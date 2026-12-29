@@ -51,7 +51,7 @@ impl DeviceAuthorization {
         expires_in_seconds: i64,
         interval_seconds: i32,
     ) -> Self {
-        let now = Utc::now();
+        let now = crate::clock::now();
         Self {
             id: Uuid::new_v4().to_string(),
             device_code,
@@ -70,7 +70,7 @@ impl DeviceAuthorization {
     }
 
     pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        crate::clock::now() > self.expires_at
     }
 
     /// RFC 8628 §3.5: a poll is too fast when the previous poll happened

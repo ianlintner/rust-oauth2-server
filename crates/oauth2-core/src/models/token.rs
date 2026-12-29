@@ -107,7 +107,7 @@ impl IdTokenClaims {
         duration_seconds: i64,
         access_token: Option<&str>,
     ) -> Self {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let exp = now + Duration::seconds(duration_seconds);
 
         // Compute at_hash: left half of SHA-256 of the access_token, base64url-encoded
@@ -306,7 +306,7 @@ impl Claims {
         duration_seconds: i64,
         issuer: &str,
     ) -> Self {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let exp = now + Duration::seconds(duration_seconds);
 
         Self {
@@ -394,12 +394,23 @@ impl Claims {
     }
 
     pub fn decode(token: &str, secret: &str) -> Result<Self, jsonwebtoken::errors::Error> {
+        let validation = Validation {
+            validate_exp: false,
+            ..Default::default()
+        };
         let token_data = jsonwebtoken::decode::<Claims>(
             token,
             &DecodingKey::from_secret(secret.as_ref()),
-            &Validation::default(),
+            &validation,
         )?;
-        Ok(token_data.claims)
+        let claims = token_data.claims;
+        if claims.exp > crate::clock::now_timestamp() {
+            Ok(claims)
+        } else {
+            Err(jsonwebtoken::errors::Error::from(
+                jsonwebtoken::errors::ErrorKind::ExpiredSignature,
+            ))
+        }
     }
 
     /// Decode the payload of a JWT without verifying the signature.
@@ -482,12 +493,19 @@ impl Claims {
                         DecodingKey::from_rsa_components(&n, &e)?
                     }
                 };
-                let validation = match key.algorithm {
+                let mut validation = match key.algorithm {
                     KeyAlgorithm::HS256 => Validation::default(),
                     KeyAlgorithm::RS256 => Validation::new(jsonwebtoken::Algorithm::RS256),
                 };
+                validation.validate_exp = false;
                 let token_data = jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation)?;
-                return Ok(token_data.claims);
+                let claims = token_data.claims;
+                if claims.exp > crate::clock::now_timestamp() {
+                    return Ok(claims);
+                }
+                return Err(jsonwebtoken::errors::Error::from(
+                    jsonwebtoken::errors::ErrorKind::ExpiredSignature,
+                ));
             }
         }
 
@@ -498,8 +516,19 @@ impl Claims {
                 continue;
             }
             let decoding_key = DecodingKey::from_secret(&key.key_material);
-            match jsonwebtoken::decode::<Claims>(token, &decoding_key, &Validation::default()) {
-                Ok(data) => return Ok(data.claims),
+            let validation = Validation {
+                validate_exp: false,
+                ..Default::default()
+            };
+            match jsonwebtoken::decode::<Claims>(token, &decoding_key, &validation) {
+                Ok(data) => {
+                    if data.claims.exp > crate::clock::now_timestamp() {
+                        return Ok(data.claims);
+                    }
+                    last_err = Some(jsonwebtoken::errors::Error::from(
+                        jsonwebtoken::errors::ErrorKind::ExpiredSignature,
+                    ));
+                }
                 Err(e) => last_err = Some(e),
             }
         }
@@ -574,7 +603,7 @@ impl Token {
         expires_in: i32,
         token_family: Option<String>,
     ) -> Self {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let expires_at = now + Duration::seconds(i64::from(expires_in));
 
         Self {
@@ -597,7 +626,7 @@ impl Token {
     }
 
     pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        crate::clock::now() > self.expires_at
     }
 
     pub fn is_valid(&self) -> bool {

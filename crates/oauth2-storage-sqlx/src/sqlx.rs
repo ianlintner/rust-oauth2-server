@@ -1618,7 +1618,7 @@ impl Storage for SqlxStorage {
 
     async fn expire_device_authorization(&self, device_code: &str) -> Result<(), OAuth2Error> {
         let device_code = &oauth2_core::at_rest::protect_bearer(device_code);
-        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let past = oauth2_core::clock::now() - chrono::Duration::seconds(1);
         match &self.pool {
             DatabasePool::Sqlite(pool) => {
                 sqlx::query(
@@ -2225,7 +2225,7 @@ impl Storage for SqlxStorage {
         jti: &str,
         expires_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, OAuth2Error> {
-        let now = chrono::Utc::now();
+        let now = oauth2_core::clock::now();
         let inserted = match &self.pool {
             DatabasePool::Sqlite(pool) => {
                 sqlx::query("DELETE FROM dpop_jtis WHERE expires_at < ?")

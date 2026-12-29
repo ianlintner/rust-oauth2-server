@@ -19,10 +19,7 @@ use crate::handlers::cimd::CimdFetcher;
 use crate::handlers::client_resolver::{
     canonical_cimd_client_id, materialize_cimd_client, resolve_client,
 };
-use crate::handlers::dpop::{
-    build_request_url_bounded, enforce_dpop_nonce, single_dpop_header, validate_dpop_proof,
-    DpopReplayStore,
-};
+use crate::handlers::dpop::{build_request_url_bounded, single_dpop_header, DpopReplayStore};
 use crate::handlers::dpop_nonce::{use_dpop_nonce_response, DpopNonceIssuer};
 use crate::handlers::jwks_cache::JwksCache;
 use crate::handlers::wellknown::OidcConfig;
@@ -1280,7 +1277,7 @@ pub async fn authorize(
         let auth_time: Option<i64> = session.get("auth_time").unwrap_or(None);
         match auth_time {
             Some(at) => {
-                let now = chrono::Utc::now().timestamp();
+                let now = oauth2_core::clock::now_timestamp();
                 now > at + max_age as i64
             }
             None => true, // No auth_time recorded → treat as expired.
@@ -1301,7 +1298,7 @@ pub async fn authorize(
             // return_to left over from an abandoned (possibly attacker-initiated)
             // authorization request instead of silently replaying it.
             session
-                .insert("return_to_ts", chrono::Utc::now().timestamp())
+                .insert("return_to_ts", oauth2_core::clock::now_timestamp())
                 .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))?;
 
             // OIDC Core §3.1.2.1: forward login_hint to the login form
@@ -1979,52 +1976,66 @@ pub async fn token(
             .as_ref()
             .map(|d| d.as_ref())
             .unwrap_or_else(|| DpopReplayStore::shared_fallback());
+        // Resolve the nonce policy (non-fatal `invalid_client`) BEFORE
+        // validation so a stale nonce surfaces as `use_dpop_nonce` before
+        // the `iat` window / replay checks (D6 part 2).
+        let active_nonce_issuer: Option<&DpopNonceIssuer> =
+            {
+                let forced =
+                    crate::handlers::conformance::dpop_nonce_forced(conformance_controls.as_ref());
+                let client_requires_nonce = match resolve_client(
+                    &form.client_id,
+                    client_actor.get_ref(),
+                    cimd.as_ref().map(|d| d.get_ref()),
+                    &agent,
+                )
+                .await
+                {
+                    Ok(client) => client.dpop_nonce_required,
+                    Err(e) if e.error == "invalid_client" => false,
+                    Err(e) => return Err(e),
+                };
+                if client_requires_nonce || forced {
+                    match dpop_nonce_issuer.as_ref().map(|d| d.as_ref()) {
+                        Some(issuer) => Some(issuer),
+                        None => return Err(OAuth2Error::new(
+                            "server_error",
+                            Some(
+                                "DPoP nonce enforcement required but no nonce issuer is configured",
+                            ),
+                        )),
+                    }
+                } else {
+                    None
+                }
+            };
         // `expected_ath = None`: the token endpoint issues the access token,
         // so no token accompanies the proof (RFC 9449 §7.1 applies to
         // protected-resource / introspection requests).
-        Some(validate_dpop_proof(&dpop_str, method, &token_url, replay_store, None).await?)
-    } else {
-        None
-    };
-    let dpop_jkt: Option<String> = dpop_validated.as_ref().map(|v| v.jkt.clone());
-
-    // RFC 9449 §§8, 9: per-client / conformance-forced nonce enforcement.
-    // Fail closed: storage or actor errors abort before grant dispatch, and a
-    // required nonce without a wired issuer returns `server_error`; only an
-    // unknown/disabled `invalid_client` falls through to the grant handler.
-    if let Some(validated) = &dpop_validated {
-        let forced = crate::handlers::conformance::dpop_nonce_forced(conformance_controls.as_ref());
-        let client_requires_nonce = match resolve_client(
-            &form.client_id,
-            client_actor.get_ref(),
-            cimd.as_ref().map(|d| d.get_ref()),
-            &agent,
+        match crate::handlers::dpop::validate_dpop_proof_with_nonce(
+            &dpop_str,
+            method,
+            &token_url,
+            replay_store,
+            None,
+            active_nonce_issuer,
         )
         .await
         {
-            Ok(client) => client.dpop_nonce_required,
-            Err(e) if e.error == "invalid_client" => false,
-            Err(e) => return Err(e),
-        };
-        if client_requires_nonce || forced {
-            let Some(issuer) = dpop_nonce_issuer.as_ref().map(|d| d.as_ref()) else {
-                return Err(OAuth2Error::new(
-                    "server_error",
-                    Some("DPoP nonce enforcement required but no nonce issuer is configured"),
-                ));
-            };
-            match enforce_dpop_nonce(validated, issuer) {
-                Ok(()) => {}
-                Err(e) if e.error == "use_dpop_nonce" => {
-                    return Ok(use_dpop_nonce_response(
-                        issuer,
-                        e.error_description.as_deref(),
-                    ));
-                }
-                Err(e) => return Err(e),
+            Ok(v) => Some(v),
+            Err(e) if e.error == "use_dpop_nonce" => {
+                return Ok(use_dpop_nonce_response(
+                    active_nonce_issuer.expect("use_dpop_nonce implies an issuer"),
+                    e.error_description.as_deref(),
+                ))
             }
+            Err(e) => return Err(e),
         }
-    }
+    } else {
+        None
+    };
+
+    let dpop_jkt: Option<String> = dpop_validated.as_ref().map(|v| v.jkt.clone());
 
     // RFC 8705: mTLS certificate-bound tokens — trust the reverse proxy thumbprint header.
     let mtls_thumbprint: Option<String> = req
@@ -2388,7 +2399,7 @@ async fn handle_device_code_grant(
     // A poll sooner than the current interval returns `slow_down` and grows
     // that code's interval by five seconds. The stored interval is never
     // reset, so a client that keeps polling fast keeps paying the penalty.
-    let now = chrono::Utc::now();
+    let now = oauth2_core::clock::now();
     let too_fast = device_auth.is_polling_too_fast(now);
     let effective_interval = if too_fast {
         device_auth.slow_down_interval()

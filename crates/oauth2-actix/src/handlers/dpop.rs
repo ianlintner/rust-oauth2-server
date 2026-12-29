@@ -4,7 +4,7 @@
 /// `DpopReplayStore`.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::{engine::general_purpose, Engine as _};
 use oauth2_core::OAuth2Error;
@@ -24,7 +24,7 @@ use crate::handlers::dpop_nonce::DpopNonceIssuer;
 ///   one database.
 #[derive(Clone, Default)]
 pub struct DpopReplayStore {
-    memory: Arc<Mutex<HashMap<String, Instant>>>,
+    memory: Arc<Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>>,
     storage: Option<DynStorage>,
 }
 
@@ -60,11 +60,12 @@ impl DpopReplayStore {
     /// method `Storage::dpop_jti_check_and_insert` defaults to accepting every
     /// `jti`). With storage configured the proof is fresh only if BOTH agree.
     pub async fn check_and_insert(&self, jti: &str, ttl: Duration) -> Result<(), OAuth2Error> {
-        self.check_and_insert_in_memory(jti, Instant::now() + ttl)?;
+        let expiry = oauth2_core::clock::now()
+            + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::zero());
+        self.check_and_insert_in_memory(jti, expiry)?;
 
         if let Some(storage) = &self.storage {
-            let expires_at = chrono::Utc::now()
-                + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::zero());
+            let expires_at = expiry;
             if !storage.dpop_jti_check_and_insert(jti, expires_at).await? {
                 return Err(replay_error());
             }
@@ -74,13 +75,17 @@ impl DpopReplayStore {
     }
 
     /// In-memory path, kept separate so the mutex guard never spans an await.
-    fn check_and_insert_in_memory(&self, jti: &str, expiry: Instant) -> Result<(), OAuth2Error> {
+    fn check_and_insert_in_memory(
+        &self,
+        jti: &str,
+        expiry: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), OAuth2Error> {
         let mut store = self.memory.lock().map_err(|_| {
             OAuth2Error::new("server_error", Some("DPoP replay store lock poisoned"))
         })?;
 
         // Lazy cleanup: remove entries that have expired.
-        let now = Instant::now();
+        let now = oauth2_core::clock::now();
         store.retain(|_, exp| *exp > now);
 
         if store.contains_key(jti) {
@@ -212,6 +217,17 @@ pub async fn validate_dpop_proof(
     replay_store: &DpopReplayStore,
     expected_ath: Option<&str>,
 ) -> Result<DpopValidated, OAuth2Error> {
+    validate_dpop_proof_with_nonce(dpop_proof, method, url, replay_store, expected_ath, None).await
+}
+
+pub async fn validate_dpop_proof_with_nonce(
+    dpop_proof: &str,
+    method: &str,
+    url: &str,
+    replay_store: &DpopReplayStore,
+    expected_ath: Option<&str>,
+    nonce_issuer: Option<&DpopNonceIssuer>,
+) -> Result<DpopValidated, OAuth2Error> {
     // ── Step 1: decode the JOSE header ──────────────────────────────────────
     let header = jsonwebtoken::decode_header(dpop_proof).map_err(|_| {
         OAuth2Error::new("invalid_dpop_proof", Some("DPoP proof header is malformed"))
@@ -257,18 +273,7 @@ pub async fn validate_dpop_proof(
         ));
     }
 
-    // ── Step 8: iat freshness check ─────────────────────────────────────────
-    // `claims.iat` is untrusted: `checked_sub` avoids overflow on `i64::MIN/MAX`.
-    let now_secs = chrono::Utc::now().timestamp();
-    let delta = now_secs.checked_sub(claims.iat);
-    if !delta.is_some_and(|d| (-DPOP_IAT_SKEW_SECS..=DPOP_IAT_SKEW_SECS).contains(&d)) {
-        return Err(OAuth2Error::new(
-            "invalid_dpop_proof",
-            Some("DPoP proof iat is outside the acceptance window"),
-        ));
-    }
-
-    // ── Step 9: ath binds the proof to the presented access token ───────────
+    // ── Step 8: ath binds the proof to the presented access token ──────────
     // RFC 9449 §4.3 step 12: when the proof accompanies an access token, `ath`
     // is REQUIRED (§7.1) and must hash to that exact token. Checked before the
     // replay insert so an invalid proof does not burn its `jti`.
@@ -286,6 +291,28 @@ pub async fn validate_dpop_proof(
                 Some("DPoP proof ath does not match the presented access token"),
             ));
         }
+    }
+
+    // ── Step 9: nonce enforcement (before `iat` freshness / replay) ─────────
+    // RFC 9449 §§8, 9: a stale/missing nonce must surface as `use_dpop_nonce`
+    // even when the proof's `iat` is also outside the acceptance window.
+    if let Some(issuer) = nonce_issuer {
+        let validated = DpopValidated {
+            jkt: jkt.clone(),
+            nonce: claims.nonce.clone(),
+        };
+        enforce_dpop_nonce(&validated, issuer)?;
+    }
+
+    // ── Step 10: iat freshness check ────────────────────────────────────────
+    // `claims.iat` is untrusted: `checked_sub` avoids overflow on `i64::MIN/MAX`.
+    let now_secs = oauth2_core::clock::now_timestamp();
+    let delta = now_secs.checked_sub(claims.iat);
+    if !delta.is_some_and(|d| (-DPOP_IAT_SKEW_SECS..=DPOP_IAT_SKEW_SECS).contains(&d)) {
+        return Err(OAuth2Error::new(
+            "invalid_dpop_proof",
+            Some("DPoP proof iat is outside the acceptance window"),
+        ));
     }
 
     // ── Step 10: jti replay prevention ──────────────────────────────────────

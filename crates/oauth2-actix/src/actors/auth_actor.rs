@@ -1,6 +1,6 @@
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use actix::prelude::*;
 use oauth2_events::{AuthEvent, EventBusHandle, EventEnvelope, EventSeverity, EventType};
@@ -17,7 +17,7 @@ use oauth2_core::{AuthorizationCode, OAuth2Error};
 pub struct PAREntry {
     pub client_id: String,
     pub params: std::collections::HashMap<String, String>,
-    pub created_at: Instant,
+    pub created_at: DateTime<Utc>,
 }
 
 pub struct AuthActor {
@@ -360,12 +360,12 @@ impl Handler<StorePARRequest> for AuthActor {
         let entry = PAREntry {
             client_id: msg.client_id,
             params: msg.params,
-            created_at: Instant::now(),
+            created_at: oauth2_core::clock::now(),
         };
         let mut store = self.par_store.lock().unwrap();
         // Evict expired entries on each store operation.
         let ttl = Self::PAR_TTL_SECS;
-        store.retain(|_, v| v.created_at.elapsed().as_secs() < ttl);
+        store.retain(|_, v| (oauth2_core::clock::now() - v.created_at).num_seconds() < ttl as i64);
         store.insert(request_uri.clone(), entry);
         Ok(request_uri)
     }
@@ -377,7 +377,7 @@ impl Handler<GetPARRequest> for AuthActor {
     fn handle(&mut self, msg: GetPARRequest, _: &mut Self::Context) -> Self::Result {
         let mut store = self.par_store.lock().unwrap();
         let ttl = Self::PAR_TTL_SECS;
-        store.retain(|_, v| v.created_at.elapsed().as_secs() < ttl);
+        store.retain(|_, v| (oauth2_core::clock::now() - v.created_at).num_seconds() < ttl as i64);
         store.remove(&msg.request_uri)
     }
 }
