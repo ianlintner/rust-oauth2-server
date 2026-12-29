@@ -1124,6 +1124,12 @@ async fn userinfo_per_client_dpop_nonce_and_token_lookup_fail_closed() {
     use std::sync::{Arc, RwLock};
 
     let issuer = "https://as.example";
+    let mk_nonce = || {
+        DpopNonceIssuer::new(
+            std::array::from_fn(|_| getrandom::u32().unwrap() as u8),
+            300,
+        )
+    };
     let storage = oauth2_storage_factory::create_storage("sqlite::memory:")
         .await
         .unwrap();
@@ -1170,7 +1176,7 @@ async fn userinfo_per_client_dpop_nonce_and_token_lookup_fail_closed() {
             .app_data(web::Data::new(oidc.clone()))
             .app_data(web::Data::new(storage))
             .app_data(web::Data::new(DpopReplayStore::new()))
-            .app_data(web::Data::new(DpopNonceIssuer::new([0x33u8; 32], 300)))
+            .app_data(web::Data::new(mk_nonce()))
             .route(
                 "/oauth/userinfo",
                 web::get().to(oauth2_actix::handlers::wellknown::userinfo),
@@ -1236,7 +1242,7 @@ async fn userinfo_per_client_dpop_nonce_and_token_lookup_fail_closed() {
             .app_data(web::Data::new(Arc::new(RwLock::new(KeySet::default()))))
             .app_data(web::Data::new(false))
             .app_data(web::Data::new(DpopReplayStore::new()))
-            .app_data(web::Data::new(DpopNonceIssuer::new([0x33u8; 32], 300)))
+            .app_data(web::Data::new(mk_nonce()))
             .route(
                 "/oauth/token",
                 web::post().to(oauth2_actix::handlers::oauth::token),

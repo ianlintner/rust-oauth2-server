@@ -9,8 +9,12 @@ use oauth2_actix::handlers::dpop_nonce::{use_dpop_nonce_response, DpopNonceIssue
 
 const TOKEN_URL: &str = "https://as.example/oauth/token";
 
+fn random_secret() -> [u8; 32] {
+    std::array::from_fn(|_| getrandom::u32().expect("OS RNG") as u8)
+}
+
 fn issuer() -> DpopNonceIssuer {
-    DpopNonceIssuer::new([0x55u8; 32], 300)
+    DpopNonceIssuer::new(random_secret(), 300)
 }
 
 fn validated_with(nonce: Option<String>) -> DpopValidated {
@@ -69,7 +73,7 @@ fn missing_valid_stale_and_forged_nonces() {
         assert_eq!(e.error, "use_dpop_nonce", "nonce {c}");
     }
 
-    let short = DpopNonceIssuer::new([0x77u8; 32], 1);
+    let short = DpopNonceIssuer::new(random_secret(), 1);
     let stale = short.issue();
     std::thread::sleep(std::time::Duration::from_secs(3));
     let se = enforce_dpop_nonce(&validated_with(Some(stale)), &short).unwrap_err();
