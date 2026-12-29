@@ -90,6 +90,9 @@ pub struct CreateAuthorizationCode {
     /// OIDC Back-Channel Logout 1.0 §2.2: browser session id (`sid`) the code
     /// was issued in — copied onto the ID token at redemption.
     pub sid: Option<String>,
+    /// OIDC Core §3.1.2.1: session authentication time (unix seconds),
+    /// copied onto the ID token at hybrid minting and at code redemption.
+    pub auth_time: Option<i64>,
     pub span: tracing::Span,
 }
 
@@ -146,6 +149,7 @@ impl Handler<CreateAuthorizationCode> for AuthActor {
                 );
                 auth_code.requested_actor = msg.requested_actor;
                 auth_code.sid = msg.sid;
+                auth_code.auth_time = msg.auth_time;
 
                 db.save_authorization_code(&auth_code).await?;
 

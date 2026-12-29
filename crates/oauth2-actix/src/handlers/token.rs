@@ -7,7 +7,9 @@ use crate::actors::{
     ClientActor, GetClient, LookupToken, RevokeToken, TokenActorPool, ValidateToken,
     ValidateTokenStateless,
 };
-use crate::handlers::dpop::{build_request_url_bounded, validate_dpop_proof, DpopReplayStore};
+use crate::handlers::dpop::{
+    build_request_url_bounded, single_dpop_header, validate_dpop_proof, DpopReplayStore,
+};
 use crate::handlers::jwks_cache::JwksCache;
 use crate::handlers::oauth::{
     authenticate_confidential_client, parse_client_basic_auth, reject_multiple_client_auth_methods,
@@ -145,6 +147,50 @@ fn is_transaction_token(raw: &str) -> bool {
         .and_then(|header| header.typ)
         .as_deref()
         == Some(TXN_TOKEN_TYP)
+}
+
+/// RFC 9449 §7.1: validate the DPoP proof presented with a DPoP-bound token
+/// at `/oauth/introspect` and check it matches the token's `cnf.jkt`. Uses the
+/// registered shared replay store, or the process-wide fallback store when the
+/// app was built inline (tests). Any failure → `false` (inactive).
+async fn dpop_introspection_ok(
+    req: &HttpRequest,
+    dpop_str: &str,
+    access_token: &str,
+    token_jkt: &str,
+    replay_store: Option<&DpopReplayStore>,
+) -> bool {
+    let replay_store = replay_store.unwrap_or_else(|| DpopReplayStore::shared_fallback());
+    let introspect_url = {
+        let conn_info = req.connection_info();
+        build_request_url_bounded(conn_info.scheme(), conn_info.host(), req.path())
+    };
+    let Ok(introspect_url) = introspect_url else {
+        return false;
+    };
+    match validate_dpop_proof(
+        dpop_str,
+        req.method().as_str(),
+        &introspect_url,
+        replay_store,
+        Some(access_token),
+    )
+    .await
+    {
+        Ok(validated) if validated.jkt == token_jkt => true,
+        Ok(validated) => {
+            tracing::warn!(
+                token_jkt = %token_jkt,
+                proof_jkt = %validated.jkt,
+                "DPoP proof JWK thumbprint does not match token cnf.jkt"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!("Invalid DPoP proof for DPoP-bound token during introspection");
+            false
+        }
+    }
 }
 
 /// An `IntrospectionResponse` describing an inactive (unknown, expired, revoked,
@@ -776,86 +822,27 @@ pub async fn introspect(
             if let Some(ref claims_inner) = claims {
                 if let Some(ref cnf) = claims_inner.cnf {
                     if let Some(ref token_jkt) = cnf.get("jkt").and_then(|v| v.as_str()) {
-                        // Token is DPoP-bound; validate the DPoP proof.
-                        if let Some(dpop_header) = req.headers().get("DPoP") {
-                            let dpop_str = dpop_header.to_str().map_err(|_| {
-                                OAuth2Error::invalid_request("DPoP header is not valid UTF-8")
-                            })?;
-                            let method = req.method().as_str();
-                            // Scoped so the `connection_info()` Ref is
-                            // released before the await below.
-                            let introspect_url = {
-                                let conn_info = req.connection_info();
-                                build_request_url_bounded(
-                                    conn_info.scheme(),
-                                    conn_info.host(),
-                                    req.path(),
-                                )?
-                            };
-                            let store_ref = dpop_replay_store.as_ref().map(|d| d.as_ref());
-                            let default_store;
-                            let replay_store = match store_ref {
-                                Some(s) => s,
-                                None => {
-                                    default_store = DpopReplayStore::new();
-                                    &default_store
-                                }
-                            };
-                            // RFC 9449 §7.1: the proof accompanies an access
-                            // token, so `ath` is REQUIRED and must hash to the
-                            // exact token presented for introspection.
-                            match validate_dpop_proof(
-                                dpop_str,
-                                method,
-                                &introspect_url,
-                                replay_store,
-                                Some(&form.token),
-                            )
-                            .await
-                            {
-                                Ok(validated) => {
-                                    // Verify the proof's JWK thumbprint matches the token's cnf.jkt.
-                                    let proof_jkt = validated.jkt;
-                                    if proof_jkt != *token_jkt {
-                                        tracing::warn!(
-                                            token_jkt = %token_jkt,
-                                            proof_jkt = %proof_jkt,
-                                            token_prefix = %token_prefix,
-                                            "DPoP proof JWK thumbprint does not match token cnf.jkt"
-                                        );
-                                        return build_introspection_response(
-                                            &inactive_introspection(),
-                                            accepts_jwt,
-                                            caller.as_ref().map(|c| c.client_id.as_str()),
-                                            keyset.as_ref().map(|d| d.get_ref()),
-                                            oidc_config.as_ref().map(|d| d.get_ref()),
-                                        )
-                                        .await;
-                                    }
-                                }
-                                Err(_) => {
-                                    // Invalid DPoP proof for a DPoP-bound token → return inactive.
-                                    tracing::warn!(
-                                        token_prefix = %token_prefix,
-                                        "Invalid DPoP proof for DPoP-bound token during introspection"
-                                    );
-                                    return build_introspection_response(
-                                        &inactive_introspection(),
-                                        accepts_jwt,
-                                        caller.as_ref().map(|c| c.client_id.as_str()),
-                                        keyset.as_ref().map(|d| d.get_ref()),
-                                        oidc_config.as_ref().map(|d| d.get_ref()),
-                                    )
-                                    .await;
-                                }
+                        // Token is DPoP-bound; validate the DPoP proof (§4.3 step 1:
+                        // reject duplicate `DPoP` headers). Every failure → inactive.
+                        let dpop_ok = match single_dpop_header(&req) {
+                            Ok(Some(dpop_str)) => {
+                                dpop_introspection_ok(
+                                    &req,
+                                    &dpop_str,
+                                    &form.token,
+                                    token_jkt,
+                                    dpop_replay_store.as_ref().map(|d| d.as_ref()),
+                                )
+                                .await
                             }
-                        } else {
-                            // Token is DPoP-bound but no DPoP header provided → return inactive.
-                            tracing::warn!(
-                                token_prefix = %token_prefix,
-                                token_jkt = %token_jkt,
-                                "DPoP-bound token introspected without DPoP header"
-                            );
+                            Ok(None) => {
+                                tracing::warn!(token_prefix = %token_prefix, token_jkt = %token_jkt,
+                                    "DPoP-bound token introspected without DPoP header");
+                                false
+                            }
+                            Err(_) => false,
+                        };
+                        if !dpop_ok {
                             return build_introspection_response(
                                 &inactive_introspection(),
                                 accepts_jwt,
@@ -884,7 +871,26 @@ pub async fn introspect(
             let user_id = token.user_id.clone();
             let scope = token.scope.clone();
             let client_id = token.client_id.clone();
-            let token_type = token.token_type.clone();
+            // Prefer the JWT `cnf` claim (source of truth for JWT access tokens);
+            // fall back to the value persisted on the token row (needed for opaque
+            // access tokens, which have no JWT payload to decode). Resolved once so
+            // the DPoP `token_type` and the response's `cnf` always agree.
+            let resolved_cnf: Option<serde_json::Value> = claims
+                .as_ref()
+                .and_then(|c| c.cnf.clone())
+                .or_else(|| token.cnf_value());
+            // RFC 9449 §6.2: a DPoP-bound token introspects as `token_type: DPoP`,
+            // not the `Bearer` stored for every access token row.
+            let has_jkt = resolved_cnf
+                .as_ref()
+                .and_then(|v| v.get("jkt"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            let token_type = if has_jkt {
+                "DPoP".to_string()
+            } else {
+                token.token_type.clone()
+            };
 
             // RFC 7662 §5 / RFC 9700 §2.5: limit PII returned to callers who
             // do not own the token. The cross-client case is already rejected
@@ -938,10 +944,7 @@ pub async fn introspect(
                 // access tokens); fall back to the values persisted on the
                 // token row (needed for opaque access tokens, which have no
                 // JWT payload to decode).
-                cnf: claims
-                    .as_ref()
-                    .and_then(|c| c.cnf.clone())
-                    .or_else(|| token.cnf_value()),
+                cnf: resolved_cnf,
                 // `act` names the delegating agent, so it is PII on the same
                 // footing as `sub`/`username`: only the authenticated owner
                 // sees it (the transaction-token path below already gates it).

@@ -20,7 +20,8 @@ use crate::handlers::client_resolver::{
     canonical_cimd_client_id, materialize_cimd_client, resolve_client,
 };
 use crate::handlers::dpop::{
-    build_request_url_bounded, enforce_dpop_nonce, validate_dpop_proof, DpopReplayStore,
+    build_request_url_bounded, enforce_dpop_nonce, single_dpop_header, validate_dpop_proof,
+    DpopReplayStore,
 };
 use crate::handlers::dpop_nonce::{use_dpop_nonce_response, DpopNonceIssuer};
 use crate::handlers::jwks_cache::JwksCache;
@@ -1426,6 +1427,7 @@ pub async fn authorize(
 
     let sid = Some(crate::handlers::login::ensure_session_id(&session));
     record_session_client(&session, &client.client_id);
+    let auth_time: Option<i64> = session.get("auth_time").unwrap_or(None);
     let auth_code = auth_actor
         .send(CreateAuthorizationCode {
             client_id: client.client_id.clone(),
@@ -1440,6 +1442,7 @@ pub async fn authorize(
             claims_request: eff_claims,
             requested_actor: requested_actor.map(|c| c.client_id),
             sid,
+            auth_time,
             span: tracing::Span::current(),
         })
         .await
@@ -1460,6 +1463,7 @@ pub async fn authorize(
             );
             id_claims.nonce = auth_code.nonce.clone();
             id_claims.sid = auth_code.sid.clone();
+            id_claims.auth_time = auth_code.auth_time;
             // c_hash: OIDC Core §3.3.2.11 — base64url(left-half(SHA-256(ascii(code)))).
             {
                 use sha2::{Digest, Sha256};
@@ -1960,10 +1964,10 @@ pub async fn token(
     };
 
     // RFC 9449: DPoP — fully validate the DPoP proof and extract JWK Thumbprint.
-    let dpop_validated = if let Some(dpop_header) = req.headers().get("DPoP") {
-        let dpop_str = dpop_header
-            .to_str()
-            .map_err(|_| OAuth2Error::invalid_request("DPoP header is not valid UTF-8"))?;
+    // Duplicate `DPoP` headers are rejected (§4.3 step 1); inline tests without
+    // a registered store fall back to the process-wide `shared_fallback()`.
+    let raw_dpop_header = single_dpop_header(&req)?;
+    let dpop_validated = if let Some(dpop_str) = raw_dpop_header {
         let method = req.method().as_str();
         // Build the token endpoint URL for `htu` validation. Scoped so the
         // `connection_info()` Ref is released before the await below.
@@ -1971,56 +1975,55 @@ pub async fn token(
             let conn_info = req.connection_info();
             build_request_url_bounded(conn_info.scheme(), conn_info.host(), req.path())?
         };
-        let store_ref = dpop_replay_store.as_ref().map(|d| d.as_ref());
-        let default_store;
-        let replay_store = match store_ref {
-            Some(s) => s,
-            None => {
-                default_store = DpopReplayStore::new();
-                &default_store
-            }
-        };
+        let replay_store = dpop_replay_store
+            .as_ref()
+            .map(|d| d.as_ref())
+            .unwrap_or_else(|| DpopReplayStore::shared_fallback());
         // `expected_ath = None`: the token endpoint issues the access token,
         // so no token accompanies the proof (RFC 9449 §7.1 applies to
         // protected-resource / introspection requests).
-        Some(validate_dpop_proof(dpop_str, method, &token_url, replay_store, None).await?)
+        Some(validate_dpop_proof(&dpop_str, method, &token_url, replay_store, None).await?)
     } else {
         None
     };
     let dpop_jkt: Option<String> = dpop_validated.as_ref().map(|v| v.jkt.clone());
 
-    // RFC 9449 §§8, 9: per-client nonce enforcement. When the calling
-    // client has `dpop_nonce_required = true`, the DPoP proof must carry
-    // a fresh server-issued `nonce`; otherwise we respond with
-    // `error: use_dpop_nonce` and a `DPoP-Nonce` header so the client can
-    // retry. Skipped when no proof is presented (DPoP itself is optional).
-    if let (Some(validated), Some(issuer_data)) = (&dpop_validated, &dpop_nonce_issuer) {
-        let issuer = issuer_data.as_ref();
-        let lookup = resolve_client(
+    // RFC 9449 §§8, 9: per-client / conformance-forced nonce enforcement.
+    // Fail closed: storage or actor errors abort before grant dispatch, and a
+    // required nonce without a wired issuer returns `server_error`; only an
+    // unknown/disabled `invalid_client` falls through to the grant handler.
+    if let Some(validated) = &dpop_validated {
+        let forced = crate::handlers::conformance::dpop_nonce_forced(conformance_controls.as_ref());
+        let client_requires_nonce = match resolve_client(
             &form.client_id,
             client_actor.get_ref(),
             cimd.as_ref().map(|d| d.get_ref()),
             &agent,
         )
-        .await;
-        if let Ok(client) = lookup {
-            if client.dpop_nonce_required
-                || crate::handlers::conformance::dpop_nonce_forced(conformance_controls.as_ref())
-            {
-                match enforce_dpop_nonce(validated, issuer) {
-                    Ok(()) => {}
-                    Err(e) if e.error == "use_dpop_nonce" => {
-                        return Ok(use_dpop_nonce_response(
-                            issuer,
-                            e.error_description.as_deref(),
-                        ));
-                    }
-                    Err(e) => return Err(e),
+        .await
+        {
+            Ok(client) => client.dpop_nonce_required,
+            Err(e) if e.error == "invalid_client" => false,
+            Err(e) => return Err(e),
+        };
+        if client_requires_nonce || forced {
+            let Some(issuer) = dpop_nonce_issuer.as_ref().map(|d| d.as_ref()) else {
+                return Err(OAuth2Error::new(
+                    "server_error",
+                    Some("DPoP nonce enforcement required but no nonce issuer is configured"),
+                ));
+            };
+            match enforce_dpop_nonce(validated, issuer) {
+                Ok(()) => {}
+                Err(e) if e.error == "use_dpop_nonce" => {
+                    return Ok(use_dpop_nonce_response(
+                        issuer,
+                        e.error_description.as_deref(),
+                    ));
                 }
+                Err(e) => return Err(e),
             }
         }
-        // If lookup returned an error (unknown client), fall through —
-        // the per-grant handler will produce the proper `invalid_client`.
     }
 
     // RFC 8705: mTLS certificate-bound tokens — trust the reverse proxy thumbprint header.
@@ -2838,6 +2841,7 @@ async fn handle_authorization_code_grant(
         );
         id_claims.nonce = auth_code.nonce.clone();
         id_claims.sid = auth_code.sid.clone();
+        id_claims.auth_time = auth_code.auth_time;
         // Compute c_hash: left half of SHA-256 of the authorization code, base64url-encoded
         // (OIDC Core §3.3.2.11)
         {

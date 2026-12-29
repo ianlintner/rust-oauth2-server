@@ -1003,8 +1003,8 @@ impl Storage for SqlxStorage {
             DatabasePool::Sqlite(pool) => {
                 sqlx::query(
                     r#"
-                    INSERT INTO authorization_codes (id, code, client_id, user_id, redirect_uri, scope, created_at, expires_at, used, code_challenge, code_challenge_method, nonce, resource, authorization_details, claims_request, token_family, dpop_jkt, requested_actor, sid)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO authorization_codes (id, code, client_id, user_id, redirect_uri, scope, created_at, expires_at, used, code_challenge, code_challenge_method, nonce, resource, authorization_details, claims_request, token_family, dpop_jkt, requested_actor, sid, auth_time)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(&auth_code.id)
@@ -1026,14 +1026,15 @@ impl Storage for SqlxStorage {
                 .bind(&auth_code.dpop_jkt)
                 .bind(&auth_code.requested_actor)
                 .bind(&auth_code.sid)
+                .bind(auth_code.auth_time)
                 .execute(pool)
                 .await?;
             }
             DatabasePool::Postgres(pool) => {
                 sqlx::query(
                     r#"
-                    INSERT INTO authorization_codes (id, code, client_id, user_id, redirect_uri, scope, created_at, expires_at, used, code_challenge, code_challenge_method, nonce, resource, authorization_details, claims_request, token_family, dpop_jkt, requested_actor, sid)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                    INSERT INTO authorization_codes (id, code, client_id, user_id, redirect_uri, scope, created_at, expires_at, used, code_challenge, code_challenge_method, nonce, resource, authorization_details, claims_request, token_family, dpop_jkt, requested_actor, sid, auth_time)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
                     "#,
                 )
                 .bind(&auth_code.id)
@@ -1055,6 +1056,7 @@ impl Storage for SqlxStorage {
                 .bind(&auth_code.dpop_jkt)
                 .bind(&auth_code.requested_actor)
                 .bind(&auth_code.sid)
+                .bind(auth_code.auth_time)
                 .execute(pool)
                 .await?;
             }

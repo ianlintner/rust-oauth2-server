@@ -56,8 +56,6 @@ impl DpopNonceIssuer {
     ///   secret is generated; multi-instance deploys must set this
     ///   explicitly so peers accept each other's nonces.
     pub fn from_env() -> Self {
-        use rand::TryRngCore;
-
         let lifetime: u64 = std::env::var("OAUTH2_DPOP_NONCE_LIFETIME_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -66,13 +64,7 @@ impl DpopNonceIssuer {
         let secret = std::env::var("OAUTH2_DPOP_NONCE_SECRET")
             .ok()
             .and_then(|raw| decode_secret(raw.trim()))
-            .unwrap_or_else(|| {
-                let mut s = [0u8; 32];
-                rand::rngs::OsRng
-                    .try_fill_bytes(&mut s)
-                    .expect("OS RNG must produce 32 bytes for DPoP nonce secret");
-                s
-            });
+            .unwrap_or_else(random_secret);
         Self::new(secret, lifetime)
     }
 
@@ -163,13 +155,16 @@ fn decode_secret(raw: &str) -> Option<[u8; 32]> {
                 None
             }
         })?;
-    if bytes.len() == 32 {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&bytes);
-        Some(out)
-    } else {
-        None
-    }
+    bytes.try_into().ok()
+}
+
+fn random_secret() -> [u8; 32] {
+    use rand::TryRngCore;
+    let mut rng = rand::rngs::OsRng;
+    std::array::from_fn(|_| {
+        rng.try_next_u32()
+            .expect("OS RNG must produce 32 bytes for DPoP nonce secret") as u8
+    })
 }
 
 /// Build the RFC 9449 §9 `use_dpop_nonce` response with a fresh
@@ -184,6 +179,7 @@ pub fn use_dpop_nonce_response(
     );
     HttpResponse::BadRequest()
         .insert_header(("DPoP-Nonce", issuer.issue()))
+        .insert_header(("WWW-Authenticate", "DPoP error=\"use_dpop_nonce\""))
         .json(body)
 }
 
@@ -192,7 +188,7 @@ mod tests {
     use super::*;
 
     fn make_issuer() -> DpopNonceIssuer {
-        DpopNonceIssuer::new([0x42u8; 32], 300)
+        DpopNonceIssuer::new(random_secret(), 300)
     }
 
     #[test]
@@ -217,8 +213,13 @@ mod tests {
 
     #[test]
     fn nonce_from_different_secret_rejected() {
-        let issuer_a = DpopNonceIssuer::new([0x01u8; 32], 300);
-        let issuer_b = DpopNonceIssuer::new([0x02u8; 32], 300);
+        let secret_a = random_secret();
+        let mut secret_b = random_secret();
+        while secret_b == secret_a {
+            secret_b = random_secret();
+        }
+        let issuer_a = DpopNonceIssuer::new(secret_a, 300);
+        let issuer_b = DpopNonceIssuer::new(secret_b, 300);
         let nonce = issuer_a.issue();
         assert!(issuer_b.verify(&nonce).is_err());
     }
