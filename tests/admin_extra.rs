@@ -1821,6 +1821,24 @@ async fn rfc7592_update_does_not_restore_rotated_secret() {
         .as_str()
         .unwrap()
         .to_string();
+    for (key, value, expected) in [
+        ("redirect_uris", json!([]), "invalid_redirect_uri"),
+        ("redirect_uris", json!([3]), "invalid_redirect_uri"),
+        ("grant_types", json!([3]), "invalid_client_metadata"),
+        ("grant_types", json!(["bad"]), "invalid_client_metadata"),
+    ] {
+        let mut invalid = body.clone();
+        invalid[key] = value;
+        let req = test::TestRequest::put()
+            .uri(&format!("/connect/register/{client_id}"))
+            .insert_header(("Authorization", format!("Bearer {rat}")))
+            .set_json(invalid)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 400);
+        let error: Value = test::read_body_json(resp).await;
+        assert_eq!(error["error"], expected);
+    }
 
     // Cache the pre-rotation record, then rotate behind the cache's back.
     actor

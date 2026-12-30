@@ -300,6 +300,9 @@ async fn rfc7591_public_client_no_secret() {
 /// @url https://datatracker.ietf.org/doc/html/rfc7591#section-2
 #[actix_web::test]
 async fn rfc7591_rejects_invalid_redirect_uris() {
+    use oauth2_actix::handlers::client::{dynamic_register, register_client};
+    use serde_json::json;
+
     const ISSUER: &str = "https://auth.example.com";
 
     let (token_pool, client_actor, auth_actor, jwt_secret, metrics, oidc_config) =
@@ -316,54 +319,44 @@ async fn rfc7591_rejects_invalid_redirect_uris() {
             .app_data(web::Data::new(oidc_config))
             .app_data(web::Data::new(keyset))
             .app_data(web::Data::new(false))
-            .service(web::scope("/connect").route(
-                "/register",
-                web::post().to(oauth2_actix::handlers::client::dynamic_register),
-            )),
+            .route("/admin/register", web::post().to(register_client))
+            .route("/connect/register", web::post().to(dynamic_register)),
     )
     .await;
 
-    // No redirect_uris at all
-    let body = serde_json::json!({
-        "client_name": "Bad App",
-        "redirect_uris": []
-    });
-    let req = test::TestRequest::post()
-        .uri("/connect/register")
-        .set_json(&body)
-        .to_request();
-    let resp = test::call_service(&app, req).await;
-    assert_eq!(resp.status(), 400);
-    let error: serde_json::Value = test::read_body_json(resp).await;
-    assert_eq!(error["error"], "invalid_redirect_uri");
-
-    // Fragment in redirect_uri
-    let body = serde_json::json!({
-        "client_name": "Fragment App",
-        "redirect_uris": ["https://app.example/cb#frag"]
-    });
-    let req = test::TestRequest::post()
-        .uri("/connect/register")
-        .set_json(&body)
-        .to_request();
-    let resp = test::call_service(&app, req).await;
-    assert_eq!(resp.status(), 400);
-    let error: serde_json::Value = test::read_body_json(resp).await;
-    assert_eq!(error["error"], "invalid_redirect_uri");
-
-    // A valid redirect with invalid metadata must be classified separately.
-    let req = test::TestRequest::post()
-        .uri("/connect/register")
-        .set_json(serde_json::json!({
-            "client_name": "Unsupported Grant",
-            "redirect_uris": ["https://app.example/cb"],
-            "grant_types": ["unsupported_grant"]
-        }))
-        .to_request();
-    let resp = test::call_service(&app, req).await;
-    assert_eq!(resp.status(), 400);
-    let error: serde_json::Value = test::read_body_json(resp).await;
-    assert_eq!(error["error"], "invalid_client_metadata");
+    let dcr = "/connect/register";
+    let valid = json!(["https://app.example/cb"]);
+    let fragment = json!(["https://app.example/cb#frag"]);
+    let grant = json!(["authorization_code"]);
+    for (uri, redirects, grants, expected) in [
+        (dcr, json!([]), grant.clone(), "invalid_redirect_uri"),
+        (dcr, fragment.clone(), grant.clone(), "invalid_redirect_uri"),
+        (dcr, json!([4]), grant.clone(), "invalid_redirect_uri"),
+        (dcr, json!(4), grant.clone(), "invalid_redirect_uri"),
+        (
+            dcr,
+            valid.clone(),
+            json!(["unsupported_grant"]),
+            "invalid_client_metadata",
+        ),
+        (dcr, valid.clone(), json!([4]), "invalid_client_metadata"),
+        (dcr, valid, json!(4), "invalid_client_metadata"),
+        ("/admin/register", fragment, grant, "invalid_request"),
+    ] {
+        let req = test::TestRequest::post()
+            .uri(uri)
+            .set_json(json!({
+                "client_name": "Test App",
+                "redirect_uris": redirects,
+                "grant_types": grants,
+                "scope": "openid"
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 400);
+        let error: OAuth2Error = test::read_body_json(resp).await;
+        assert_eq!(error.error, expected);
+    }
 }
 
 // ===================================================================

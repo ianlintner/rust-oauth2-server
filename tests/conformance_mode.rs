@@ -1526,6 +1526,9 @@ async fn test_clock_expires_par_and_device_codes() {
             &[
                 ("response_type", "code"),
                 ("client_id", "client-par"),
+                ("state", "pushed"),
+                ("response_mode", "fragment"),
+                ("prompt", "login"),
                 ("code_challenge", CHALLENGE),
                 ("code_challenge_method", "S256"),
                 ("redirect_uri", "https://client.example/callback"),
@@ -1543,16 +1546,33 @@ async fn test_clock_expires_par_and_device_codes() {
     };
     let resolve = |uri: &str| {
         h.get(format!(
-            "{base}/oauth/authorize?client_id=client-par&response_type=code&request_uri={uri}"
+            "{base}/oauth/authorize?client_id=client-par&request_uri={uri}"
         ))
         .send()
     };
-    let fresh = resolve(&push().await).await.unwrap();
+    let original = push().await;
+    let fresh = resolve(&original).await.unwrap();
     assert_eq!(fresh.status(), 302);
-    assert!(fresh.headers()["location"]
-        .to_str()
-        .unwrap()
-        .contains("login"));
+    assert_eq!(fresh.headers()["location"], "/auth/login");
+    let user = [("username", "alice"), ("password", "test-only-password")];
+    let login = post_form(&h, &format!("{base}/auth/login"), &user)
+        .header("cookie", cookie_of(&fresh).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 303);
+    let resume = login.headers()["location"].to_str().unwrap();
+    assert!(resume.starts_with("/oauth/authorize?"));
+    assert!(!resume.contains("pushed") && !resume.contains("challenge"));
+    let cookie = cookie_of(&login).unwrap();
+    let follow = || h.get(format!("{base}{resume}")).header("cookie", &cookie);
+    let granted = follow().send().await.unwrap();
+    assert_eq!(granted.status(), 302);
+    let location = granted.headers()["location"].to_str().unwrap();
+    assert!(location.starts_with("https://client.example/callback#code="));
+    assert!(location.contains("&state=pushed"));
+    assert_eq!(resolve(&original).await.unwrap().status(), 400);
+    assert_eq!(follow().send().await.unwrap().status(), 400);
     let uri = push().await;
     advance_clock(&base, 61).await;
     let expired = resolve(&uri).await.unwrap();

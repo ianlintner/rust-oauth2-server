@@ -407,19 +407,19 @@ async fn device_flow_validates_form_before_issuing_a_code() {
         "openid read".into(),
         "device client".into(),
     );
+    use oauth2_actix::handlers::device::device_authorization as issue;
     let (_, clients, _, storage, _, _, config) = setup_context(client).await;
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(clients))
             .app_data(web::Data::new(storage.clone()))
             .app_data(web::Data::new(config))
-            .route(
-                "/oauth/device_authorization",
-                web::post().to(oauth2_actix::handlers::device::device_authorization),
-            ),
+            .route("/oauth/device_authorization", web::post().to(issue)),
     )
     .await;
     let form = Some("application/x-www-form-urlencoded; charset=UTF-8");
+    let prefix = b"client_id=device_client&client_secret=device_secret";
+    let over = format!("&x={}", "a".repeat(32 * 1024 - prefix.len() - 2));
     for (mime, extra, status) in [
         (form, b"&scope=openid&scope=read".as_slice(), 400),
         (form, b"&scope=read&sc%6Fpe=read", 400),
@@ -429,15 +429,18 @@ async fn device_flow_validates_form_before_issuing_a_code() {
         (Some("text/plain"), b"&scope=read", 415),
         (None, b"&scope=read", 415),
         (form, b"&scope=&ext=example", 200),
+        (form, &over.as_bytes()[..over.len() - 1], 200),
+        (form, over.as_bytes(), 413),
+        (Some("text/plain"), over.as_bytes(), 415),
     ] {
         let mut req = test::TestRequest::post().uri("/oauth/device_authorization");
         if let Some(t) = mime {
             req = req.insert_header(("Content-Type", t));
         }
-        let mut body = b"client_id=device_client&client_secret=device_secret".to_vec();
+        let mut body = prefix.to_vec();
         body.extend_from_slice(extra);
         let resp = test::call_service(&app, req.set_payload(body).to_request()).await;
-        assert_eq!(resp.status(), status, "{mime:?} {extra:?}");
+        assert_eq!(resp.status(), status, "{mime:?}: {}", extra.len());
         if status == 400 {
             let err: OAuth2Error = test::read_body_json(resp).await;
             assert_eq!(err.error, "invalid_request");

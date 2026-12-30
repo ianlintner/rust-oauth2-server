@@ -299,22 +299,9 @@ pub(crate) async fn authenticate_confidential_client(
             }
         }
         "client_secret_jwt" | "private_key_jwt" => {
-            let assertion_type = credentials
-                .client_assertion_type
-                .as_deref()
-                .ok_or_else(|| OAuth2Error::invalid_client("Missing client_assertion_type"))?;
-            if assertion_type != JWT_BEARER_ASSERTION_TYPE {
-                return Err(OAuth2Error::invalid_client(
-                    "Unsupported client_assertion_type",
-                ));
-            }
-            let assertion = credentials
-                .client_assertion
-                .as_deref()
-                .ok_or_else(|| OAuth2Error::invalid_client("Missing client_assertion"))?;
             validate_jwt_client_assertion(
                 client,
-                assertion,
+                credentials,
                 token_endpoint_url,
                 issuer,
                 resolved_jwks,
@@ -710,6 +697,18 @@ fn process_jar(
         ));
     }
 
+    // R-13/D4 keeps legacy objects without client_id; when supplied, it must
+    // identify the outer client even for opt-in unsigned request objects.
+    let bind = |claims: serde_json::Value| {
+        if let Some(id) = claims.get("client_id") {
+            if id.as_str() != Some(client.client_id.as_str()) {
+                return Err(OAuth2Error::invalid_request_object(
+                    "JAR 'client_id' claim must equal client_id",
+                ));
+            }
+        }
+        Ok(claims)
+    };
     let (alg, key) = match client.token_endpoint_auth_method.as_str() {
         "none" => {
             // Verify the JOSE header explicitly declares alg=none.
@@ -748,9 +747,10 @@ fn process_jar(
                 .map_err(|_| {
                     OAuth2Error::invalid_request_object("JAR JWT payload is not valid base64url")
                 })?;
-            return serde_json::from_slice(&payload_bytes).map_err(|_| {
+            let claims = serde_json::from_slice(&payload_bytes).map_err(|_| {
                 OAuth2Error::invalid_request_object("JAR JWT payload is not valid JSON")
-            });
+            })?;
+            return bind(claims);
         }
         // Shared-secret clients: verify HS256 with client_secret.
         "client_secret_basic" | "client_secret_post" | "client_secret_jwt" => {
@@ -789,14 +789,7 @@ fn process_jar(
             "JAR 'iss' claim must equal client_id",
         ));
     }
-    if let Some(cid_val) = data.claims.get("client_id") {
-        if cid_val.as_str() != Some(client.client_id.as_str()) {
-            return Err(OAuth2Error::invalid_request_object(
-                "JAR 'client_id' claim must equal client_id",
-            ));
-        }
-    }
-    Ok(data.claims)
+    bind(data.claims)
 }
 
 /// RFC 9207 §2: Build an error redirect response with `iss` parameter.
@@ -885,25 +878,30 @@ pub async fn authorize(
     // OAuch: reject duplicate parameters (prevents ambiguous parsing).
     ensure_no_duplicate_query_params(&req)?;
 
-    // --- PAR resolution (RFC 9126 §4) ---
-    // If request_uri is present, fetch the stored request and merge its params.
-    let (
-        eff_redirect_uri,
-        eff_scope,
-        eff_code_challenge,
-        eff_code_challenge_method,
-        eff_nonce,
-        eff_resource,
-        eff_state,
-        eff_authorization_details,
-        eff_claims,
-        eff_acr_values,
-        eff_requested_actor,
-    ) = if let Some(ref request_uri) = query.request_uri {
+    // RFC 9126 §4: the browser supplies the client and handle, not a second
+    // source of authorization parameters. Resolve before any policy checks.
+    let mut query = query.into_inner();
+    let mut pushed = None;
+    let mut resumed = false;
+    if let Some(handle) = query.request_uri.take() {
+        // Login consumes return_to and renews the session. Only that session
+        // can exchange its continuation for the new single-use actor entry.
+        let pending = session.get::<(String, String)>("par_login").unwrap_or(None);
+        let request_uri = match pending {
+            Some((id, ticket)) if id == handle => {
+                if session.get::<String>("return_to").ok().flatten().is_some()
+                    || session.get::<String>("user_id").ok().flatten().is_none()
+                {
+                    return Err(OAuth2Error::invalid_request("PAR login not completed"));
+                }
+                session.remove("par_login");
+                resumed = true;
+                ticket
+            }
+            _ => handle,
+        };
         let entry = auth_actor
-            .send(GetPARRequest {
-                request_uri: request_uri.clone(),
-            })
+            .send(GetPARRequest { request_uri })
             .await
             .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))?
             .ok_or_else(|| OAuth2Error::invalid_request("Unknown or expired request_uri"))?;
@@ -912,49 +910,19 @@ pub async fn authorize(
                 "request_uri client_id mismatch",
             ));
         }
-        let get = |k: &str| -> Option<String> { entry.params.get(k).cloned() };
-        (
-            get("redirect_uri").or_else(|| query.redirect_uri.clone()),
-            get("scope").or_else(|| query.scope.clone()),
-            get("code_challenge").or_else(|| query.code_challenge.clone()),
-            get("code_challenge_method").or_else(|| query.code_challenge_method.clone()),
-            get("nonce").or_else(|| query.nonce.clone()),
-            get("resource").or_else(|| query.resource.clone()),
-            get("state").or_else(|| query.state.clone()),
-            get("authorization_details").or_else(|| query.authorization_details.clone()),
-            get("claims").or_else(|| query.claims.clone()),
-            get("acr_values").or_else(|| query.acr_values.clone()),
-            get("requested_actor").or_else(|| query.requested_actor.clone()),
-        )
-    } else {
-        (
-            query.redirect_uri.clone(),
-            query.scope.clone(),
-            query.code_challenge.clone(),
-            query.code_challenge_method.clone(),
-            query.nonce.clone(),
-            query.resource.clone(),
-            query.state.clone(),
-            query.authorization_details.clone(),
-            query.claims.clone(),
-            query.acr_values.clone(),
-            query.requested_actor.clone(),
-        )
-    };
+        let encoded = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&entry.params)
+            .finish();
+        query = web::Query::<AuthorizeQuery>::from_query(&encoded)
+            .map_err(|_| OAuth2Error::invalid_request("Invalid pushed parameters"))?
+            .into_inner();
+        pushed = Some(entry.params);
+    }
 
-    // redirect_uri is required (supplied directly or via PAR). When a JAR
-    // `request` parameter is present the redirect_uri may be carried inside
-    // the unsigned/signed request object, so the missing-outer-parameter check
-    // is deferred until after `process_jar()` has overlayed the JWT payload
-    // (an invalid request object must surface as `invalid_request_object`,
-    // not the generic missing-`redirect_uri` `invalid_request`).
-    let redirect_uri = match eff_redirect_uri {
-        Some(uri) => Some(uri),
-        None if query.request.is_none() && query.request_uri.is_none() => {
-            return Err(OAuth2Error::invalid_request("Missing redirect_uri"))
-        }
-        None => None,
-    };
+    // A request object may supply redirect_uri; report a malformed JAR first.
+    if query.redirect_uri.is_none() && query.request.is_none() {
+        return Err(OAuth2Error::invalid_request("Missing redirect_uri"));
+    }
 
     // Authorization Code (RFC 6749 §4.1) and OIDC Hybrid Code/ID-Token (OIDC Core §3.3)
     // flows are supported.  When a JAR `request` parameter is present the response_type
@@ -994,20 +962,7 @@ pub async fn authorize(
     // RFC 9101 §4: If a JAR `request` parameter is present, verify its signature and
     // overlay the JWT payload claims on top of the current effective parameters.
     // JAR claims take precedence over the corresponding query-string parameters.
-    let (
-        redirect_uri,
-        eff_scope,
-        eff_code_challenge,
-        eff_code_challenge_method,
-        eff_nonce,
-        eff_resource,
-        eff_state,
-        eff_authorization_details,
-        eff_claims,
-        eff_acr_values,
-        is_hybrid,
-        jar_response_mode,
-    ) = if let Some(ref jar_jwt) = query.request {
+    if let Some(ref jar_jwt) = query.request {
         // Pre-resolve JWKS for private_key_jwt clients (may fetch from jwks_uri).
         let jar_jwks = resolve_client_jwks(&client, jwks_cache.as_ref().map(|d| d.as_ref()))
             .await
@@ -1020,64 +975,34 @@ pub async fn authorize(
             &format!("{}/oauth/authorize", oidc_config.issuer),
             jar_jwks.as_ref(),
         )?;
-        let jar_str = |k: &str, fallback: Option<String>| -> Option<String> {
-            jar_claims
-                .get(k)
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .or(fallback)
+        let overlay = |key: &str, field: &mut Option<String>| {
+            if let Some(value) = jar_claims.get(key).and_then(|v| v.as_str()) {
+                *field = Some(value.to_owned());
+            }
         };
-        let jar_rt = jar_claims
-            .get("response_type")
-            .and_then(|v| v.as_str())
-            .or(query.response_type.as_deref())
-            .unwrap_or("");
-        let hybrid = jar_rt == "code id_token";
-        if jar_rt != "code" && !hybrid {
+        overlay("response_type", &mut query.response_type);
+        overlay("response_mode", &mut query.response_mode);
+        overlay("redirect_uri", &mut query.redirect_uri);
+        overlay("scope", &mut query.scope);
+        overlay("code_challenge", &mut query.code_challenge);
+        overlay("code_challenge_method", &mut query.code_challenge_method);
+        overlay("nonce", &mut query.nonce);
+        overlay("resource", &mut query.resource);
+        overlay("state", &mut query.state);
+        overlay("authorization_details", &mut query.authorization_details);
+        overlay("claims", &mut query.claims);
+        overlay("acr_values", &mut query.acr_values);
+        if !matches!(
+            query.response_type.as_deref(),
+            Some("code" | "code id_token")
+        ) {
             return Err(OAuth2Error::invalid_request(
                 "Unsupported response_type in JAR; supported values: code, code id_token",
             ));
         }
-        let jar_redirect_uri = jar_claims
-            .get("redirect_uri")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| redirect_uri.clone().unwrap_or_default());
-        (
-            jar_redirect_uri,
-            jar_str("scope", eff_scope),
-            jar_str("code_challenge", eff_code_challenge),
-            jar_str("code_challenge_method", eff_code_challenge_method),
-            jar_str("nonce", eff_nonce),
-            jar_str("resource", eff_resource),
-            jar_str("state", eff_state),
-            jar_str("authorization_details", eff_authorization_details),
-            jar_str("claims", eff_claims),
-            jar_str("acr_values", eff_acr_values),
-            hybrid,
-            jar_claims
-                .get("response_mode")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned),
-        )
-    } else {
-        let hybrid = query.response_type.as_deref() == Some("code id_token");
-        let redirect_uri = redirect_uri.unwrap_or_else(|| "".to_string());
-        (
-            redirect_uri,
-            eff_scope,
-            eff_code_challenge,
-            eff_code_challenge_method,
-            eff_nonce,
-            eff_resource,
-            eff_state,
-            eff_authorization_details,
-            eff_claims,
-            eff_acr_values,
-            hybrid,
-            None::<String>,
-        )
-    };
+    }
+    let is_hybrid = query.response_type.as_deref() == Some("code id_token");
+    let redirect_uri = query.redirect_uri.unwrap_or_default();
 
     // After the JAR overlay, the effective redirect_uri must be present.
     if redirect_uri.is_empty() {
@@ -1091,9 +1016,9 @@ pub async fn authorize(
     // Determine and validate response_mode.
     // OIDC Core §3.3.2.3: default response_mode for hybrid flows is "fragment".
     let default_response_mode = if is_hybrid { "fragment" } else { "query" };
-    let response_mode = jar_response_mode
+    let response_mode = query
+        .response_mode
         .as_deref()
-        .or(query.response_mode.as_deref())
         .unwrap_or(default_response_mode);
     // RFC 9207 §2: After redirect_uri validation, errors must be delivered via redirect.
     // However, response_mode validation is an exception because we need a valid mode to
@@ -1113,7 +1038,7 @@ pub async fn authorize(
             code,
             description,
             &redirect_uri,
-            eff_state.as_deref(),
+            query.state.as_deref(),
             &oidc_config.issuer,
             response_mode,
         )
@@ -1135,12 +1060,12 @@ pub async fn authorize(
     // Require PKCE (S256 only). This follows OAuth 2.0 Security BCP guidance;
     // RFC 7636 §4.4.1 reports a missing or unsupported challenge as
     // `invalid_request` on the redirect URI.
-    let code_challenge = match eff_code_challenge {
+    let code_challenge = match query.code_challenge {
         Some(c) if !c.trim().is_empty() => c,
         Some(_) => return redirect_error("invalid_request", "code_challenge must not be empty"),
         None => return redirect_error("invalid_request", "Missing code_challenge"),
     };
-    let code_challenge_method = match eff_code_challenge_method {
+    let code_challenge_method = match query.code_challenge_method {
         Some(m) => m,
         None => return redirect_error("invalid_request", "Missing code_challenge_method"),
     };
@@ -1163,7 +1088,8 @@ pub async fn authorize(
     // actor is only read here, never materialized: nothing is issued against
     // it at this point, and the row (if any) is the agent's own to create when
     // it authenticates at the token endpoint.
-    let requested_actor: Option<oauth2_core::Client> = match eff_requested_actor
+    let requested_actor: Option<oauth2_core::Client> = match query
+        .requested_actor
         .as_deref()
         .map(str::trim)
         .filter(|a| !a.is_empty() && agent.obo_enabled)
@@ -1184,7 +1110,7 @@ pub async fn authorize(
                         "invalid_request",
                         "unknown requested_actor",
                         &redirect_uri,
-                        eff_state.as_deref(),
+                        query.state.as_deref(),
                         &oidc_config.issuer,
                         response_mode,
                     );
@@ -1243,7 +1169,7 @@ pub async fn authorize(
                         ),
                         ("iss", iss),
                     ];
-                    if let Some(ref s) = eff_state {
+                    if let Some(ref s) = query.state {
                         params.push(("state", s.as_str()));
                     }
                     return Ok(auth_response_security_headers(form_post_response(
@@ -1260,7 +1186,7 @@ pub async fn authorize(
                         "error_description",
                         "User is not authenticated and prompt=none was requested",
                     );
-                    if let Some(ref state) = eff_state {
+                    if let Some(ref state) = query.state {
                         qp.append_pair("state", state);
                     }
                     qp.append_pair("iss", &oidc_config.issuer);
@@ -1274,12 +1200,8 @@ pub async fn authorize(
         }
     }
 
-    // prompt=login: force re-authentication even if already authenticated.
-    let force_login = has_login;
-
-    // prompt=select_account: force account selection (treated like force_login since
-    // this server supports only single-account sessions).
-    let force_login = force_login || has_select_account;
+    // A resumed PAR already completed the requested reauthentication.
+    let force_login = (has_login || has_select_account) && !resumed;
 
     // max_age: if the user's auth_time is too old, force re-authentication.
     let auth_expired = if let Some(max_age) = query.max_age {
@@ -1287,7 +1209,8 @@ pub async fn authorize(
         match auth_time {
             Some(at) => {
                 let now = oauth2_core::clock::now_timestamp();
-                now > at + max_age as i64
+                let elapsed = now.saturating_sub(at).max(0) as u64;
+                elapsed > max_age && !(resumed && max_age == 0)
             }
             None => true, // No auth_time recorded → treat as expired.
         }
@@ -1297,9 +1220,31 @@ pub async fn authorize(
 
     let user_id = match user_id {
         Some(uid) if !force_login && !auth_expired => uid,
+        _ if resumed => return Err(OAuth2Error::invalid_request("PAR login expired")),
         _ => {
-            // Persist the full authorize URL so we can replay after login.
-            let return_to = format!("/oauth/authorize?{}", req.query_string());
+            session.remove("par_login");
+            let return_to = if let Some(params) = pushed {
+                // The original handle was consumed before login. Keep the
+                // pushed parameters server-side under a new, short-lived key.
+                let ticket = auth_actor
+                    .send(StorePARRequest {
+                        client_id: query.client_id.clone(),
+                        params,
+                    })
+                    .await
+                    .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))??;
+                let id = format!("urn:ietf:params:oauth:request-uri:{}", Uuid::new_v4());
+                session
+                    .insert("par_login", (&id, ticket))
+                    .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))?;
+                let qs = form_urlencoded::Serializer::new(String::new())
+                    .append_pair("client_id", &query.client_id)
+                    .append_pair("request_uri", &id)
+                    .finish();
+                format!("/oauth/authorize?{qs}")
+            } else {
+                format!("/oauth/authorize?{}", req.query_string())
+            };
             session
                 .insert("return_to", &return_to)
                 .map_err(|e| OAuth2Error::new("server_error", Some(&e.to_string())))?;
@@ -1360,7 +1305,7 @@ pub async fn authorize(
         }
     };
 
-    let scope = eff_scope.unwrap_or_else(|| "read".to_string());
+    let scope = query.scope.unwrap_or_else(|| "read".to_string());
 
     // Enforce that requested scopes are within the client's allowed scope set.
     // RFC 9207 §2: After redirect_uri validation, errors must be delivered via redirect.
@@ -1369,7 +1314,7 @@ pub async fn authorize(
             &e.error,
             e.error_description.as_deref().unwrap_or(""),
             &redirect_uri,
-            eff_state.as_deref(),
+            query.state.as_deref(),
             &oidc_config.issuer,
             response_mode,
         );
@@ -1396,7 +1341,7 @@ pub async fn authorize(
     // RFC 9470 §4: Step-Up Authentication.
     // If `acr_values` was requested, check whether the session satisfies the required ACR.
     // If not, return `insufficient_user_authentication` via the redirect channel.
-    if let Some(ref acr_values) = eff_acr_values {
+    if let Some(ref acr_values) = query.acr_values {
         let session_acr: Option<String> = session.get("acr").unwrap_or(None);
         let required: Vec<&str> = acr_values.split_whitespace().collect();
         let satisfied = session_acr
@@ -1413,7 +1358,7 @@ pub async fn authorize(
                     "error_description",
                     "Authentication Context Class does not satisfy acr_values",
                 );
-                if let Some(ref s) = eff_state {
+                if let Some(ref s) = query.state {
                     qp.append_pair("state", s.as_str());
                 }
                 qp.append_pair("iss", &oidc_config.issuer);
@@ -1442,10 +1387,10 @@ pub async fn authorize(
             scope,
             code_challenge: Some(code_challenge),
             code_challenge_method: Some(code_challenge_method),
-            nonce: eff_nonce,
-            resource: eff_resource,
-            authorization_details: eff_authorization_details,
-            claims_request: eff_claims,
+            nonce: query.nonce,
+            resource: query.resource,
+            authorization_details: query.authorization_details,
+            claims_request: query.claims,
             requested_actor: requested_actor.map(|c| c.client_id),
             sid,
             auth_time,
@@ -1504,7 +1449,7 @@ pub async fn authorize(
         let code_str = auth_code.code.as_str();
         let iss_str = oidc_config.issuer.as_str();
         let mut params: Vec<(&str, &str)> = vec![("code", code_str), ("iss", iss_str)];
-        if let Some(ref s) = eff_state {
+        if let Some(ref s) = query.state {
             params.push(("state", s.as_str()));
         }
         if let Some(ref it) = id_token_opt {
@@ -1523,7 +1468,7 @@ pub async fn authorize(
             format!("code={}", enc(&auth_code.code)),
             format!("iss={}", enc(&oidc_config.issuer)),
         ];
-        if let Some(ref state) = eff_state {
+        if let Some(ref state) = query.state {
             frag_parts.push(format!("state={}", enc(state)));
         }
         if let Some(ref id_token) = id_token_opt {
@@ -1548,7 +1493,7 @@ pub async fn authorize(
     {
         let mut qp = url.query_pairs_mut();
         qp.append_pair("code", &auth_code.code);
-        if let Some(ref state) = eff_state {
+        if let Some(ref state) = query.state {
             qp.append_pair("state", state);
         }
         // RFC 9207: include the issuer identifier to prevent mix-up attacks.
@@ -1642,7 +1587,7 @@ pub fn reset_jti_replay_guard_for_tests() {
 /// within the assertion's validity window is rejected with `invalid_client`.
 async fn validate_jwt_client_assertion(
     client: &oauth2_core::Client,
-    assertion: &str,
+    credentials: &ClientCredentials,
     token_endpoint_url: &str,
     issuer: &str,
     resolved_jwks: Option<&serde_json::Value>,
@@ -1651,6 +1596,19 @@ async fn validate_jwt_client_assertion(
 ) -> Result<(), OAuth2Error> {
     use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 
+    let assertion_type = credentials
+        .client_assertion_type
+        .as_deref()
+        .ok_or_else(|| OAuth2Error::invalid_client("Missing client_assertion_type"))?;
+    if assertion_type != JWT_BEARER_ASSERTION_TYPE {
+        return Err(OAuth2Error::invalid_client(
+            "Unsupported client_assertion_type",
+        ));
+    }
+    let assertion = credentials
+        .client_assertion
+        .as_deref()
+        .ok_or_else(|| OAuth2Error::invalid_client("Missing client_assertion"))?;
     // Accepted audiences: token endpoint URL and issuer, plus any
     // endpoint-specific extras (PAR passes its own endpoint URL).
     let mut accepted_audiences: Vec<&str> = vec![token_endpoint_url, issuer];
@@ -3276,6 +3234,24 @@ async fn handle_refresh_token_grant(
     )))
 }
 
+// RFC 9126 §2: do not persist client authentication fields with the request.
+fn take_par_credentials(params: &mut HashMap<String, String>) -> ClientCredentials {
+    ClientCredentials {
+        client_secret: params.remove("client_secret"),
+        client_assertion_type: params.remove("client_assertion_type"),
+        client_assertion: params.remove("client_assertion"),
+    }
+}
+
+fn par_issuer(req: &HttpRequest, issuer: Option<&str>) -> String {
+    match issuer {
+        Some(url) => url.trim_end_matches('/').to_owned(),
+        None => {
+            let info = req.connection_info();
+            format!("{}://{}", info.scheme(), info.host())
+        }
+    }
+}
 /// RFC 9126: Pushed Authorization Requests (PAR) endpoint.
 ///
 /// Clients POST their authorization request parameters to this endpoint and receive
@@ -3319,7 +3295,7 @@ pub async fn par(
         .cloned()
         .ok_or_else(|| OAuth2Error::invalid_request("Missing client_id in PAR request"))?;
 
-    if !params.contains_key("response_type") {
+    if !params.contains_key("response_type") && !params.contains_key("request") {
         return Err(OAuth2Error::invalid_request(
             "Missing response_type in PAR request",
         ));
@@ -3337,72 +3313,59 @@ pub async fn par(
     )
     .await?;
 
-    // Authenticate confidential clients; public clients are identified by client_id only.
-    if !client.is_public() {
-        let base_issuer = match &oidc_config {
-            Some(cfg) => cfg.issuer.trim_end_matches('/').to_string(),
-            None => format!(
-                "{}://{}",
-                req.connection_info().scheme(),
-                req.connection_info().host()
-            ),
-        };
-        let token_endpoint_url = format!("{base_issuer}/oauth/token");
-        let par_endpoint_url = format!("{base_issuer}/oauth/par");
-        let secret_from_body = params.get("client_secret").cloned();
-        let basic_creds = parse_client_basic_auth(&req).unwrap_or(None);
-        let basic_secret = basic_creds.as_ref().map(|(_, s)| s.as_str()).unwrap_or("");
-
-        let presented_secret = if !basic_secret.is_empty() {
-            Some(basic_secret.to_string())
-        } else if let Some(ref s) = secret_from_body {
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.clone())
-            }
-        } else {
-            None
-        };
-
-        match presented_secret {
-            Some(secret) => {
-                if !client.verify_secret(&secret) {
-                    return Err(OAuth2Error::invalid_client("Invalid client_secret in PAR"));
-                }
-            }
-            None => {
-                let assertion_type = params.get("client_assertion_type").cloned();
-                let assertion = params.get("client_assertion").cloned();
-                if let (Some(atype), Some(aval)) = (assertion_type, assertion) {
-                    if atype == JWT_BEARER_ASSERTION_TYPE {
-                        let resolved_jwks =
-                            resolve_client_jwks(&client, jwks_cache.as_ref().map(|d| d.as_ref()))
-                                .await?;
-                        validate_jwt_client_assertion(
-                            &client,
-                            &aval,
-                            &token_endpoint_url,
-                            &base_issuer,
-                            resolved_jwks.as_ref(),
-                            None, // PAR handlers are built without shared replay storage
-                            &[par_endpoint_url.as_str()],
-                        )
-                        .await?;
-                    } else {
-                        return Err(OAuth2Error::invalid_client(
-                            "Unsupported client_assertion_type",
-                        ));
-                    }
-                } else {
-                    return Err(OAuth2Error::invalid_client(
-                        "Missing client authentication in PAR request",
-                    ));
-                }
+    let basic = parse_client_basic_auth(&req)?;
+    let mut credentials = take_par_credentials(&mut params);
+    let invalid_auth = || OAuth2Error::invalid_client("Invalid PAR client authentication");
+    let assertion =
+        credentials.client_assertion.is_some() || credentials.client_assertion_type.is_some();
+    let posted = credentials.client_secret.is_some();
+    reject_multiple_client_auth_methods(basic.is_some(), posted, assertion)?;
+    if posted && assertion {
+        return Err(OAuth2Error::invalid_request(
+            "Multiple client authentication methods",
+        ));
+    }
+    if let Some((id, secret)) = basic {
+        if id != client_id {
+            return Err(OAuth2Error::invalid_request("PAR client_id mismatch"));
+        }
+        credentials.client_secret = Some(secret);
+    }
+    match client.token_endpoint_auth_method.as_str() {
+        "none" if client.is_public() && !assertion && credentials.client_secret.is_none() => {}
+        "client_secret_basic" | "client_secret_post" => {
+            let expects_post = client.token_endpoint_auth_method == "client_secret_post";
+            let secret = credentials.client_secret.as_deref().unwrap_or_default();
+            if expects_post != posted || !client_secret_matches(&client, secret) {
+                return Err(invalid_auth());
             }
         }
+        "client_secret_jwt" | "private_key_jwt" => {
+            if !assertion {
+                return Err(OAuth2Error::invalid_client("Missing client assertion"));
+            }
+            let storage = req.app_data::<web::Data<DynStorage>>().ok_or_else(|| {
+                OAuth2Error::new("server_error", Some("PAR assertion storage unavailable"))
+            })?;
+            let issuer = oidc_config.as_ref().map(|cfg| cfg.issuer.as_str());
+            let base_issuer = par_issuer(&req, issuer);
+            let token_endpoint_url = format!("{base_issuer}/oauth/token");
+            let par_endpoint_url = format!("{base_issuer}/oauth/par");
+            let resolved_jwks =
+                resolve_client_jwks(&client, jwks_cache.as_ref().map(|d| d.as_ref())).await?;
+            validate_jwt_client_assertion(
+                &client,
+                &credentials,
+                &token_endpoint_url,
+                &base_issuer,
+                resolved_jwks.as_ref(),
+                Some(storage.get_ref().as_ref()),
+                &[par_endpoint_url.as_str()],
+            )
+            .await?;
+        }
+        _ => return Err(invalid_auth()),
     }
-
     // Store the PAR params and get back a request_uri.
     let request_uri = auth_actor
         .send(StorePARRequest { client_id, params })
@@ -3420,6 +3383,60 @@ pub async fn par(
 mod client_auth_tests {
     use super::*;
     use actix_web::test::TestRequest;
+
+    #[test]
+    fn par_storage_only_receives_authorization_parameters() {
+        let mut params = HashMap::from([
+            ("client_id".into(), "rp".into()),
+            ("client_secret".into(), "post".into()),
+            ("client_assertion".into(), "jwt".into()),
+            ("client_assertion_type".into(), "type".into()),
+        ]);
+        let credentials = take_par_credentials(&mut params);
+        assert_eq!(credentials.client_secret.as_deref(), Some("post"));
+        assert_eq!(credentials.client_assertion.as_deref(), Some("jwt"));
+        assert_eq!(credentials.client_assertion_type.as_deref(), Some("type"));
+        assert_eq!(params, HashMap::from([("client_id".into(), "rp".into())]));
+    }
+
+    #[test]
+    fn par_issuer_prefers_config_and_preserves_fallback_scheme() {
+        let req = TestRequest::default()
+            .insert_header(("host", "localhost:8080"))
+            .to_http_request();
+        assert_eq!(par_issuer(&req, None), "http://localhost:8080");
+        let configured = "https://issuer.example/tenant/";
+        assert_eq!(
+            par_issuer(&req, Some(configured)),
+            "https://issuer.example/tenant"
+        );
+    }
+
+    #[test]
+    fn opted_in_unsigned_jar_checks_client_id_too() {
+        let mut client = oauth2_core::Client::new(
+            "rp".into(),
+            String::new(),
+            vec![],
+            vec![],
+            "read".into(),
+            "rp".into(),
+        );
+        client.token_endpoint_auth_method = "none".into();
+        client.allow_unsigned_request_object = true;
+        use serde_json::json;
+        let b64 = general_purpose::URL_SAFE_NO_PAD;
+        let header = b64.encode(br#"{"alg":"none"}"#);
+        for id in [json!("rp"), json!(42), json!("other"), json!(null)] {
+            let payload = b64.encode(json!({"client_id": id}).to_string());
+            let result = process_jar(&client, &format!("{header}.{payload}."), "", None);
+            if id == "rp" {
+                assert_eq!(result.unwrap()["client_id"], id);
+            } else {
+                assert_eq!(result.unwrap_err().error, "invalid_request_object");
+            }
+        }
+    }
 
     fn basic_header(userinfo: &str) -> String {
         format!("Basic {}", general_purpose::STANDARD.encode(userinfo))

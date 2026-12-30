@@ -72,7 +72,7 @@ fn generate_device_code() -> String {
 
 pub async fn device_authorization(
     req: HttpRequest,
-    body: web::Bytes,
+    payload: web::Payload,
     client_actor: web::Data<Addr<ClientActor>>,
     storage: web::Data<DynStorage>,
     oidc: web::Data<OidcConfig>,
@@ -86,6 +86,12 @@ pub async fn device_authorization(
             actix_web::error::UrlencodedError::ContentType,
         ));
     }
+    // Bound the read itself, as with Actix Form, after checking the media type.
+    let body: web::Bytes = match payload.to_bytes_limited(32 * 1024).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => return Ok(HttpResponse::from_error(err)),
+        Err(_) => return Ok(HttpResponse::PayloadTooLarge().finish()),
+    };
     let raw = std::str::from_utf8(&body)
         .map_err(|_| OAuth2Error::invalid_request("Request body is not valid UTF-8"))?;
     // The form decoder would otherwise silently replace malformed UTF-8 escapes.
@@ -97,19 +103,21 @@ pub async fn device_authorization(
     }
     let mut params = HashMap::new();
     for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
-        if params
-            .insert(key.into_owned(), value.into_owned())
-            .is_some()
-        {
+        // Check extension names too, but don't keep ignored values.
+        let value = match key.as_ref() {
+            "client_id" | "client_secret" | "scope" => Some(value.into_owned()),
+            _ => None,
+        };
+        if params.insert(key, value).is_some() {
             return Err(OAuth2Error::invalid_request(
                 "Duplicate parameter in device authorization request",
             ));
         }
     }
     let form = DeviceAuthorizationRequest {
-        client_id: params.remove("client_id"),
-        client_secret: params.remove("client_secret"),
-        scope: params.remove("scope").filter(|s| !s.is_empty()),
+        client_id: params.remove("client_id").flatten(),
+        client_secret: params.remove("client_secret").flatten(),
+        scope: params.remove("scope").flatten().filter(|s| !s.is_empty()),
     };
     let basic = parse_client_basic_auth(&req)?;
     let basic_client_id = basic.as_ref().map(|(id, _)| id.clone());

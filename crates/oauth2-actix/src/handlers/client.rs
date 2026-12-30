@@ -251,21 +251,55 @@ pub(crate) fn scope_contains_privileged(scope: &str) -> bool {
         .any(|s| PRIVILEGED_SCOPES.iter().any(|p| p.eq_ignore_ascii_case(s)))
 }
 
-/// Common validation for a `ClientRegistration`, shared between the admin
-/// endpoint and the RFC 7591 public endpoint.
-fn validate_registration(reg: &ClientRegistration) -> Result<(), OAuth2Error> {
-    // RFC 7591 §3.2.2 applies to dynamic registration, not the admin endpoint.
+/// Preserve well-formed JSON with wrongly typed fields for RFC 7591 §3.2.2.
+/// Try the typed object first so duplicate fields are not silently collapsed.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum RegistrationInput {
+    Parsed(Box<ClientRegistration>),
+    Invalid(Value),
+}
+
+/// Dynamic registration and authenticated updates only, not admin registration.
+async fn validate_registration(
+    input: RegistrationInput,
+    storage: Option<web::Data<DynStorage>>,
+    jwks_cache: Option<web::Data<JwksCache>>,
+) -> Result<ClientRegistration, OAuth2Error> {
+    let mut reg = match input {
+        RegistrationInput::Parsed(reg) => *reg,
+        RegistrationInput::Invalid(raw) => {
+            let bad_redirect = raw.get("redirect_uris").is_some_and(|uris| {
+                uris.as_array()
+                    .is_none_or(|list| list.is_empty() || list.iter().any(|uri| !uri.is_string()))
+            });
+            let code = if bad_redirect {
+                "invalid_redirect_uri"
+            } else {
+                "invalid_client_metadata"
+            };
+            return Err(OAuth2Error::new(
+                code,
+                Some("Invalid registration metadata"),
+            ));
+        }
+    };
+    // Self-service cannot set delegation trust or self-assert attested fields.
+    // Apply verified statements before defaults and validate what will be stored.
+    reg.allowed_actors = None;
+    clear_self_asserted_software_metadata(&mut reg);
+    apply_software_statement(
+        &mut reg,
+        storage.as_ref().map(|d| d.as_ref()),
+        jwks_cache.as_ref().map(|d| d.as_ref()),
+    )
+    .await?;
+    normalise_registration(&mut reg);
     let invalid_metadata = |err: OAuth2Error| {
         OAuth2Error::new("invalid_client_metadata", err.error_description.as_deref())
     };
-    // Default grant_types when empty (RFC 7591 §2 default: authorization_code)
-    let grant_types = if reg.grant_types.is_empty() {
-        vec!["authorization_code".to_string()]
-    } else {
-        reg.grant_types.clone()
-    };
-    validate_grant_types(&grant_types).map_err(invalid_metadata)?;
-    validate_token_endpoint_auth_method(&reg.token_endpoint_auth_method, &grant_types)
+    validate_grant_types(&reg.grant_types).map_err(invalid_metadata)?;
+    validate_token_endpoint_auth_method(&reg.token_endpoint_auth_method, &reg.grant_types)
         .map_err(invalid_metadata)?;
 
     if scope_contains_privileged(&reg.scope) {
@@ -286,7 +320,7 @@ fn validate_registration(reg: &ClientRegistration) -> Result<(), OAuth2Error> {
             OAuth2Error::new("invalid_redirect_uri", err.error_description.as_deref())
         })?;
     }
-    validate_logout_uris(reg).map_err(invalid_metadata)?;
+    validate_logout_uris(&reg).map_err(invalid_metadata)?;
 
     // private_key_jwt requires a JWKS or JWKS URI
     if reg.token_endpoint_auth_method == "private_key_jwt"
@@ -307,9 +341,8 @@ fn validate_registration(reg: &ClientRegistration) -> Result<(), OAuth2Error> {
         ));
     }
 
-    validate_san_auth_method(reg).map_err(invalid_metadata)?;
-
-    Ok(())
+    validate_san_auth_method(&reg).map_err(invalid_metadata)?;
+    Ok(reg)
 }
 
 /// RFC 8705 §2.1.2: a client registering for SAN-based mTLS authentication is
@@ -569,7 +602,7 @@ pub async fn register_client(
 
 /// `POST /connect/register` — RFC 7591 §3.1 client registration.
 pub async fn dynamic_register(
-    mut registration: web::Json<ClientRegistration>,
+    input: web::Json<RegistrationInput>,
     client_actor: web::Data<Addr<ClientActor>>,
     oidc_config: web::Data<OidcConfig>,
     storage: Option<web::Data<DynStorage>>,
@@ -580,25 +613,11 @@ pub async fn dynamic_register(
             "Dynamic client registration is disabled",
         ));
     }
-    // Phase 7 (agent/A2A OAuth): `allowed_actors` grants delegation trust and
-    // must only be set through the admin registration endpoint, never via
-    // public self-registration.
-    registration.allowed_actors = None;
-    clear_self_asserted_software_metadata(&mut registration);
-    // RFC 7591 §2.3: apply a verified software statement before defaults and
-    // validation, so its claims are what gets validated and stored.
-    apply_software_statement(
-        &mut registration,
-        storage.as_ref().map(|d| d.as_ref()),
-        jwks_cache.as_ref().map(|d| d.as_ref()),
-    )
-    .await?;
-    normalise_registration(&mut registration);
-    validate_registration(&registration)?;
+    let registration = validate_registration(input.into_inner(), storage, jwks_cache).await?;
 
     let client = client_actor
         .send(RegisterClient {
-            registration: registration.into_inner(),
+            registration,
             span: tracing::Span::current(),
         })
         .await
@@ -735,7 +754,7 @@ fn presented_registration_token(req: &HttpRequest) -> String {
 pub async fn update_client_configuration(
     req: HttpRequest,
     path: web::Path<String>,
-    mut body: web::Json<ClientRegistration>,
+    input: web::Json<RegistrationInput>,
     client_actor: web::Data<Addr<ClientActor>>,
     oidc_config: web::Data<OidcConfig>,
     storage: Option<web::Data<DynStorage>>,
@@ -748,18 +767,7 @@ pub async fn update_client_configuration(
         Err(RegistrationAuthError::Other(err)) => return Err(err),
     };
 
-    // The registration access token authenticates the client, not an operator,
-    // so this is a self-service path: attested-only metadata may arrive only
-    // inside a verified software statement.
-    clear_self_asserted_software_metadata(&mut body);
-    apply_software_statement(
-        &mut body,
-        storage.as_ref().map(|d| d.as_ref()),
-        jwks_cache.as_ref().map(|d| d.as_ref()),
-    )
-    .await?;
-    normalise_registration(&mut body);
-    validate_registration(&body)?;
+    let body = validate_registration(input.into_inner(), storage, jwks_cache).await?;
 
     // Apply updated fields
     client.name = body.client_name.clone();
@@ -1045,10 +1053,10 @@ mod redirect_uri_validation_tests {
         }
     }
 
-    fn reg_with_logout_uris(
+    async fn reg_with_logout_uris(
         front: Option<&str>,
         back: Option<&str>,
-    ) -> oauth2_core::ClientRegistration {
+    ) -> Result<oauth2_core::ClientRegistration, oauth2_core::OAuth2Error> {
         let mut value = serde_json::json!({
             "client_name": "rp",
             "redirect_uris": ["https://rp.example/cb"],
@@ -1062,11 +1070,12 @@ mod redirect_uri_validation_tests {
         if let Some(back) = back {
             value["backchannel_logout_uri"] = serde_json::json!(back);
         }
-        serde_json::from_value(value).expect("valid registration fixture")
+        let input = serde_json::from_value(value).expect("valid registration fixture");
+        super::validate_registration(input, None, None).await
     }
 
-    #[test]
-    fn registration_rejects_unsafe_logout_uris() {
+    #[actix_web::test]
+    async fn registration_rejects_unsafe_logout_uris() {
         for bad in [
             "javascript:alert(document.domain)//",
             "data:text/html,<script>alert(1)</script>",
@@ -1077,18 +1086,18 @@ mod redirect_uri_validation_tests {
             "https:rp.example/logout",
         ] {
             assert!(
-                super::validate_registration(&reg_with_logout_uris(Some(bad), None)).is_err(),
+                reg_with_logout_uris(Some(bad), None).await.is_err(),
                 "frontchannel_logout_uri must be rejected: {bad:?}"
             );
             assert!(
-                super::validate_registration(&reg_with_logout_uris(None, Some(bad))).is_err(),
+                reg_with_logout_uris(None, Some(bad)).await.is_err(),
                 "backchannel_logout_uri must be rejected: {bad:?}"
             );
         }
     }
 
-    #[test]
-    fn registration_accepts_valid_logout_uris() {
+    #[actix_web::test]
+    async fn registration_accepts_valid_logout_uris() {
         for good in [
             "https://rp.example/frontchannel",
             "http://localhost:3000/frontchannel",
@@ -1099,7 +1108,7 @@ mod redirect_uri_validation_tests {
                 "logout URI must be accepted: {good:?}"
             );
         }
-        assert!(super::validate_registration(&reg_with_logout_uris(None, None)).is_ok());
+        assert!(reg_with_logout_uris(None, None).await.is_ok());
     }
 
     #[test]
