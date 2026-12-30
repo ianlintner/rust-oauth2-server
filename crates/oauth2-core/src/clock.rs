@@ -20,6 +20,13 @@ pub fn now_timestamp() -> i64 {
     now().timestamp()
 }
 
+/// Monotonic time for process-local TTLs. Never derive elapsed time from
+/// UTC: an NTP correction must not age out replay entries or extend PAR.
+/// Only explicit test advances move this clock ahead of `Instant`.
+pub fn monotonic_now() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(offset_seconds().max(0) as u64)
+}
+
 /// Advance the clock by `seconds` and return the new offset.
 pub fn advance(seconds: i64) -> i64 {
     OFFSET_SECS.fetch_add(seconds, Ordering::SeqCst) + seconds
@@ -42,8 +49,10 @@ mod tests {
     fn advance_and_reset_round_trip() {
         reset();
         assert_eq!(offset_seconds(), 0);
+        let start = monotonic_now();
         assert_eq!(advance(60), 60);
-        assert_eq!(now_timestamp() >= Utc::now().timestamp() + 59, true);
+        assert!(now_timestamp() >= Utc::now().timestamp() + 59);
+        assert!(monotonic_now().duration_since(start).as_secs() >= 60);
         reset();
         assert_eq!(offset_seconds(), 0);
     }

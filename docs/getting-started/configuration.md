@@ -226,12 +226,20 @@ What it does when on:
   ids; never credentials) once the seed is applied. `/health` is unchanged.
 - Seed clients with `token_endpoint_auth_method: private_key_jwt` carry a
   public-only `jwks` (private key members such as `d` are refused).
-- SUT interface v2 (only while the mode is on; both paths are 404 otherwise):
-  `GET /conformance/capabilities` lists the implemented optional capabilities
-  (currently `dpop-nonce-mode`), and `POST /conformance/dpop-nonce`
-  `{"required": true|false}` forces server-provided DPoP nonces at the token
-  endpoint (process-local, resets on restart). `test-clock`, `restart`,
-  `multi-instance` and `mtls` are not implemented yet and are not advertised.
+- SUT interface v2 (routes return 404 outside conformance mode):
+  `GET /conformance/capabilities` advertises `dpop-nonce-mode`, `storage-fault`
+  and `test-clock`, plus `mtls` and `provider-base-url-configurable` when
+  configured. The controls are process-local and reset on restart.
+  - `POST /conformance/dpop-nonce` with `{"required": true}` forces a
+    server-provided DPoP nonce at the token and UserInfo endpoints. `false`
+    restores normal per-client policy.
+  - `POST /conformance/clock` with `{"advance_seconds": 60}` advances the
+    running clock by one minute and returns `{"now": <Unix seconds>}`.
+    Advances are cumulative. Use an integer from 0 to 31,536,000 inclusive;
+    0 reads the current time without advancing it. The offset applies to
+    credential expiry, replay windows, polling and authentication age.
+  - `POST /conformance/storage-fault` with `{"enabled": true}` makes readiness
+    report a storage failure; `false` clears it.
 
 It fails closed. Startup aborts, before any storage is opened, when:
 

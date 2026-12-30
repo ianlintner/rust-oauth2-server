@@ -700,7 +700,7 @@ fn process_jar(
     authorization_endpoint_url: &str,
     resolved_jwks: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, OAuth2Error> {
-    use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 
     let parts: Vec<&str> = jar_jwt.splitn(3, '.').collect();
     if parts.len() < 3 {
@@ -779,9 +779,10 @@ fn process_jar(
     let mut validation = Validation::new(alg);
     validation.set_audience(&[authorization_endpoint_url]);
     validation.set_required_spec_claims(&["exp", "iss"]);
-    let data = decode::<serde_json::Value>(jar_jwt, &key, &validation).map_err(|e| {
-        OAuth2Error::invalid_request_object(&format!("JAR {alg:?} verification failed: {e}"))
-    })?;
+    let data = oauth2_core::decode_expiring::<serde_json::Value>(jar_jwt, &key, validation)
+        .map_err(|e| {
+            OAuth2Error::invalid_request_object(&format!("JAR {alg:?} verification failed: {e}"))
+        })?;
     if data.claims["iss"] != client.client_id {
         return Err(OAuth2Error::invalid_request_object(
             "JAR 'iss' claim must equal client_id",
@@ -1608,16 +1609,12 @@ pub struct TokenRequest {
 /// JWT Bearer assertion type per RFC 7523 §2.2.
 const JWT_BEARER_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
-/// Process-wide replay guard for JWT client assertions (RFC 7523 §3 /
-/// RFC 9700 §2.5). Lazily initialized on first use; see
-/// `crates/oauth2-actix/src/security/jti_replay.rs` for semantics. This is
-/// intentionally a process-wide singleton so every code path that validates
-/// a client assertion shares one view of seen `(client_id, jti)` pairs
-/// without having to thread the guard through every handler signature.
-fn jti_replay_guard() -> &'static crate::security::jti_replay::JtiReplayGuard {
+/// All assertion consumers share a single bounded, monotonic window,
+/// separate from the DPoP map even if the same `jti` is used in both.
+fn jti_replay_guard() -> &'static crate::handlers::dpop::ReplayWindow {
     use std::sync::OnceLock;
-    static GUARD: OnceLock<crate::security::jti_replay::JtiReplayGuard> = OnceLock::new();
-    GUARD.get_or_init(crate::security::jti_replay::JtiReplayGuard::new)
+    static GUARD: OnceLock<crate::handlers::dpop::ReplayWindow> = OnceLock::new();
+    GUARD.get_or_init(Default::default)
 }
 
 /// Test-only: simulate a fresh process by discarding all in-memory replay state.
@@ -1643,7 +1640,7 @@ async fn validate_jwt_client_assertion(
     resolved_jwks: Option<&serde_json::Value>,
     storage: Option<&dyn oauth2_ports::Storage>,
 ) -> Result<(), OAuth2Error> {
-    use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 
     let header = jsonwebtoken::decode_header(assertion)
         .map_err(|_| OAuth2Error::invalid_client("Malformed client_assertion JWT"))?;
@@ -1670,9 +1667,13 @@ async fn validate_jwt_client_assertion(
             // authorization server; both are compared as exact strings.
             validation.set_audience(&[token_endpoint_url, issuer]);
             validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
-            let data = decode::<serde_json::Value>(assertion, &key, &validation).map_err(|e| {
-                OAuth2Error::invalid_client(&format!("client_secret_jwt validation failed: {e}"))
-            })?;
+            let data =
+                oauth2_core::decode_expiring::<serde_json::Value>(assertion, &key, validation)
+                    .map_err(|e| {
+                        OAuth2Error::invalid_client(&format!(
+                            "client_secret_jwt validation failed: {e}"
+                        ))
+                    })?;
             // `iss` and `sub` MUST equal the client_id (RFC 7523 §3)
             let claims = data.claims;
             let iss = claims.get("iss").and_then(|v| v.as_str()).unwrap_or("");
@@ -1694,9 +1695,14 @@ async fn validate_jwt_client_assertion(
             // RFC 7523 §3 / RFC 7523bis: token endpoint URL or issuer.
             validation.set_audience(&[token_endpoint_url, issuer]);
             validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
-            let data = decode::<serde_json::Value>(assertion, &decoding_key, &validation).map_err(
-                |e| OAuth2Error::invalid_client(&format!("private_key_jwt validation failed: {e}")),
-            )?;
+            let data = oauth2_core::decode_expiring::<serde_json::Value>(
+                assertion,
+                &decoding_key,
+                validation,
+            )
+            .map_err(|e| {
+                OAuth2Error::invalid_client(&format!("private_key_jwt validation failed: {e}"))
+            })?;
             let claims = data.claims;
             let iss = claims.get("iss").and_then(|v| v.as_str()).unwrap_or("");
             let sub = claims.get("sub").and_then(|v| v.as_str()).unwrap_or("");
@@ -1727,7 +1733,7 @@ fn validate_assertion_lifetime(claims: &serde_json::Value) -> Result<(), OAuth2E
         .get("exp")
         .and_then(|v| v.as_i64())
         .ok_or_else(|| OAuth2Error::invalid_client("client_assertion missing exp claim"))?;
-    let now = chrono::Utc::now().timestamp();
+    let now = oauth2_core::clock::now_timestamp();
     if exp > now + MAX_ASSERTION_LIFETIME_SECS as i64 {
         return Err(OAuth2Error::invalid_client(
             "client_assertion exp is too far in the future",
@@ -1750,6 +1756,17 @@ fn validate_assertion_lifetime(claims: &serde_json::Value) -> Result<(), OAuth2E
     Ok(())
 }
 
+/// Keep the JTI through the last second accepted by `decode_expiring`,
+/// including jsonwebtoken's default skew. Both stores use this same deadline.
+fn assertion_deadline(claims: &serde_json::Value) -> Result<i64, OAuth2Error> {
+    let leeway = jsonwebtoken::Validation::default().leeway as i64;
+    claims
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .and_then(|exp| exp.checked_add(leeway + 1))
+        .ok_or_else(|| OAuth2Error::invalid_client("client_assertion invalid exp claim"))
+}
+
 /// Shared-state replay check for client assertions (RFC 7523 §3 item 7).
 ///
 /// Reuses the storage-backed `dpop_jtis` table with a namespaced key so that
@@ -1768,13 +1785,10 @@ async fn enforce_jti_replay_persistent(
     let jti = claims.get("jti").and_then(|v| v.as_str()).ok_or_else(|| {
         OAuth2Error::invalid_client("client_assertion missing required jti claim")
     })?;
-    let exp = claims
-        .get("exp")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| OAuth2Error::invalid_client("client_assertion missing exp claim"))?;
     let key = format!("assertion:{client_id}\0{jti}");
-    let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(exp, 0)
-        .ok_or_else(|| OAuth2Error::invalid_client("client_assertion exp is out of range"))?;
+    let expires_at =
+        chrono::DateTime::<chrono::Utc>::from_timestamp(assertion_deadline(claims)?, 0)
+            .ok_or_else(|| OAuth2Error::invalid_client("client_assertion exp is out of range"))?;
     if storage.dpop_jti_check_and_insert(&key, expires_at).await? {
         Ok(())
     } else {
@@ -1801,18 +1815,15 @@ pub(crate) fn enforce_jti_replay(
     let jti = claims.get("jti").and_then(|v| v.as_str()).ok_or_else(|| {
         OAuth2Error::invalid_client("client_assertion missing required jti claim (RFC 7523 §3)")
     })?;
-    let exp = claims
-        .get("exp")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| OAuth2Error::invalid_client("client_assertion missing exp claim"))?;
-    // `exp` has already been checked by `jsonwebtoken::decode` so we know
-    // it is in the future; convert to a TTL for the replay guard.
-    let now = chrono::Utc::now().timestamp();
-    let remaining_secs = (exp - now).max(0) as u64;
-    let ttl = std::time::Duration::from_secs(remaining_secs);
+    let deadline = assertion_deadline(claims)?;
+    let remaining_secs = deadline.saturating_sub(oauth2_core::clock::now_timestamp());
+    if remaining_secs <= 0 {
+        return Err(OAuth2Error::invalid_client("client_assertion has expired"));
+    }
+    let ttl = std::time::Duration::from_secs(remaining_secs as u64);
 
     use crate::security::jti_replay::ObserveResult;
-    match jti_replay_guard().observe(subject, jti, ttl) {
+    match jti_replay_guard().observe(&format!("{subject}\0{jti}"), ttl) {
         ObserveResult::Fresh => Ok(()),
         ObserveResult::CapacityExhausted => Err(OAuth2Error::invalid_client(
             "client_assertion replay guard is at capacity; retry later",

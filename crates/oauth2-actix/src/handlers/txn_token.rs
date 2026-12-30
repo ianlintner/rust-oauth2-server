@@ -66,6 +66,12 @@ pub(crate) struct TxnTokenClaims {
     pub principal: Option<String>,
 }
 
+impl oauth2_core::ExpiringClaims for TxnTokenClaims {
+    fn expiration(&self) -> Option<i64> {
+        Some(self.exp)
+    }
+}
+
 /// Authenticate a transaction token from its signature alone — the only way
 /// there is, since txn tokens are never persisted.
 ///
@@ -102,7 +108,7 @@ pub(crate) fn verify_txn_token(
             "transaction token audience does not match trust domain",
         ));
     }
-    if claims.exp <= chrono::Utc::now().timestamp() {
+    if claims.exp <= oauth2_core::clock::now_timestamp() {
         return Err(OAuth2Error::invalid_grant("transaction token is expired"));
     }
     Ok(claims)
@@ -225,7 +231,7 @@ pub(crate) async fn issue(ctx: &ExchangeContext) -> Result<HttpResponse, OAuth2E
     };
     let principal = actor.as_ref().map(|_| sub.clone());
 
-    let now = chrono::Utc::now().timestamp();
+    let now = oauth2_core::clock::now_timestamp();
     let expires_in = ctx.config.txn_token_ttl_secs;
     let claims = TxnTokenClaims {
         iss: ctx.oidc_config.issuer.clone(),

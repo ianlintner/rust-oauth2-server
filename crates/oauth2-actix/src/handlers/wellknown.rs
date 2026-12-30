@@ -432,21 +432,25 @@ pub async fn userinfo(
                     conformance.as_ref(),
                 ) || client.as_ref().is_some_and(|c| c.dpop_nonce_required);
                 let active_nonce_issuer: Option<&crate::handlers::dpop_nonce::DpopNonceIssuer> = if nonce_required {
-                    dpop_nonce_issuer.as_ref().map(|d| d.as_ref())
+                    let Some(issuer) = dpop_nonce_issuer.as_ref().map(web::Data::get_ref) else {
+                        return Ok(invalid_dpop_token());
+                    };
+                    Some(issuer)
                 } else {
                     None
                 };
-                let validated = match crate::handlers::dpop::validate_dpop_proof_with_nonce(
+                match crate::handlers::dpop::validate_bound_dpop_proof(
                     &dpop_str,
                     method,
                     &htu,
                     replay_store,
                     Some(&token_str),
+                    Some(&expected_jkt),
                     active_nonce_issuer,
                 )
                 .await
                 {
-                    Ok(v) => v,
+                    Ok(_) => (),
                     Err(e) if e.error == "use_dpop_nonce" => {
                         let Some(issuer) = active_nonce_issuer else {
                             return Ok(invalid_dpop_token());
@@ -462,17 +466,7 @@ pub async fn userinfo(
                     }
                     Err(_) => return Ok(invalid_dpop_token()),
                 };
-                // Constant-time thumbprint comparison against the token's `jkt`.
-                use subtle::ConstantTimeEq as _;
-                if validated.jkt.as_bytes().ct_eq(expected_jkt.as_bytes()).unwrap_u8() != 1 {
-                    return Ok(invalid_dpop_token());
-                }
-                if nonce_required {
-                    match active_nonce_issuer {
-                        Some(issuer) => dpop_nonce_value = Some(issuer.issue()),
-                        None => return Ok(invalid_dpop_token()),
-                    }
-                }
+                dpop_nonce_value = active_nonce_issuer.map(|issuer| issuer.issue());
             }
 
             // RFC 8705 §3: enforce client-certificate confirmation (`cnf.x5t#S256`)

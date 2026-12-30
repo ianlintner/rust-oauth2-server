@@ -291,6 +291,32 @@ async fn conformance_mode_serves_seeded_flow_end_to_end() {
     assert_eq!(header.alg, jsonwebtoken::Algorithm::RS256);
     assert_eq!(header.kid.as_deref(), Some("conf-rs256"));
 
+    // Redeem a live refresh JWT, then age the rotated one beyond its own
+    // signed expiry (not the much shorter lifetime of the access-token row).
+    let refresh = |value: &str| {
+        post_form(
+            &http(),
+            &format!("{base}/oauth/token"),
+            &[("grant_type", "refresh_token"), ("refresh_token", value)],
+        )
+        .basic_auth("client-a", Some("test-only-secret"))
+        .send()
+    };
+    let rotated = refresh(token_body["refresh_token"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rotated.status(), 200);
+    let rotated: serde_json::Value = rotated.json().await.unwrap();
+    let rt = rotated["refresh_token"].as_str().unwrap();
+    let claims = oauth2_core::Claims::decode_unverified(rt).unwrap();
+    let now = advance_clock(&base, claims.exp - claims.iat + 61).await;
+    assert!(now > claims.exp + 60);
+    let expired = refresh(rt).await.unwrap();
+    assert_eq!(expired.status(), 400);
+    let err: serde_json::Value = expired.json().await.unwrap();
+    assert_eq!(err["error"], "invalid_grant");
+    assert_eq!(err["error_description"], "Refresh token is expired");
+
     // The seed replaces the default admin/changeme account: in conformance
     // mode only seeded identities exist, so admin/changeme must be rejected.
     let admin = post_form(
@@ -528,9 +554,10 @@ async fn v2_capabilities_and_dpop_nonce_mode_in_conformance_mode() {
 
     // Malformed toggle bodies are 400.
     for body in [
-        r#"{"advance_seconds": -1}"#,
-        r#"{"advance_seconds": 1.5}"#,
-        r#"{"advance_seconds": 1, "x": 2}"#,
+        r#"{}"#,
+        r#"{"required": 1}"#,
+        r#"{"required": "true"}"#,
+        r#"{"required": true, "x": 2}"#,
     ] {
         let r = http()
             .post(format!("{base}/conformance/dpop-nonce"))
@@ -1073,15 +1100,8 @@ async fn userinfo_dpop_ath_and_key_binding() {
     assert_eq!(dpop_get(&htu, &format!("Bearer {at}"), None).await.0, 401);
     // RFC 9449 §6.2: introspection of a DPoP-bound token reports token_type DPoP.
     let iurl = format!("{base}/oauth/introspect");
-    let ip = dpop_proof_ex(
-        "POST",
-        &iurl,
-        &[("ath", ath.clone().into()), ("jti", "i1".into())],
-        0,
-    );
     let ib: serde_json::Value = post_form(&h, &iurl, &[("token", at.as_str())])
         .basic_auth("client-a", Some("test-only-secret"))
-        .header("DPoP", ip)
         .send()
         .await
         .unwrap()
@@ -1096,6 +1116,13 @@ async fn userinfo_dpop_ath_and_key_binding() {
         &serde_json::json!({"required": true}),
     )
     .await;
+    let (st, wrong) = dpop_get(&htu, &auth, Some(&p("wrong", Some(&ath), None, 1))).await;
+    assert_eq!(st, 401);
+    assert!(wrong["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .contains("invalid_token"));
+    assert!(!wrong.contains_key("dpop-nonce"));
     let (st, hh) = dpop_get(&htu, &auth, Some(&p("ch", Some(&ath), None, 0))).await;
     assert_eq!(st, 401);
     assert!(hh["www-authenticate"]
@@ -1104,17 +1131,43 @@ async fn userinfo_dpop_ath_and_key_binding() {
         .contains("use_dpop_nonce"));
     assert_eq!(hh["cache-control"], "no-store");
     let nonce = hh["dpop-nonce"].to_str().unwrap().to_string();
+    // A valid nonce does not let the wrong key consume the legitimate JTI.
+    assert_eq!(
+        dpop_get(&htu, &auth, Some(&p("ch2", Some(&ath), Some(&nonce), 1)))
+            .await
+            .0,
+        401
+    );
     assert_eq!(
         dpop_get(&htu, &auth, Some(&p("ch2", Some(&ath), Some(&nonce), 0)))
             .await
             .0,
         200
     );
-    post_json(
-        &format!("{base}/conformance/dpop-nonce"),
-        &serde_json::json!({"required": false}),
-    )
-    .await;
+    // Age both the issued nonce and iat, but not the access token.
+    let now = advance_clock(&base, 900).await;
+    let stale = p("aged", Some(&ath), Some(&nonce), 0);
+    let (st, hdr) = dpop_get(&htu, &auth, Some(&stale)).await;
+    assert_eq!(st, 401);
+    assert!(hdr["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .contains("use_dpop_nonce"));
+    let replacement = hdr["dpop-nonce"].to_str().unwrap();
+    assert_ne!(replacement, nonce);
+    let retry = dpop_proof_ex(
+        "GET",
+        &htu,
+        &[
+            ("jti", "aged".into()),
+            ("ath", ath.into()),
+            ("nonce", replacement.into()),
+            ("iat", now.into()),
+        ],
+        0,
+    );
+    assert_eq!(dpop_get(&htu, &auth, Some(&retry)).await.0, 200);
+    assert_eq!(dpop_get(&htu, &auth, Some(&retry)).await.0, 401);
 }
 
 /// Per-client `dpop_nonce_required` on `/oauth/userinfo` via `storage.get_client`,
@@ -1202,6 +1255,15 @@ async fn userinfo_per_client_dpop_nonce_and_token_lookup_fail_closed() {
             .insert_header(("DPoP", p))
             .to_request()
     };
+    let wrong = dpop_proof_ex(
+        "GET",
+        &htu,
+        &[("jti", "pc-wrong".into()), ("ath", ath.clone().into())],
+        1,
+    );
+    let wrong = test::call_service(&app, ui_req(&wrong)).await;
+    assert_eq!(wrong.status(), 401);
+    assert!(!wrong.headers().contains_key("dpop-nonce"));
     let p1 = dpop_proof_ex(
         "GET",
         &htu,
@@ -1269,6 +1331,88 @@ async fn userinfo_per_client_dpop_nonce_and_token_lookup_fail_closed() {
     assert_eq!(test::call_service(&tok_app, req).await.status(), 500);
 }
 
+async fn advance_clock(base: &str, seconds: i64) -> i64 {
+    let response = post_json(
+        &format!("{base}/conformance/clock"),
+        &serde_json::json!({"advance_seconds": seconds}),
+    )
+    .await;
+    response["now"].as_i64().expect("clock timestamp")
+}
+
+#[tokio::test]
+async fn test_clock_signed_request_and_assertion_lifetimes() {
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let seed = dir.path().join("jwt.yaml");
+    let (pem, jwk, _) = &dpop_keys()[0];
+    std::fs::write(&seed, json!({
+        "issuer": format!("http://127.0.0.1:{port}"),
+        "clients": [{ "client_id": "signed", "token_endpoint_auth_method": "private_key_jwt",
+            "redirect_uris": ["https://client.example/callback"],
+            "grant_types": ["authorization_code", "client_credentials"], "jwks": {"keys": [jwk]} }],
+        "users": [{"username": "alice", "password": "test-only-password"}]
+    }).to_string()).unwrap();
+    let (base, mut server) = spawn_conformance(port, &seed);
+    wait_ready(&base, &mut server).await;
+    let key = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+    let sign = |claims| encode(&Header::new(Algorithm::RS256), &claims, &key).unwrap();
+    let initial = advance_clock(&base, 0).await;
+    let jar = sign(
+        json!({"iss": "signed", "aud": format!("{base}/oauth/authorize"),
+        "response_type": "code", "redirect_uri": "https://client.example/callback", "scope": "openid",
+        "exp": initial + 120, "code_challenge": CHALLENGE, "code_challenge_method": "S256"}),
+    );
+    let authorize = || {
+        http().get(format!("{base}/oauth/authorize?client_id=signed&request={jar}&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback")).send()
+    };
+    assert_eq!(authorize().await.unwrap().status(), 302);
+    let assertion = |jti: &str, now: i64| {
+        sign(json!({"iss":"signed", "sub":"signed", "aud":base,
+        "iat":now, "exp":now + 120, "jti":jti}))
+    };
+    let redeem = |jwt: &str| {
+        post_form(
+            &http(),
+            &format!("{base}/oauth/token"),
+            &[
+                ("client_id", "signed"),
+                ("grant_type", "client_credentials"),
+                (
+                    "client_assertion_type",
+                    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                ),
+                ("client_assertion", jwt),
+            ],
+        )
+        .send()
+    };
+    let first = assertion("reused", initial);
+    assert_eq!(redeem(&first).await.unwrap().status(), 200);
+    advance_clock(&base, 60).await;
+    assert_eq!(redeem(&first).await.unwrap().status(), 401);
+    let now = advance_clock(&base, 600).await;
+    let jar_error = authorize().await.unwrap();
+    assert_eq!(jar_error.status(), 400);
+    assert_eq!(
+        jar_error.json::<serde_json::Value>().await.unwrap()["error"],
+        "invalid_request_object"
+    );
+    assert_eq!(
+        redeem(&assertion("unused", initial))
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    // Both local and SQL replay entries must have aged; a new assertion is valid.
+    let replacement = assertion("reused", now);
+    assert_eq!(redeem(&replacement).await.unwrap().status(), 200);
+    assert_eq!(redeem(&replacement).await.unwrap().status(), 401);
+}
+
 #[tokio::test]
 async fn test_clock_advances_expiry_and_nonce_before_iat() {
     let dir = tempfile::tempdir().unwrap();
@@ -1280,6 +1424,9 @@ async fn test_clock_advances_expiry_and_nonce_before_iat() {
     let clock_url = format!("{base}/conformance/clock");
     for body in [
         r#"{"advance_seconds": -1}"#,
+        r#"{"advance_seconds": 31536001}"#,
+        r#"{"advance_seconds": false}"#,
+        r#"{"advance_seconds": "60"}"#,
         r#"{"advance_seconds": 1.5}"#,
         r#"{"advance_seconds": 1, "x": 2}"#,
     ] {
@@ -1299,94 +1446,120 @@ async fn test_clock_advances_expiry_and_nonce_before_iat() {
     .await;
     let tok: serde_json::Value = serde_json::from_str(&ok.text().await.unwrap()).unwrap();
     let at = tok["access_token"].as_str().unwrap().to_string();
-    let introspect = |h: &reqwest::Client, base: &str, at: &str, jti: &str| {
-        let iurl = format!("{base}/oauth/introspect");
-        let proof = dpop_proof_ex(
-            "POST",
-            &iurl,
-            &[("ath", ath_of(at).into()), ("jti", jti.into())],
-            0,
-        );
-        post_form(h, &iurl, &[("token", at)])
-            .basic_auth("client-cc", Some("test-only-cc-secret"))
-            .header("DPoP", proof)
+    // A resource server authenticates itself; it does not hold the client's key.
+    let introspect = |id: &'static str, secret: &'static str| {
+        post_form(&h, &format!("{base}/oauth/introspect"), &[("token", &at)])
+            .basic_auth(id, Some(secret))
             .send()
     };
+    let owner = || introspect("client-cc", "test-only-cc-secret");
+    let active: serde_json::Value = owner().await.unwrap().json().await.unwrap();
+    assert_eq!(active["active"], true);
+    assert_eq!(active["token_type"], "DPoP");
     assert_eq!(
-        introspect(&h, &base, &at, "intro-1")
-            .await
-            .unwrap()
-            .json::<serde_json::Value>()
-            .await
-            .unwrap()["active"],
-        true
+        introspect("client-cc", "wrong").await.unwrap().status(),
+        401
     );
-    assert!(
-        post_json(&clock_url, &serde_json::json!({"advance_seconds": 3600})).await["now"].is_i64()
-    );
-    let stale_error = |on: bool, jti: &'static str| {
-        let base = base.clone();
-        async move {
-            let nurl = format!("{base}/conformance/dpop-nonce");
-            post_json(&nurl, &serde_json::json!({"required": on})).await;
-            let r = cc_token(
-                &base,
-                &dpop_proof(&format!("{base}/oauth/token"), jti, None),
-            )
-            .await;
-            assert_eq!(r.status(), 400);
-            let has_nonce = r.headers().contains_key("dpop-nonce");
-            let v: serde_json::Value = r.json().await.unwrap();
-            (has_nonce, v["error"].as_str().unwrap().to_string())
-        }
-    };
-    assert_eq!(
-        stale_error(true, "jti-stale-on").await,
-        (true, "use_dpop_nonce".into())
-    );
-    assert_eq!(
-        stale_error(false, "jti-stale-off").await,
-        (false, "invalid_dpop_proof".into())
-    );
-    post_json(&clock_url, &serde_json::json!({"advance_seconds": 7200})).await;
-    assert_eq!(
-        introspect(&h, &base, &at, "intro-2")
-            .await
-            .unwrap()
-            .json::<serde_json::Value>()
-            .await
-            .unwrap()["active"],
-        false
-    );
-    let par = post_form(
-        &h,
-        &format!("{base}/oauth/par"),
-        &[
-            ("response_type", "code"),
-            ("client_id", "client-par"),
-            ("redirect_uri", "https://client.example/callback"),
-            ("scope", "openid"),
-        ],
-    )
-    .basic_auth("client-par", Some("test-only-par-secret"))
-    .send()
-    .await
-    .unwrap()
-    .json::<serde_json::Value>()
-    .await
-    .unwrap();
-    let uri = par["request_uri"].as_str().unwrap().to_string();
-    post_json(&clock_url, &serde_json::json!({"advance_seconds": 61})).await;
-    let expired = h
-        .get(format!("{base}/oauth/authorize?request_uri={uri}"))
-        .send()
+    let other: serde_json::Value = introspect("client-par", "test-only-par-secret")
+        .await
+        .unwrap()
+        .json()
         .await
         .unwrap();
+    assert_eq!(other, serde_json::json!({"active": false}));
+
+    let toggle = format!("{base}/conformance/dpop-nonce");
+    post_json(&toggle, &serde_json::json!({"required": true})).await;
+    let htu = format!("{base}/oauth/token");
+    let initial = cc_token(&base, &dpop_proof(&htu, "issue", None)).await;
+    assert_eq!(initial.status(), 400);
+    let nonce = initial.headers()["dpop-nonce"].to_str().unwrap();
+    let stale = dpop_proof(&htu, "stale", Some(nonce));
+    let before = advance_clock(&base, 0).await;
+    let now = advance_clock(&base, 3600).await;
+    assert!(now >= before + 3600);
+    let r = cc_token(&base, &stale).await;
+    assert_eq!(r.status(), 400);
+    let replacement = r.headers()["dpop-nonce"].to_str().unwrap().to_owned();
+    assert_ne!(replacement, nonce);
     assert_eq!(
-        expired.status(),
-        400,
-        "expired request_uri must be rejected"
+        r.json::<serde_json::Value>().await.unwrap()["error"],
+        "use_dpop_nonce"
     );
+    let retry = dpop_proof_ex(
+        "POST",
+        &htu,
+        &[
+            ("jti", "stale".into()),
+            ("nonce", replacement.into()),
+            ("iat", now.into()),
+        ],
+        0,
+    );
+    assert_eq!(cc_token(&base, &retry).await.status(), 200);
+    post_json(&toggle, &serde_json::json!({"required": false})).await;
+    let r = cc_token(&base, &dpop_proof(&htu, "nonce-off", None)).await;
+    assert_eq!(r.status(), 400);
+    assert!(!r.headers().contains_key("dpop-nonce"));
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["error"],
+        "invalid_dpop_proof"
+    );
+    let now = advance_clock(&base, 3600).await;
+    assert!(now >= before + 7200 && now > active["exp"].as_i64().unwrap());
+    let inactive: serde_json::Value = owner().await.unwrap().json().await.unwrap();
+    assert_eq!(inactive, serde_json::json!({"active": false}));
+}
+
+#[tokio::test]
+async fn test_clock_expires_par_and_device_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let seed = v2_seed_file(&dir, port);
+    let (base, mut server) = spawn_conformance(port, &seed);
+    wait_ready(&base, &mut server).await;
+    let h = http();
+    let push = || async {
+        let par = post_form(
+            &h,
+            &format!("{base}/oauth/par"),
+            &[
+                ("response_type", "code"),
+                ("client_id", "client-par"),
+                ("code_challenge", CHALLENGE),
+                ("code_challenge_method", "S256"),
+                ("redirect_uri", "https://client.example/callback"),
+                ("scope", "openid"),
+            ],
+        )
+        .basic_auth("client-par", Some("test-only-par-secret"))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+        par["request_uri"].as_str().unwrap().to_string()
+    };
+    let resolve = |uri: &str| {
+        h.get(format!(
+            "{base}/oauth/authorize?client_id=client-par&response_type=code&request_uri={uri}"
+        ))
+        .send()
+    };
+    let fresh = resolve(&push().await).await.unwrap();
+    assert_eq!(fresh.status(), 302);
+    assert!(fresh.headers()["location"]
+        .to_str()
+        .unwrap()
+        .contains("login"));
+    let uri = push().await;
+    advance_clock(&base, 61).await;
+    let expired = resolve(&uri).await.unwrap();
+    assert_eq!(expired.status(), 400);
+    let error: serde_json::Value = expired.json().await.unwrap();
+    assert_eq!(error["error"], "invalid_request");
+    assert_eq!(error["error_description"], "Unknown or expired request_uri");
     let dev = post_form(
         &h,
         &format!("{base}/oauth/device_authorization"),
@@ -1424,7 +1597,10 @@ async fn test_clock_advances_expiry_and_nonce_before_iat() {
     assert_eq!(first["error"], "authorization_pending", "{first}");
     let fast = poll!(&dc);
     assert_eq!(fast["error"], "slow_down", "{fast}");
-    post_json(&clock_url, &serde_json::json!({"advance_seconds": 30})).await;
+    advance_clock(&base, 30).await;
     let cleared = poll!(&dc);
     assert_eq!(cleared["error"], "authorization_pending", "{cleared}");
+    advance_clock(&base, dev["expires_in"].as_i64().unwrap() + 1).await;
+    let expired = poll!(&dc);
+    assert_eq!(expired["error"], "expired_token", "{expired}");
 }

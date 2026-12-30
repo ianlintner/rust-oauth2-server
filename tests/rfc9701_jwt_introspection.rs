@@ -192,6 +192,15 @@ async fn issue_token(ctx: &Ctx, client_id: &str) -> String {
 }
 
 async fn issue_token_for_resources(ctx: &Ctx, client_id: &str, resources: Vec<String>) -> String {
+    issue_with_binding(ctx, client_id, resources, None).await
+}
+
+async fn issue_with_binding(
+    ctx: &Ctx,
+    client_id: &str,
+    resources: Vec<String>,
+    cnf: Option<serde_json::Value>,
+) -> String {
     let token = ctx
         .token_pool
         .route(client_id)
@@ -202,7 +211,7 @@ async fn issue_token_for_resources(ctx: &Ctx, client_id: &str, resources: Vec<St
             include_refresh: false,
             token_family: None,
             resources,
-            cnf: None,
+            cnf,
             authorization_details: None,
             act: None,
             ttl_override_secs: None,
@@ -303,6 +312,54 @@ async fn jwt_is_asymmetric_signed_with_kid_and_verifies() {
         claims["token_introspection"]["active"].as_bool(),
         Some(true)
     );
+}
+
+/// The resource server authenticates as the audience, not as the DPoP key holder.
+#[actix_web::test]
+async fn signed_dpop_introspection_requires_audience_not_client_key() {
+    let client = |id: &str| {
+        Client::new(
+            id.into(),
+            "test-only-secret".into(),
+            vec![],
+            vec!["client_credentials".into()],
+            "read".into(),
+            id.into(),
+        )
+    };
+    let ctx = setup(vec![client("owner"), client("resource")]).await;
+    let at = issue_with_binding(
+        &ctx,
+        "owner",
+        vec!["resource".into()],
+        Some(serde_json::json!({"jkt":"test-thumbprint"})),
+    )
+    .await;
+    let app = introspect_app!(ctx);
+    let jwks = fetch_jwks!(app);
+    for caller in ["owner", "resource"] {
+        let req = test::TestRequest::post()
+            .uri("/oauth/introspect")
+            .insert_header((ACCEPT, "application/token-introspection+jwt"))
+            .insert_header((
+                actix_web::http::header::AUTHORIZATION,
+                basic_auth(caller, "test-only-secret"),
+            ))
+            .set_form([("token", at.as_str())])
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+        let body = test::read_body(resp).await;
+        let claims = verify_via_jwks(&jwks, std::str::from_utf8(&body).unwrap(), caller);
+        let ti = &claims["token_introspection"];
+        if caller == "resource" {
+            assert_eq!(ti["active"], true);
+            assert_eq!(ti["token_type"], "DPoP");
+            assert_eq!(ti["cnf"]["jkt"], "test-thumbprint");
+        } else {
+            assert_eq!(ti, &serde_json::json!({"active": false}));
+        }
+    }
 }
 
 /// An unknown token yields a JWT whose `token_introspection` is exactly

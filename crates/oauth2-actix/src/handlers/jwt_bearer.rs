@@ -16,7 +16,7 @@
 use actix::Addr;
 use actix_web::{web, HttpResponse, Result};
 use base64::{engine::general_purpose, Engine as _};
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::Value;
 
 use oauth2_config::AgentConfig;
@@ -155,7 +155,7 @@ pub(crate) async fn handle_jwt_bearer_grant(
         .get("iat")
         .and_then(Value::as_i64)
         .ok_or_else(|| OAuth2Error::invalid_grant("assertion iat claim is not a number"))?;
-    if iat > chrono::Utc::now().timestamp() + IAT_SKEW_SECS {
+    if iat > oauth2_core::clock::now_timestamp() + IAT_SKEW_SECS {
         return Err(OAuth2Error::invalid_grant("assertion iat is in the future"));
     }
 
@@ -366,7 +366,7 @@ async fn verify_assertion(
     validation.set_audience(&audiences);
     validation.set_required_spec_claims(&["iss", "sub", "aud", "exp", "iat", "jti"]);
 
-    let data = decode::<Value>(assertion, &key, &validation)
+    let data = oauth2_core::decode_expiring::<Value>(assertion, &key, validation)
         .map_err(|e| OAuth2Error::invalid_grant(&format!("assertion validation failed: {e}")))?;
     Ok(data.claims)
 }

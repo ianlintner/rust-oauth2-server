@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use actix::Addr;
 use actix_web::{web, HttpResponse};
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
@@ -623,7 +623,7 @@ async fn lookup(
 /// [`KeySet`] first and falling back to the configured HS256 secret. `aud` is
 /// deliberately not validated here: the exchange algorithm inspects the
 /// audience itself.
-pub(crate) fn verify_jwt<T: serde::de::DeserializeOwned>(
+pub(crate) fn verify_jwt<T: oauth2_core::ExpiringClaims>(
     raw: &str,
     jwt_secret: &str,
     keyset: Option<&KeySet>,
@@ -663,7 +663,7 @@ pub(crate) fn verify_jwt<T: serde::de::DeserializeOwned>(
     for (key, alg) in candidates {
         let mut validation = Validation::new(alg);
         validation.validate_aud = false;
-        if let Ok(data) = decode::<T>(raw, &key, &validation) {
+        if let Ok(data) = oauth2_core::decode_expiring::<T>(raw, &key, validation) {
             return Ok(data.claims);
         }
     }

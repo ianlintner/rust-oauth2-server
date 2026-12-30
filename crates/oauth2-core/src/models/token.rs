@@ -298,6 +298,54 @@ where
     deserializer.deserialize_option(OptionalAudienceVisitor)
 }
 
+/// NumericDate from a verified JWT. Keep the typed claims (and serde's
+/// duplicate-field checks) rather than decoding a second, unverified payload.
+pub trait ExpiringClaims: serde::de::DeserializeOwned {
+    fn expiration(&self) -> Option<i64>;
+}
+
+impl ExpiringClaims for Claims {
+    fn expiration(&self) -> Option<i64> {
+        Some(self.exp)
+    }
+}
+
+impl ExpiringClaims for IdTokenClaims {
+    fn expiration(&self) -> Option<i64> {
+        Some(self.exp)
+    }
+}
+
+impl ExpiringClaims for serde_json::Value {
+    fn expiration(&self) -> Option<i64> {
+        self.get("exp")?.as_i64()
+    }
+}
+
+/// Verify with the caller's algorithm, issuer, audience and required claims.
+/// Replace only jsonwebtoken's wall-time `exp` check, retaining its skew and
+/// minimum-remaining-life policy. No missing or malformed expiry can pass.
+pub fn decode_expiring<T: ExpiringClaims>(
+    raw: &str,
+    key: &DecodingKey,
+    mut validation: Validation,
+) -> jsonwebtoken::errors::Result<jsonwebtoken::TokenData<T>> {
+    use jsonwebtoken::errors::{Error, ErrorKind};
+    validation.validate_exp = false;
+    let data = jsonwebtoken::decode::<T>(raw, key, &validation)?;
+    let exp = data
+        .claims
+        .expiration()
+        .ok_or_else(|| Error::from(ErrorKind::MissingRequiredClaim("exp".into())))?;
+    let cutoff = i128::from(crate::clock::now_timestamp())
+        + i128::from(validation.reject_tokens_expiring_in_less_than)
+        - i128::from(validation.leeway);
+    if i128::from(exp) < cutoff {
+        return Err(Error::from(ErrorKind::ExpiredSignature));
+    }
+    Ok(data)
+}
+
 impl Claims {
     pub fn new(
         subject: String,
