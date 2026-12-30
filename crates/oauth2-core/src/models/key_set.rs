@@ -63,7 +63,7 @@ impl SigningKey {
     /// Whether this key is still active (not expired).
     pub fn is_active(&self) -> bool {
         match self.expires_at {
-            Some(exp) => Utc::now() < exp,
+            Some(exp) => crate::clock::now() < exp,
             None => true,
         }
     }
@@ -186,7 +186,8 @@ impl KeySet {
     /// algorithm as non-current with an expiration grace period.
     pub fn rotate(&mut self, new_key: SigningKey, grace_period: Duration) {
         let alg = new_key.algorithm;
-        let expires_at = Utc::now() + chrono::Duration::from_std(grace_period).unwrap_or_default();
+        let expires_at =
+            crate::clock::now() + chrono::Duration::from_std(grace_period).unwrap_or_default();
 
         for key in &mut self.keys {
             if key.algorithm == alg && key.is_current {
@@ -200,7 +201,7 @@ impl KeySet {
 
     /// Remove expired keys. Returns the kids of pruned keys.
     pub fn prune_expired(&mut self) -> Vec<String> {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut pruned = Vec::new();
         self.keys.retain(|k| {
             if let Some(exp) = k.expires_at {
@@ -319,7 +320,7 @@ mod tests {
             algorithm: alg,
             key_material: vec![1, 2, 3],
             is_current: current,
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
             expires_at: None,
         }
     }
@@ -346,7 +347,7 @@ mod tests {
                 .as_bytes()
                 .to_vec(),
             is_current: true,
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
             expires_at: None,
         };
         let (n, e) = key.rsa_public_components().unwrap();
@@ -404,7 +405,7 @@ mod tests {
             algorithm: Algorithm::HS256,
             key_material: vec![4, 5, 6],
             is_current: true,
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
             expires_at: None,
         };
         ks.rotate(new, Duration::from_secs(3600));
@@ -419,7 +420,7 @@ mod tests {
     fn prune_expired_removes_old_keys() {
         let mut ks = KeySet::new();
         let mut expired_key = make_key("expired", Algorithm::HS256, false);
-        expired_key.expires_at = Some(Utc::now() - ChronoDuration::hours(1));
+        expired_key.expires_at = Some(crate::clock::now() - ChronoDuration::hours(1));
         ks.add(expired_key);
         ks.add(make_key("current", Algorithm::HS256, true));
 
@@ -433,7 +434,7 @@ mod tests {
         let mut ks = KeySet::new();
         ks.add(make_key("good", Algorithm::HS256, true));
         let mut bad = make_key("bad", Algorithm::RS256, false);
-        bad.expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+        bad.expires_at = Some(crate::clock::now() - ChronoDuration::seconds(1));
         ks.add(bad);
 
         let active = ks.active_keys();

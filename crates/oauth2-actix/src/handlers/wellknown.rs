@@ -413,28 +413,8 @@ pub async fn userinfo(
                     .as_ref()
                     .map(|d| d.as_ref())
                     .unwrap_or_else(|| crate::handlers::dpop::DpopReplayStore::shared_fallback());
-                let validated = match crate::handlers::dpop::validate_dpop_proof(
-                    &dpop_str,
-                    method,
-                    &htu,
-                    replay_store,
-                    Some(&token_str),
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(_) => return Ok(invalid_dpop_token()),
-                };
-                // Constant-time thumbprint comparison against the token's `jkt`.
-                use subtle::ConstantTimeEq as _;
-                if validated.jkt.as_bytes().ct_eq(expected_jkt.as_bytes()).unwrap_u8() != 1 {
-                    return Ok(invalid_dpop_token());
-                }
-                // RFC 9449 §§7.1, 8: nonce policy — forced by conformance
-                // `dpop-nonce-mode`, or the token's client `dpop_nonce_required`.
-                // Fail closed: a failed policy lookup must not silently drop a
-                // required nonce, and a required nonce with no issuer wired
-                // cannot be answered (§8 says the AS MUST use `use_dpop_nonce`).
+                // Resolve the nonce policy BEFORE validation so a stale
+                // nonce surfaces as `use_dpop_nonce` before `iat` / replay.
                 let client = match &storage {
                     Some(s) => match s.get_client(&token.client_id).await {
                         Ok(c) => c,
@@ -451,34 +431,42 @@ pub async fn userinfo(
                 let nonce_required = crate::handlers::conformance::dpop_nonce_forced(
                     conformance.as_ref(),
                 ) || client.as_ref().is_some_and(|c| c.dpop_nonce_required);
-                if nonce_required {
-                    let Some(issuer) = dpop_nonce_issuer.as_deref() else {
-                        tracing::error!(
-                            "DPoP nonce enforcement required but no nonce issuer is configured"
-                        );
+                let active_nonce_issuer: Option<&crate::handlers::dpop_nonce::DpopNonceIssuer> = if nonce_required {
+                    let Some(issuer) = dpop_nonce_issuer.as_ref().map(web::Data::get_ref) else {
                         return Ok(invalid_dpop_token());
                     };
-                    // RFC 9449 §8: when a request needs a nonce the AS answers
-                    // with `error: use_dpop_nonce` and a fresh `DPoP-Nonce`.
-                    // On this resource endpoint the challenge also carries the
-                    // `DPoP` scheme in `WWW-Authenticate` (like `invalid_token`
-                    // above) and `Cache-Control: no-store` so the nonce is not
-                    // cached. The token endpoint answers the same condition
-                    // with `400` (see `oauth::token` / `use_dpop_nonce_response`).
-                    match crate::handlers::dpop::enforce_dpop_nonce(&validated, issuer) {
-                        Ok(()) => dpop_nonce_value = Some(issuer.issue()),
-                        Err(_) => {
-                            return Ok(HttpResponse::Unauthorized()
-                                .insert_header(("WWW-Authenticate", dpop_challenge("use_dpop_nonce")))
-                                .insert_header(("DPoP-Nonce", issuer.issue()))
-                                .insert_header(("Cache-Control", "no-store"))
-                                .json(json!({
-                                    "error": "use_dpop_nonce",
-                                    "error_description": "DPoP proof requires a server-issued nonce"
-                                })));
-                        }
+                    Some(issuer)
+                } else {
+                    None
+                };
+                match crate::handlers::dpop::validate_bound_dpop_proof(
+                    &dpop_str,
+                    method,
+                    &htu,
+                    replay_store,
+                    Some(&token_str),
+                    Some(&expected_jkt),
+                    active_nonce_issuer,
+                )
+                .await
+                {
+                    Ok(_) => (),
+                    Err(e) if e.error == "use_dpop_nonce" => {
+                        let Some(issuer) = active_nonce_issuer else {
+                            return Ok(invalid_dpop_token());
+                        };
+                        return Ok(HttpResponse::Unauthorized()
+                            .insert_header(("WWW-Authenticate", dpop_challenge("use_dpop_nonce")))
+                            .insert_header(("DPoP-Nonce", issuer.issue()))
+                            .insert_header(("Cache-Control", "no-store"))
+                            .json(json!({
+                                "error": "use_dpop_nonce",
+                                "error_description": e.error_description.unwrap_or_else(|| "DPoP proof requires a server-issued nonce".to_string())
+                            })));
                     }
-                }
+                    Err(_) => return Ok(invalid_dpop_token()),
+                };
+                dpop_nonce_value = active_nonce_issuer.map(|issuer| issuer.issue());
             }
 
             // RFC 8705 §3: enforce client-certificate confirmation (`cnf.x5t#S256`)

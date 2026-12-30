@@ -1520,25 +1520,27 @@ impl Storage for SqlxStorage {
         let sort_dir = q.sort_dir_sql();
         let pat = q.search_pattern();
 
-        // Status filter: active / revoked / expired
+        // A single clock sample for the count and the page, including test advances.
+        let now = oauth2_core::clock::now();
         let status = q.status.as_deref().unwrap_or("all");
 
         let (total, items) = match self.read_pool() {
             DatabasePool::Sqlite(pool) => {
-                let status_clause = match status {
-                    "active" => " AND revoked = 0 AND expires_at > datetime('now')",
-                    "revoked" => " AND revoked = 1",
-                    "expired" => " AND revoked = 0 AND expires_at <= datetime('now')",
-                    _ => "",
-                };
-                let where_sql = format!(
-                    "WHERE (LOWER(client_id) LIKE ? OR LOWER(COALESCE(user_id,'')) LIKE ?){}",
-                    status_clause
-                );
+                // SQLite can store either RFC3339 or space-separated timestamps.
+                let where_sql =
+                    "WHERE (LOWER(client_id) LIKE ? OR LOWER(COALESCE(user_id,'')) LIKE ?)
+                    AND CASE ?
+                        WHEN 'active' THEN revoked = 0 AND julianday(expires_at) > julianday(?)
+                        WHEN 'expired' THEN revoked = 0 AND julianday(expires_at) <= julianday(?)
+                        WHEN 'revoked' THEN revoked = 1
+                        ELSE 1 END";
                 let total: i64 =
                     sqlx::query_scalar(&format!("SELECT COUNT(*) FROM tokens {}", where_sql))
                         .bind(&pat)
                         .bind(&pat)
+                        .bind(status)
+                        .bind(now)
+                        .bind(now)
                         .fetch_one(pool)
                         .await?;
 
@@ -1549,6 +1551,9 @@ impl Storage for SqlxStorage {
                 let items = sqlx::query_as::<_, Token>(&sql)
                     .bind(&pat)
                     .bind(&pat)
+                    .bind(status)
+                    .bind(now)
+                    .bind(now)
                     .bind(limit)
                     .bind(offset)
                     .fetch_all(pool)
@@ -1556,28 +1561,29 @@ impl Storage for SqlxStorage {
                 (total, items)
             }
             DatabasePool::Postgres(pool) => {
-                let status_clause = match status {
-                    "active" => " AND revoked = false AND expires_at > NOW()",
-                    "revoked" => " AND revoked = true",
-                    "expired" => " AND revoked = false AND expires_at <= NOW()",
-                    _ => "",
-                };
-                let where_sql = format!(
-                    "WHERE (LOWER(client_id) LIKE $1 OR LOWER(COALESCE(user_id,'')) LIKE $1){}",
-                    status_clause
-                );
+                let where_sql =
+                    "WHERE (LOWER(client_id) LIKE $1 OR LOWER(COALESCE(user_id,'')) LIKE $1)
+                    AND CASE $2::text
+                        WHEN 'active' THEN NOT revoked AND expires_at > $3
+                        WHEN 'expired' THEN NOT revoked AND expires_at <= $3
+                        WHEN 'revoked' THEN revoked
+                        ELSE true END";
                 let total: i64 =
                     sqlx::query_scalar(&format!("SELECT COUNT(*) FROM tokens {}", where_sql))
                         .bind(&pat)
+                        .bind(status)
+                        .bind(now)
                         .fetch_one(pool)
                         .await?;
 
                 let sql = format!(
-                    "SELECT * FROM tokens {} ORDER BY {} {} LIMIT $2 OFFSET $3",
+                    "SELECT * FROM tokens {} ORDER BY {} {} LIMIT $4 OFFSET $5",
                     where_sql, sort_col, sort_dir
                 );
                 let items = sqlx::query_as::<_, Token>(&sql)
                     .bind(&pat)
+                    .bind(status)
+                    .bind(now)
                     .bind(limit)
                     .bind(offset)
                     .fetch_all(pool)
@@ -1618,7 +1624,7 @@ impl Storage for SqlxStorage {
 
     async fn expire_device_authorization(&self, device_code: &str) -> Result<(), OAuth2Error> {
         let device_code = &oauth2_core::at_rest::protect_bearer(device_code);
-        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let past = oauth2_core::clock::now() - chrono::Duration::seconds(1);
         match &self.pool {
             DatabasePool::Sqlite(pool) => {
                 sqlx::query(
@@ -2225,7 +2231,7 @@ impl Storage for SqlxStorage {
         jti: &str,
         expires_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, OAuth2Error> {
-        let now = chrono::Utc::now();
+        let now = oauth2_core::clock::now();
         let inserted = match &self.pool {
             DatabasePool::Sqlite(pool) => {
                 sqlx::query("DELETE FROM dpop_jtis WHERE expires_at < ?")

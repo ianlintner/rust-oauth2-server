@@ -33,7 +33,7 @@
 use actix::Addr;
 use actix_session::Session;
 use actix_web::{web, HttpRequest, HttpResponse, Result};
-use jsonwebtoken::{decode, Algorithm, Validation};
+use jsonwebtoken::{Algorithm, Validation};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -236,10 +236,15 @@ pub async fn transaction_authorization(
     .await?;
 
     // --- 3. Open the pending approval -------------------------------------
-    let now = chrono::Utc::now().timestamp();
+    let now = oauth2_core::clock::now_timestamp();
     // The pending row never outlives the challenge, and never stays open for
     // longer than `MAX_PENDING_SECS` even if the challenge says it may.
-    let expires_in = (verified.exp.min(now + MAX_PENDING_SECS) - now).max(1);
+    if verified.exp <= now {
+        return Err(OAuth2Error::invalid_request(
+            "transaction_challenge has expired",
+        ));
+    }
+    let expires_in = verified.exp.min(now + MAX_PENDING_SECS) - now;
 
     let mut record = TransactionAuthorization::new(
         client_id,
@@ -374,12 +379,22 @@ async fn verify_challenge(
     validation.set_issuer(&[&iss]);
     validation.set_audience(&[our_issuer]);
     validation.set_required_spec_claims(&["iss", "aud", "exp", "iat", "jti"]);
-    let claims = decode::<Value>(challenge, &key, &validation)
+    let claims = oauth2_core::decode_expiring::<Value>(challenge, &key, validation)
         .map_err(|e| {
             OAuth2Error::invalid_request(&format!("transaction_challenge validation failed: {e}"))
         })?
         .claims;
 
+    // Do not consume a JTI for a challenge already in the JWT skew window:
+    // the pending authorization may not outlive its challenge.
+    let exp = claims.get("exp").and_then(Value::as_i64).ok_or_else(|| {
+        OAuth2Error::invalid_request("transaction_challenge exp claim is not a number")
+    })?;
+    if exp <= oauth2_core::clock::now_timestamp() {
+        return Err(OAuth2Error::invalid_request(
+            "transaction_challenge has expired",
+        ));
+    }
     // Single use: a challenge may open exactly one pending approval.
     enforce_jti_replay(&format!("txn-challenge:{iss}"), &claims)
         .map_err(|e| OAuth2Error::invalid_request(e.error_description.as_deref().unwrap_or("")))?;
@@ -435,10 +450,6 @@ async fn verify_challenge(
         }
         None => None,
     };
-
-    let exp = claims.get("exp").and_then(Value::as_i64).ok_or_else(|| {
-        OAuth2Error::invalid_request("transaction_challenge exp claim is not a number")
-    })?;
 
     let acr_values = match claims.get("acr_values") {
         Some(Value::String(value)) => value.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -607,7 +618,8 @@ fn step_up_requirements_satisfied(
         return false;
     }
     if let Some(max_age) = max_age {
-        if !auth_time.is_some_and(|at| chrono::Utc::now().timestamp().saturating_sub(at) <= max_age)
+        if !auth_time
+            .is_some_and(|at| oauth2_core::clock::now_timestamp().saturating_sub(at) <= max_age)
         {
             return false;
         }

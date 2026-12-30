@@ -1,3 +1,4 @@
+use oauth2_core::clock::monotonic_now;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
@@ -431,7 +432,7 @@ impl Handler<ValidateToken> for TokenActor {
         let cached = self
             .token_cache
             .get(&Self::cache_key(&token_normalized))
-            .filter(|ct| ct.inserted_at.elapsed() < cache_ttl)
+            .filter(|ct| monotonic_now().duration_since(ct.inserted_at) < cache_ttl)
             .map(|ct| ct.token.clone());
 
         // Remove expired entry eagerly.
@@ -589,7 +590,7 @@ impl Handler<CacheValidatedToken> for TokenActor {
             Self::cache_key(&msg.access_token),
             CachedToken {
                 token: msg.token,
-                inserted_at: Instant::now(),
+                inserted_at: monotonic_now(),
             },
         );
     }
@@ -1061,7 +1062,8 @@ impl Handler<ValidateRefreshToken> for TokenActor {
                                     if key.algorithm == KeyAlgorithm::RS256 {
                                         val.algorithms = vec![jsonwebtoken::Algorithm::RS256];
                                     }
-                                    jsonwebtoken::decode::<Claims>(&refresh_token, &dk, &val).ok()
+                                    oauth2_core::decode_expiring::<Claims>(&refresh_token, &dk, val)
+                                        .ok()
                                 })
                             }
                             _ => None,
@@ -1069,7 +1071,7 @@ impl Handler<ValidateRefreshToken> for TokenActor {
                         result.is_some()
                     } else {
                         let dk = DecodingKey::from_secret(jwt_secret.as_ref());
-                        jsonwebtoken::decode::<Claims>(&refresh_token, &dk, &val).is_ok()
+                        oauth2_core::decode_expiring::<Claims>(&refresh_token, &dk, val).is_ok()
                     };
 
                     !decoded
@@ -1136,11 +1138,11 @@ impl Handler<ValidateTokenStateless> for TokenActor {
         let created_at = Utc
             .timestamp_opt(claims.iat, 0)
             .single()
-            .unwrap_or_else(Utc::now);
+            .unwrap_or_else(oauth2_core::clock::now);
         let expires_at = Utc
             .timestamp_opt(claims.exp, 0)
             .single()
-            .unwrap_or_else(Utc::now);
+            .unwrap_or_else(oauth2_core::clock::now);
 
         Ok(Token {
             id: claims.jti.clone(),

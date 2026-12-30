@@ -37,14 +37,14 @@ impl DenylistEntry {
             value: value.to_string(),
             reason: reason.to_string(),
             created_by: created_by.to_string(),
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
             expires_at: None,
         }
     }
 
     pub fn is_active(&self) -> bool {
         match self.expires_at {
-            Some(exp) => exp > Utc::now(),
+            Some(exp) => exp > crate::clock::now(),
             None => true,
         }
     }

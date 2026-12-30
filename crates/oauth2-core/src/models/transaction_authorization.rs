@@ -60,7 +60,7 @@ impl TransactionAuthorization {
         authorization_details: String,
         expires_in_seconds: i64,
     ) -> Self {
-        let now = Utc::now();
+        let now = crate::clock::now();
         Self {
             id: Uuid::new_v4().to_string(),
             transaction_authorization_id: Uuid::new_v4().to_string(),
@@ -84,12 +84,12 @@ impl TransactionAuthorization {
     }
 
     pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        crate::clock::now() >= self.expires_at
     }
 
     /// Seconds remaining until expiry, never negative.
     pub fn expires_in(&self) -> i64 {
-        (self.expires_at - Utc::now()).num_seconds().max(0)
+        (self.expires_at - crate::clock::now()).num_seconds().max(0)
     }
 
     /// The stored `authorization_details` parsed back into JSON, falling back

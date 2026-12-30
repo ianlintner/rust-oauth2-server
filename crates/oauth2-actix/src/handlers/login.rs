@@ -314,7 +314,7 @@ pub async fn login_submit(
     // OIDC Core §2: auth_time — time at which the user authentication occurred.
     // Used by `max_age` enforcement in the authorize handler.
     session
-        .insert("auth_time", chrono::Utc::now().timestamp())
+        .insert("auth_time", oauth2_core::clock::now_timestamp())
         .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
     // OIDC BCL §2.2: `sid` + `session_clients` per signed-in user
     start_session_for_user(&session, previous_user.as_deref(), &user.id);
@@ -338,7 +338,7 @@ pub async fn login_submit(
     // A stale (or unstamped) value from an abandoned authorization request must
     // not be replayed on a later unrelated login (login-CSRF hardening).
     let fresh = return_to_ts
-        .is_some_and(|ts| chrono::Utc::now().timestamp() - ts <= RETURN_TO_MAX_AGE_SECS);
+        .is_some_and(|ts| oauth2_core::clock::now_timestamp() - ts <= RETURN_TO_MAX_AGE_SECS);
 
     // Only allow safe relative redirects; anything else falls back to /profile.
     let redirect_url = return_to

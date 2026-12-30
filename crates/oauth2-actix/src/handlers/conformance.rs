@@ -86,7 +86,7 @@ pub fn provider_base_url_configurable(controls: Option<&web::Data<ConformanceCon
 /// Capabilities this server implements unconditionally in conformance mode.
 /// `mtls` and `provider-base-url-configurable` are added conditionally when
 /// their conformance listeners/overrides are configured.
-const CAPABILITIES: &[&str] = &["dpop-nonce-mode", "storage-fault"];
+const CAPABILITIES: &[&str] = &["dpop-nonce-mode", "storage-fault", "test-clock"];
 
 /// `GET /conformance/capabilities`
 pub async fn capabilities(controls: web::Data<ConformanceControls>) -> HttpResponse {
@@ -149,6 +149,33 @@ pub async fn set_storage_fault(
     let enabled = body.enabled;
     controls.set_storage_unhealthy(enabled);
     HttpResponse::Ok().json(json!({ "enabled": enabled }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClockAdvanceBody {
+    advance_seconds: i64,
+}
+
+/// `POST /conformance/clock` with `{"advance_seconds": <i64>}`. Advances the
+/// process-local test clock and returns the new Unix time. Strict body:
+/// exactly one integer field, 0..=31_536_000 (one year).
+pub async fn advance_clock(body: web::Bytes) -> HttpResponse {
+    let parsed = Some(body)
+        .filter(|b| b.len() <= 1024 && b.trim_ascii_start().starts_with(b"{"))
+        .and_then(|body| serde_json::from_slice::<ClockAdvanceBody>(&body).ok());
+    match parsed {
+        Some(ClockAdvanceBody { advance_seconds })
+            if (0..=31_536_000).contains(&advance_seconds) =>
+        {
+            oauth2_core::clock::advance(advance_seconds);
+            HttpResponse::Ok().json(json!({ "now": oauth2_core::clock::now_timestamp() }))
+        }
+        _ => HttpResponse::BadRequest().json(json!({
+            "error": "invalid_request",
+            "error_description": "body must be {\"advance_seconds\": <integer 0..=31536000>}"
+        })),
+    }
 }
 
 #[cfg(test)]
