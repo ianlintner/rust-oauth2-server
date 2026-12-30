@@ -67,6 +67,7 @@ const GRANT_TYPES: &[&str] = &[
     "client_credentials",
     "urn:ietf:params:oauth:grant-type:device_code",
     "urn:ietf:params:oauth:grant-type:jwt-bearer",
+    "urn:ietf:params:oauth:grant-type:token-exchange",
 ];
 
 // ── Seed file model (schemas/seed.schema.json) ──────────────────────────────

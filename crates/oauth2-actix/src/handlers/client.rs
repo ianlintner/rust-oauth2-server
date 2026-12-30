@@ -254,49 +254,60 @@ pub(crate) fn scope_contains_privileged(scope: &str) -> bool {
 /// Common validation for a `ClientRegistration`, shared between the admin
 /// endpoint and the RFC 7591 public endpoint.
 fn validate_registration(reg: &ClientRegistration) -> Result<(), OAuth2Error> {
+    // RFC 7591 §3.2.2 applies to dynamic registration, not the admin endpoint.
+    let invalid_metadata = |err: OAuth2Error| {
+        OAuth2Error::new("invalid_client_metadata", err.error_description.as_deref())
+    };
     // Default grant_types when empty (RFC 7591 §2 default: authorization_code)
     let grant_types = if reg.grant_types.is_empty() {
         vec!["authorization_code".to_string()]
     } else {
         reg.grant_types.clone()
     };
-    validate_grant_types(&grant_types)?;
-    validate_token_endpoint_auth_method(&reg.token_endpoint_auth_method, &grant_types)?;
+    validate_grant_types(&grant_types).map_err(invalid_metadata)?;
+    validate_token_endpoint_auth_method(&reg.token_endpoint_auth_method, &grant_types)
+        .map_err(invalid_metadata)?;
 
     if scope_contains_privileged(&reg.scope) {
-        return Err(OAuth2Error::invalid_request(
-            "requested scope includes a privileged scope that may not be self-registered",
+        return Err(OAuth2Error::new(
+            "invalid_client_metadata",
+            Some("requested scope includes a privileged scope that may not be self-registered"),
         ));
     }
 
     if reg.redirect_uris.is_empty() {
-        return Err(OAuth2Error::invalid_request(
-            "redirect_uris must not be empty",
+        return Err(OAuth2Error::new(
+            "invalid_redirect_uri",
+            Some("redirect_uris must not be empty"),
         ));
     }
     for uri in &reg.redirect_uris {
-        validate_redirect_uri(uri)?;
+        validate_redirect_uri(uri).map_err(|err| {
+            OAuth2Error::new("invalid_redirect_uri", err.error_description.as_deref())
+        })?;
     }
-    validate_logout_uris(reg)?;
+    validate_logout_uris(reg).map_err(invalid_metadata)?;
 
     // private_key_jwt requires a JWKS or JWKS URI
     if reg.token_endpoint_auth_method == "private_key_jwt"
         && reg.jwks.is_none()
         && reg.jwks_uri.as_deref().is_none_or(str::is_empty)
     {
-        return Err(OAuth2Error::invalid_request(
-            "private_key_jwt requires jwks or jwks_uri",
+        return Err(OAuth2Error::new(
+            "invalid_client_metadata",
+            Some("private_key_jwt requires jwks or jwks_uri"),
         ));
     }
 
     // jwks and jwks_uri are mutually exclusive (RFC 7591 §2)
     if reg.jwks.is_some() && reg.jwks_uri.as_deref().is_some_and(|u| !u.is_empty()) {
-        return Err(OAuth2Error::invalid_request(
-            "jwks and jwks_uri are mutually exclusive",
+        return Err(OAuth2Error::new(
+            "invalid_client_metadata",
+            Some("jwks and jwks_uri are mutually exclusive"),
         ));
     }
 
-    validate_san_auth_method(reg)?;
+    validate_san_auth_method(reg).map_err(invalid_metadata)?;
 
     Ok(())
 }

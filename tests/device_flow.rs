@@ -396,3 +396,56 @@ async fn discovery_advertises_device_authorization_endpoint() {
         .iter()
         .any(|v| v == "urn:ietf:params:oauth:grant-type:device_code"));
 }
+
+#[actix_web::test]
+async fn device_flow_validates_form_before_issuing_a_code() {
+    let client = Client::new(
+        "device_client".into(),
+        "device_secret".into(),
+        vec!["https://unused.example/cb".into()],
+        vec!["urn:ietf:params:oauth:grant-type:device_code".into()],
+        "openid read".into(),
+        "device client".into(),
+    );
+    let (_, clients, _, storage, _, _, config) = setup_context(client).await;
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(clients))
+            .app_data(web::Data::new(storage.clone()))
+            .app_data(web::Data::new(config))
+            .route(
+                "/oauth/device_authorization",
+                web::post().to(oauth2_actix::handlers::device::device_authorization),
+            ),
+    )
+    .await;
+    let form = Some("application/x-www-form-urlencoded; charset=UTF-8");
+    for (mime, extra, status) in [
+        (form, b"&scope=openid&scope=read".as_slice(), 400),
+        (form, b"&scope=read&sc%6Fpe=read", 400),
+        (form, b"&ext=&ext=value", 400),
+        (form, b"&ext=\xff", 400),
+        (form, b"&ext=%FF", 400),
+        (Some("text/plain"), b"&scope=read", 415),
+        (None, b"&scope=read", 415),
+        (form, b"&scope=&ext=example", 200),
+    ] {
+        let mut req = test::TestRequest::post().uri("/oauth/device_authorization");
+        if let Some(t) = mime {
+            req = req.insert_header(("Content-Type", t));
+        }
+        let mut body = b"client_id=device_client&client_secret=device_secret".to_vec();
+        body.extend_from_slice(extra);
+        let resp = test::call_service(&app, req.set_payload(body).to_request()).await;
+        assert_eq!(resp.status(), status, "{mime:?} {extra:?}");
+        if status == 400 {
+            let err: OAuth2Error = test::read_body_json(resp).await;
+            assert_eq!(err.error, "invalid_request");
+        } else if status == 200 {
+            let json: serde_json::Value = test::read_body_json(resp).await;
+            let code = json["device_code"].as_str().unwrap();
+            let record = storage.get_device_authorization_by_device_code(code).await;
+            assert_eq!(record.unwrap().unwrap().scope, "read");
+        }
+    }
+}

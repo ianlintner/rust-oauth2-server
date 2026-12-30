@@ -334,6 +334,8 @@ async fn rfc7591_rejects_invalid_redirect_uris() {
         .to_request();
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), 400);
+    let error: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(error["error"], "invalid_redirect_uri");
 
     // Fragment in redirect_uri
     let body = serde_json::json!({
@@ -346,6 +348,22 @@ async fn rfc7591_rejects_invalid_redirect_uris() {
         .to_request();
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), 400);
+    let error: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(error["error"], "invalid_redirect_uri");
+
+    // A valid redirect with invalid metadata must be classified separately.
+    let req = test::TestRequest::post()
+        .uri("/connect/register")
+        .set_json(serde_json::json!({
+            "client_name": "Unsupported Grant",
+            "redirect_uris": ["https://app.example/cb"],
+            "grant_types": ["unsupported_grant"]
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 400);
+    let error: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(error["error"], "invalid_client_metadata");
 }
 
 // ===================================================================

@@ -1894,7 +1894,7 @@ async fn dynamic_register_validates_redirect_uri_scheme() {
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), 400, "redirect_uri {uri:?} must be rejected");
         let body: Value = test::read_body_json(resp).await;
-        assert_eq!(body["error"], "invalid_request");
+        assert_eq!(body["error"], "invalid_redirect_uri");
     }
 
     // RFC 8252 §7.1 private-use schemes must stay registrable: the compliance

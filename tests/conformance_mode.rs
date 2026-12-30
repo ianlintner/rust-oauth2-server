@@ -1604,3 +1604,21 @@ async fn test_clock_expires_par_and_device_codes() {
     let expired = poll!(&dc);
     assert_eq!(expired["error"], "expired_token", "{expired}");
 }
+
+#[tokio::test]
+async fn conformance_seed_accepts_token_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let seed = seed_file(&dir, port);
+    let original = std::fs::read_to_string(&seed).unwrap();
+    let tx = original.replace(
+        "[authorization_code, refresh_token]",
+        "[urn:ietf:params:oauth:grant-type:token-exchange]",
+    );
+    assert_ne!(tx, original);
+    std::fs::write(&seed, tx).unwrap();
+    let (base, mut server) = spawn_conformance(port, &seed);
+    let ready = wait_ready(&base, &mut server).await;
+    assert_eq!(ready["conformance"]["seed_applied"], true);
+    assert_eq!(ready["conformance"]["clients"], 1);
+}

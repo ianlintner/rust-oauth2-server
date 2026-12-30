@@ -319,6 +319,7 @@ pub(crate) async fn authenticate_confidential_client(
                 issuer,
                 resolved_jwks,
                 storage,
+                &[],
             )
             .await
         }
@@ -787,6 +788,13 @@ fn process_jar(
         return Err(OAuth2Error::invalid_request_object(
             "JAR 'iss' claim must equal client_id",
         ));
+    }
+    if let Some(cid_val) = data.claims.get("client_id") {
+        if cid_val.as_str() != Some(client.client_id.as_str()) {
+            return Err(OAuth2Error::invalid_request_object(
+                "JAR 'client_id' claim must equal client_id",
+            ));
+        }
     }
     Ok(data.claims)
 }
@@ -1639,8 +1647,14 @@ async fn validate_jwt_client_assertion(
     issuer: &str,
     resolved_jwks: Option<&serde_json::Value>,
     storage: Option<&dyn oauth2_ports::Storage>,
+    extra_audiences: &[&str],
 ) -> Result<(), OAuth2Error> {
     use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+
+    // Accepted audiences: token endpoint URL and issuer, plus any
+    // endpoint-specific extras (PAR passes its own endpoint URL).
+    let mut accepted_audiences: Vec<&str> = vec![token_endpoint_url, issuer];
+    accepted_audiences.extend(extra_audiences.iter().filter(|a| !a.is_empty()));
 
     let header = jsonwebtoken::decode_header(assertion)
         .map_err(|_| OAuth2Error::invalid_client("Malformed client_assertion JWT"))?;
@@ -1665,7 +1679,7 @@ async fn validate_jwt_client_assertion(
             // `aud` MUST contain the token endpoint URL (RFC 7523 §3). RFC
             // 7523bis additionally allows the issuer identifier of the
             // authorization server; both are compared as exact strings.
-            validation.set_audience(&[token_endpoint_url, issuer]);
+            validation.set_audience(&accepted_audiences);
             validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
             let data =
                 oauth2_core::decode_expiring::<serde_json::Value>(assertion, &key, validation)
@@ -1693,7 +1707,7 @@ async fn validate_jwt_client_assertion(
                 .map_err(OAuth2Error::invalid_client)?;
             let mut validation = Validation::new(header.alg);
             // RFC 7523 §3 / RFC 7523bis: token endpoint URL or issuer.
-            validation.set_audience(&[token_endpoint_url, issuer]);
+            validation.set_audience(&accepted_audiences);
             validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
             let data = oauth2_core::decode_expiring::<serde_json::Value>(
                 assertion,
@@ -3267,6 +3281,7 @@ async fn handle_refresh_token_grant(
 /// Clients POST their authorization request parameters to this endpoint and receive
 /// a `request_uri` (valid for 60 s) to pass to the `/oauth/authorize` endpoint.
 /// This prevents the authorization parameters from being exposed in the browser URL.
+#[expect(clippy::too_many_arguments, reason = "Actix handler extractors")]
 pub async fn par(
     req: HttpRequest,
     body: web::Bytes,
@@ -3275,6 +3290,7 @@ pub async fn par(
     jwks_cache: Option<web::Data<JwksCache>>,
     cimd: Option<web::Data<CimdFetcher>>,
     agent_config: Option<web::Data<oauth2_config::AgentConfig>>,
+    oidc_config: Option<web::Data<OidcConfig>>,
 ) -> Result<HttpResponse, OAuth2Error> {
     // Parse the application/x-www-form-urlencoded body.
     let raw = String::from_utf8(body.to_vec())
@@ -3288,6 +3304,13 @@ pub async fn par(
                 "Duplicate parameter in PAR request",
             ));
         }
+    }
+
+    // RFC 9126 §2.1: `request_uri` MUST NOT be used at the PAR endpoint.
+    if params.contains_key("request_uri") {
+        return Err(OAuth2Error::invalid_request(
+            "request_uri parameter is not allowed at the PAR endpoint",
+        ));
     }
 
     // Required params must be present.
@@ -3316,19 +3339,16 @@ pub async fn par(
 
     // Authenticate confidential clients; public clients are identified by client_id only.
     if !client.is_public() {
-        // This endpoint has no OidcConfig of its own, so the issuer is derived
-        // from the same Host header the endpoint URL is built from.
-        let (token_endpoint_url, par_issuer) = {
-            let host = req
-                .headers()
-                .get(actix_web::http::header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("localhost");
-            (
-                format!("https://{host}/oauth/par"),
-                format!("https://{host}"),
-            )
+        let base_issuer = match &oidc_config {
+            Some(cfg) => cfg.issuer.trim_end_matches('/').to_string(),
+            None => format!(
+                "{}://{}",
+                req.connection_info().scheme(),
+                req.connection_info().host()
+            ),
         };
+        let token_endpoint_url = format!("{base_issuer}/oauth/token");
+        let par_endpoint_url = format!("{base_issuer}/oauth/par");
         let secret_from_body = params.get("client_secret").cloned();
         let basic_creds = parse_client_basic_auth(&req).unwrap_or(None);
         let basic_secret = basic_creds.as_ref().map(|(_, s)| s.as_str()).unwrap_or("");
@@ -3363,9 +3383,10 @@ pub async fn par(
                             &client,
                             &aval,
                             &token_endpoint_url,
-                            &par_issuer,
+                            &base_issuer,
                             resolved_jwks.as_ref(),
                             None, // PAR handlers are built without shared replay storage
+                            &[par_endpoint_url.as_str()],
                         )
                         .await?;
                     } else {

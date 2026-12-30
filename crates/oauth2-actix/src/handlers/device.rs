@@ -1,7 +1,8 @@
 use actix::Addr;
 use actix_session::Session;
-use actix_web::{web, HttpRequest, HttpResponse, Result};
+use actix_web::{web, HttpMessage, HttpRequest, HttpResponse, Result};
 use serde::Deserialize;
+use std::collections::HashMap;
 
 use crate::actors::{ClientActor, GetClient};
 use crate::handlers::login::html_escape;
@@ -71,11 +72,45 @@ fn generate_device_code() -> String {
 
 pub async fn device_authorization(
     req: HttpRequest,
-    form: web::Form<DeviceAuthorizationRequest>,
+    body: web::Bytes,
     client_actor: web::Data<Addr<ClientActor>>,
     storage: web::Data<DynStorage>,
     oidc: web::Data<OidcConfig>,
 ) -> Result<HttpResponse, OAuth2Error> {
+    // Keep the media-type check formerly supplied by the Form extractor.
+    if !req
+        .content_type()
+        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+    {
+        return Ok(HttpResponse::from_error(
+            actix_web::error::UrlencodedError::ContentType,
+        ));
+    }
+    let raw = std::str::from_utf8(&body)
+        .map_err(|_| OAuth2Error::invalid_request("Request body is not valid UTF-8"))?;
+    // The form decoder would otherwise silently replace malformed UTF-8 escapes.
+    if percent_encoding::percent_decode(&body)
+        .decode_utf8()
+        .is_err()
+    {
+        return Err(OAuth2Error::invalid_request("Invalid UTF-8 in form data"));
+    }
+    let mut params = HashMap::new();
+    for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+        if params
+            .insert(key.into_owned(), value.into_owned())
+            .is_some()
+        {
+            return Err(OAuth2Error::invalid_request(
+                "Duplicate parameter in device authorization request",
+            ));
+        }
+    }
+    let form = DeviceAuthorizationRequest {
+        client_id: params.remove("client_id"),
+        client_secret: params.remove("client_secret"),
+        scope: params.remove("scope").filter(|s| !s.is_empty()),
+    };
     let basic = parse_client_basic_auth(&req)?;
     let basic_client_id = basic.as_ref().map(|(id, _)| id.clone());
     let basic_client_secret = basic.as_ref().map(|(_, s)| s.clone());
@@ -96,7 +131,6 @@ pub async fn device_authorization(
 
     let client_secret = form
         .client_secret
-        .clone()
         .or(basic_client_secret)
         .ok_or_else(|| OAuth2Error::invalid_client("Missing client_secret"))?;
 
@@ -121,7 +155,7 @@ pub async fn device_authorization(
         ));
     }
 
-    let scope = form.scope.clone().unwrap_or_else(|| "read".to_string());
+    let scope = form.scope.unwrap_or_else(|| "read".to_string());
 
     let device_code = generate_device_code();
     let user_code = generate_user_code();

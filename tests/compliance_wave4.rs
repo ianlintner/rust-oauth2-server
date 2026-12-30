@@ -889,3 +889,157 @@ async fn wave4_rfc9728_mtls_thumbprint_mismatch_challenge_has_resource_metadata(
     assert!(value.contains("error=\"invalid_token\""), "got: {value}");
     assert!(!value.contains("attacker.example"));
 }
+
+// Exercise the real endpoints with one issuer distinct from the test request host.
+mod request_validation {
+    use super::*;
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    use oauth2_actix::{
+        actors::{AuthActor, ClientActor, TokenActor},
+        handlers::oauth,
+    };
+    use oauth2_core::Client;
+    use oauth2_observability::Metrics;
+    use serde_json::json;
+
+    const CLIENT: &str = "request-validation";
+    const SECRET: &str = "test-only-secret-for-request-validation";
+    const CALLBACK: &str = "https://client.example/cb";
+    const ASSERTION: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+    async fn setup() -> impl FnOnce(&mut web::ServiceConfig) {
+        oauth2_core::at_rest::init_at_rest_key("test-at-rest-key");
+        let db = oauth2_storage_factory::create_storage("sqlite::memory:")
+            .await
+            .unwrap();
+        db.init().await.unwrap();
+        let mut client = Client::new(
+            CLIENT.into(),
+            SECRET.into(),
+            vec![CALLBACK.into()],
+            vec!["client_credentials".into(), "authorization_code".into()],
+            "read".into(),
+            "test".into(),
+        );
+        client.token_endpoint_auth_method = "client_secret_jwt".into();
+        db.save_client(&client).await.unwrap();
+        let oidc = oidc_config();
+        let actor = TokenActor::new(db.clone(), oidc.jwt_secret.clone(), oidc.issuer.clone());
+        move |cfg| {
+            cfg.app_data(web::Data::new(TokenActorPool::new(vec![actor.start()])))
+                .app_data(web::Data::new(ClientActor::new(db.clone()).start()))
+                .app_data(web::Data::new(AuthActor::new(db.clone()).start()))
+                .app_data(web::Data::new(db))
+                .app_data(web::Data::new(oidc))
+                .app_data(web::Data::new(Metrics::new().unwrap()))
+                .route("/oauth/token", web::post().to(oauth::token))
+                .route("/oauth/par", web::post().to(oauth::par))
+                .route("/oauth/authorize", web::get().to(oauth::authorize));
+        }
+    }
+
+    fn signed(mut claims: Value) -> String {
+        let now = chrono::Utc::now().timestamp();
+        claims["iss"] = json!(CLIENT);
+        claims["exp"] = json!(now + 120);
+        claims["iat"] = json!(now);
+        claims["jti"] = json!(uuid::Uuid::new_v4().to_string());
+        encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    #[actix_web::test]
+    async fn par_rejects_request_uri_before_client_lookup() {
+        let app = test::init_service(App::new().configure(setup().await)).await;
+        let req = test::TestRequest::post()
+            .uri("/oauth/par")
+            .set_form([
+                ("client_id", "unknown"),
+                ("response_type", "code"),
+                ("request_uri", ""),
+            ])
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 400);
+        let err: Value = test::read_body_json(resp).await;
+        assert_eq!(err["error"], "invalid_request");
+        assert_eq!(
+            err["error_description"],
+            "request_uri parameter is not allowed at the PAR endpoint"
+        );
+    }
+
+    #[actix_web::test]
+    async fn only_par_accepts_the_par_audience() {
+        let app = test::init_service(App::new().configure(setup().await)).await;
+        for suffix in ["", "/oauth/token", "/oauth/par"] {
+            let aud = format!("{}{suffix}", oidc_config().issuer);
+            for path in ["/oauth/par", "/oauth/token"] {
+                let jwt = signed(json!({"sub":CLIENT, "aud":aud}));
+                let mut form = vec![
+                    ("client_id", CLIENT),
+                    ("client_assertion_type", ASSERTION),
+                    ("client_assertion", jwt.as_str()),
+                ];
+                let expected = if path == "/oauth/par" {
+                    form.extend([("response_type", "code"), ("redirect_uri", CALLBACK)]);
+                    201
+                } else {
+                    form.push(("grant_type", "client_credentials"));
+                    if suffix == "/oauth/par" {
+                        401
+                    } else {
+                        200
+                    }
+                };
+                let req = test::TestRequest::post()
+                    .uri(path)
+                    .set_form(form)
+                    .to_request();
+                let resp = test::call_service(&app, req).await;
+                assert_eq!(resp.status(), expected, "{path} audience {aud}");
+                let body: Value = test::read_body_json(resp).await;
+                match expected {
+                    401 => assert_eq!(body["error"], "invalid_client"),
+                    201 => assert!(body["request_uri"].is_string()),
+                    _ => assert!(body["access_token"].is_string()),
+                }
+            }
+        }
+    }
+
+    #[actix_web::test]
+    async fn jar_client_id_must_match_if_present() {
+        let app = test::init_service(App::new().configure(setup().await)).await;
+        for (id, expected) in [
+            (json!(CLIENT), 302),
+            (json!("other"), 400),
+            (json!(42), 400),
+        ] {
+            let jwt = signed(json!({
+                "client_id": id, "aud": format!("{}/oauth/authorize", oidc_config().issuer),
+                "response_type": "code", "scope": "read", "redirect_uri": CALLBACK,
+                "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "code_challenge_method": "S256"
+            }));
+            let req = test::TestRequest::get()
+                .uri(&format!(
+                    "/oauth/authorize?client_id={CLIENT}&response_type=code&state=s&request={jwt}"
+                ))
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), expected, "client_id {id}");
+            if expected == 400 {
+                let err: Value = test::read_body_json(resp).await;
+                assert_eq!(err["error"], "invalid_request_object");
+                assert_eq!(
+                    err["error_description"],
+                    "JAR 'client_id' claim must equal client_id"
+                );
+            }
+        }
+    }
+}
