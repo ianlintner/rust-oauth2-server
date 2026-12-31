@@ -686,7 +686,7 @@ fn process_jar(
     client: &oauth2_core::Client,
     outer_client_id: &str,
     jar_jwt: &str,
-    authorization_endpoint_url: &str,
+    issuer: &str,
     resolved_jwks: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, OAuth2Error> {
     use jsonwebtoken::{Algorithm, DecodingKey, Validation};
@@ -779,7 +779,8 @@ fn process_jar(
         }
     };
     let mut validation = Validation::new(alg);
-    validation.set_audience(&[authorization_endpoint_url]);
+    // Use the same endpoint as discovery, at both push and redemption.
+    validation.set_audience(&[format!("{}/oauth/authorize", issuer.trim_end_matches('/'))]);
     validation.set_required_spec_claims(&["exp", "iss"]);
     let data = oauth2_core::decode_expiring::<serde_json::Value>(jar_jwt, &key, validation)
         .map_err(|e| {
@@ -974,7 +975,7 @@ pub async fn authorize(
             &client,
             &query.client_id,
             jar_jwt,
-            &format!("{}/oauth/authorize", oidc_config.issuer),
+            &oidc_config.issuer,
             jar_jwks.as_ref(),
         )?;
         let overlay = |key: &str, field: &mut Option<String>| {
@@ -3333,14 +3334,17 @@ pub async fn par(
         }
         credentials.client_secret = Some(secret);
     }
-    match client.token_endpoint_auth_method.as_str() {
-        "none" if client.is_public() && !assertion && credentials.client_secret.is_none() => {}
+    let issuer = oidc_config.as_ref().map(|cfg| cfg.issuer.as_str());
+    let base_issuer = par_issuer(&req, issuer);
+    let resolved_jwks = match client.token_endpoint_auth_method.as_str() {
+        "none" if client.is_public() && !assertion && credentials.client_secret.is_none() => None,
         "client_secret_basic" | "client_secret_post" => {
             let expects_post = client.token_endpoint_auth_method == "client_secret_post";
             let secret = credentials.client_secret.as_deref().unwrap_or_default();
             if expects_post != posted || !client_secret_matches(&client, secret) {
                 return Err(invalid_auth());
             }
+            None
         }
         "client_secret_jwt" | "private_key_jwt" => {
             if !assertion {
@@ -3349,8 +3353,6 @@ pub async fn par(
             let storage = req.app_data::<web::Data<DynStorage>>().ok_or_else(|| {
                 OAuth2Error::new("server_error", Some("PAR assertion storage unavailable"))
             })?;
-            let issuer = oidc_config.as_ref().map(|cfg| cfg.issuer.as_str());
-            let base_issuer = par_issuer(&req, issuer);
             let token_endpoint_url = format!("{base_issuer}/oauth/token");
             let par_endpoint_url = format!("{base_issuer}/oauth/par");
             let resolved_jwks =
@@ -3365,8 +3367,20 @@ pub async fn par(
                 &[par_endpoint_url.as_str()],
             )
             .await?;
+            resolved_jwks
         }
         _ => return Err(invalid_auth()),
+    };
+    // RFC 9126 §3: bind the object before issuing a handle. /authorize will
+    // revalidate it at redemption, including its expiry.
+    if let Some(jar) = params.get("request") {
+        process_jar(
+            &client,
+            &client_id,
+            jar,
+            &base_issuer,
+            resolved_jwks.as_ref(),
+        )?;
     }
     // Store the PAR params and get back a request_uri.
     let request_uri = auth_actor

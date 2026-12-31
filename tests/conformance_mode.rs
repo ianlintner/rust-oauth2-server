@@ -1360,11 +1360,17 @@ async fn test_clock_signed_request_and_assertion_lifetimes() {
     let key = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
     let sign = |claims| encode(&Header::new(Algorithm::RS256), &claims, &key).unwrap();
     let initial = advance_clock(&base, 0).await;
-    let jar = sign(
-        json!({"iss": "signed", "aud": format!("{base}/oauth/authorize"),
-        "response_type": "code", "redirect_uri": "https://client.example/callback", "scope": "openid",
-        "exp": initial + 120, "code_challenge": CHALLENGE, "code_challenge_method": "S256"}),
-    );
+    let jar = sign(json!({
+        "iss": "signed",
+        "client_id": "signed",
+        "aud": format!("{base}/oauth/authorize"),
+        "response_type": "code",
+        "redirect_uri": "https://client.example/callback",
+        "scope": "openid",
+        "exp": initial + 120,
+        "code_challenge": CHALLENGE,
+        "code_challenge_method": "S256",
+    }));
     let authorize = || {
         http().get(format!("{base}/oauth/authorize?client_id=signed&request={jar}&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback")).send()
     };

@@ -43,7 +43,8 @@ fn make_unsigned_jar(claims: Value) -> String {
 }
 
 /// Build an HS256-signed JAR.
-/// Claims must include `iss` (= client_id), `exp`, and `aud` (= authorization endpoint URL).
+/// Valid objects include matching `client_id` and `iss`, plus `exp` and the
+/// authorization endpoint as `aud`. Sign the supplied claims as-is for negative tests.
 fn make_hs256_jar(claims: Value, secret: &str) -> String {
     let header = Header::new(Algorithm::HS256);
     let key = EncodingKey::from_secret(secret.as_bytes());
@@ -173,6 +174,10 @@ macro_rules! session_app {
                     Key::generate(),
                 ))
                 .route("/test/login", web::get().to(test_set_session))
+                .route(
+                    "/oauth/par",
+                    web::post().to(oauth2_actix::handlers::oauth::par),
+                )
                 .app_data(web::Data::new($token_actor))
                 .app_data(web::Data::new($client_actor))
                 .app_data(web::Data::new($auth_actor))
@@ -631,8 +636,7 @@ async fn wave5_jar_confidential_client_hs256_succeeds() {
     let session_cookie = extract_session_cookie(&login_resp);
 
     let challenge = s256_challenge("verifier_jar_hs");
-    // The authorization endpoint URL used for `aud` must match what process_jar() builds:
-    // format!("{}/oauth/authorize", oidc_config.issuer) = "http://localhost/oauth/authorize"
+    // Use the authorization endpoint advertised by discovery as the JAR audience.
     let exp = chrono::Utc::now().timestamp() + 300;
     let mut jar_claims = json!({
         "iss": "client_jar_hs",
@@ -680,6 +684,83 @@ async fn wave5_jar_confidential_client_hs256_succeeds() {
         extract_query_param(loc, "code").is_some(),
         "response must contain a code; Location: {loc}"
     );
+}
+
+/// RFC 9126 §3: a pushed Request Object must identify the client before the
+/// server issues a request_uri, not just when the browser redeems it.
+#[actix_web::test]
+async fn wave5_jar_par_binds_client_before_issuing_handle() {
+    let id = "jar_par";
+    let secret = "jar_par_test_secret";
+    for public in [false, true] {
+        let mut client = Client::new(
+            id.into(),
+            if public { "" } else { secret }.into(),
+            vec!["https://cb.example/cb".into()],
+            vec!["authorization_code".into()],
+            "read".into(),
+            "test".into(),
+        );
+        if public {
+            client.token_endpoint_auth_method = "none".into();
+            client.allow_unsigned_request_object = true;
+        }
+        let (tokens, clients, auth, jwt, metrics, mut config) = setup_context(client).await;
+        // The published authorization endpoint has a single slash, even for this issuer.
+        config.issuer.push('/');
+        let app = session_app!(tokens, clients, auth, jwt, metrics, config);
+        let login = test::TestRequest::get().uri("/test/login").to_request();
+        let cookie = extract_session_cookie(&test::call_service(&app, login).await);
+        let claims = json!({
+            "iss": id,
+            "aud": "http://localhost/oauth/authorize",
+            "exp": chrono::Utc::now().timestamp() + 300,
+            "response_type": "code",
+            "redirect_uri": "https://cb.example/cb",
+            "scope": "read",
+            "code_challenge": s256_challenge("jar_par_verifier"),
+            "code_challenge_method": "S256",
+        });
+        for inner in [None, Some("other"), Some(id)] {
+            let mut claims = claims.clone();
+            if let Some(value) = inner {
+                claims["client_id"] = json!(value);
+            }
+            let jar = if public {
+                make_unsigned_jar(claims)
+            } else {
+                make_hs256_jar(claims, secret)
+            };
+            let mut req = test::TestRequest::post()
+                .uri("/oauth/par")
+                .set_form(json!({"client_id": id, "request": jar}));
+            if !public {
+                let auth = general_purpose::STANDARD.encode(format!("{id}:{secret}"));
+                req = req.insert_header(("Authorization", format!("Basic {auth}")));
+            }
+            let resp = test::call_service(&app, req.to_request()).await;
+            let status = resp.status();
+            let body: Value = test::read_body_json(resp).await;
+            if inner == Some(id) {
+                assert_eq!(status, 201);
+                let handle = body["request_uri"].as_str().unwrap();
+                let browser = test::TestRequest::get()
+                    .uri(&format!(
+                        "/oauth/authorize?client_id={id}&request_uri={handle}"
+                    ))
+                    .insert_header(("Cookie", cookie.as_str()))
+                    .to_request();
+                let done = test::call_service(&app, browser).await;
+                assert_eq!(done.status(), 302);
+                let loc = done.headers().get("location").unwrap().to_str().unwrap();
+                assert!(extract_query_param(loc, "code").is_some());
+            } else {
+                assert_eq!(status, 400, "public={public}, inner={inner:?}");
+                assert_eq!(body["error"], "invalid_request_object");
+                assert!(body.get("request_uri").is_none());
+            }
+        }
+    }
 }
 
 /// RFC 9101 §4: A JAR with a tampered / wrong signature must be rejected.
