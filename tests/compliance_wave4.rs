@@ -1018,10 +1018,10 @@ mod request_validation {
     }
 
     #[actix_web::test]
-    async fn jar_client_id_must_match_if_present() {
+    async fn jar_client_id_must_match_the_outer_client() {
         let app = test::init_service(App::new().configure(setup().await)).await;
-        let ids = [json!(CLIENT), json!("other"), json!(42)];
-        for (id, expected) in ids.into_iter().zip([302, 400, 400]) {
+        for id in [json!(CLIENT), json!("other"), json!(42), Value::Null] {
+            let expected = if id == CLIENT { 302 } else { 400 };
             let (jwt, _) = signed(json!({
                 "client_id": id, "aud": format!("{}/oauth/authorize", oidc_config().issuer),
                 "response_type": "code", "scope": "read", "redirect_uri": CALLBACK,

@@ -504,8 +504,8 @@ async fn wave5_hybrid_no_openid_scope_omits_id_token() {
 
 /// RFC 9101 §4: A public client (token_endpoint_auth_method=none) may send an
 /// unsigned (alg=none) JAR only when it has explicitly opted in via
-/// `allow_unsigned_request_object` (D4).  The JWT payload claims override the
-/// query parameters.
+/// `allow_unsigned_request_object` (D4). The object must still name the same
+/// client as the outer request (RFC 9101 §6.3).
 ///
 /// @rfc 9101
 /// @section 4
@@ -546,25 +546,38 @@ async fn wave5_jar_public_client_unsigned_succeeds_when_opted_in() {
 
     let challenge = s256_challenge("verifier_jar_pub");
     // Build an unsigned JAR whose payload overrides scope and nonce.
-    let jar_claims = json!({
+    let mut jar_claims = json!({
         "redirect_uri": "https://cb.example/cb",
         "scope": "openid read",
         "nonce": "jar_nonce_pub",
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     });
-    let jar = make_unsigned_jar(jar_claims);
+    let request = |jar: &str| {
+        test::TestRequest::get()
+            .uri(&format!(
+                "/oauth/authorize?response_type=code&client_id=client_jar_pub\
+                 &redirect_uri=https%3A%2F%2Fcb.example%2Fcb\
+                 &scope=read&code_challenge={challenge}&code_challenge_method=S256\
+                 &request={jar}"
+            ))
+            .insert_header(("Cookie", session_cookie.as_str()))
+            .to_request()
+    };
 
-    let req = test::TestRequest::get()
-        .uri(&format!(
-            "/oauth/authorize?response_type=code&client_id=client_jar_pub\
-             &redirect_uri=https%3A%2F%2Fcb.example%2Fcb\
-             &scope=read&code_challenge={challenge}&code_challenge_method=S256\
-             &request={jar}"
-        ))
-        .insert_header(("Cookie", session_cookie.as_str()))
-        .to_request();
-    let resp = test::call_service(&app, req).await;
+    let missing_id = make_unsigned_jar(jar_claims.clone());
+    let resp = test::call_service(&app, request(&missing_id)).await;
+    assert_eq!(
+        resp.status(),
+        400,
+        "the outer client_id alone is insufficient"
+    );
+    let error: OAuth2Error = test::read_body_json(resp).await;
+    assert_eq!(error.error, "invalid_request_object");
+
+    jar_claims["client_id"] = json!("client_jar_pub");
+    let jar = make_unsigned_jar(jar_claims);
+    let resp = test::call_service(&app, request(&jar)).await;
 
     assert_eq!(resp.status(), 302, "JAR public client must 302-redirect");
     let loc = resp
@@ -579,8 +592,8 @@ async fn wave5_jar_public_client_unsigned_succeeds_when_opted_in() {
 }
 
 /// RFC 9101 §4: A confidential client may sign the JAR with HS256 using its
-/// client_secret.  The payload claims must include `iss` (= client_id), `exp`,
-/// and `aud` (= authorization endpoint URL).
+/// client_secret. The payload must include `client_id`, `iss` (= client_id),
+/// `exp`, and `aud` (= authorization endpoint URL).
 ///
 /// @rfc 9101
 /// @section 4
@@ -621,7 +634,7 @@ async fn wave5_jar_confidential_client_hs256_succeeds() {
     // The authorization endpoint URL used for `aud` must match what process_jar() builds:
     // format!("{}/oauth/authorize", oidc_config.issuer) = "http://localhost/oauth/authorize"
     let exp = chrono::Utc::now().timestamp() + 300;
-    let jar_claims = json!({
+    let mut jar_claims = json!({
         "iss": "client_jar_hs",
         "aud": "http://localhost/oauth/authorize",
         "exp": exp,
@@ -631,18 +644,31 @@ async fn wave5_jar_confidential_client_hs256_succeeds() {
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     });
-    let jar = make_hs256_jar(jar_claims, client_secret);
+    let request = |jar: &str| {
+        test::TestRequest::get()
+            .uri(&format!(
+                "/oauth/authorize?response_type=code&client_id=client_jar_hs\
+                 &redirect_uri=https%3A%2F%2Fcb.example%2Fcb\
+                 &scope=read&code_challenge={challenge}&code_challenge_method=S256\
+                 &request={jar}"
+            ))
+            .insert_header(("Cookie", session_cookie.as_str()))
+            .to_request()
+    };
 
-    let req = test::TestRequest::get()
-        .uri(&format!(
-            "/oauth/authorize?response_type=code&client_id=client_jar_hs\
-             &redirect_uri=https%3A%2F%2Fcb.example%2Fcb\
-             &scope=read&code_challenge={challenge}&code_challenge_method=S256\
-             &request={jar}"
-        ))
-        .insert_header(("Cookie", session_cookie.as_str()))
-        .to_request();
-    let resp = test::call_service(&app, req).await;
+    let missing_id = make_hs256_jar(jar_claims.clone(), client_secret);
+    let resp = test::call_service(&app, request(&missing_id)).await;
+    assert_eq!(
+        resp.status(),
+        400,
+        "the outer client_id alone is insufficient"
+    );
+    let error: OAuth2Error = test::read_body_json(resp).await;
+    assert_eq!(error.error, "invalid_request_object");
+
+    jar_claims["client_id"] = json!("client_jar_hs");
+    let jar = make_hs256_jar(jar_claims, client_secret);
+    let resp = test::call_service(&app, request(&jar)).await;
 
     assert_eq!(resp.status(), 302, "JAR HS256 must 302-redirect");
     let loc = resp
@@ -687,6 +713,7 @@ async fn wave5_jar_tampered_hs256_is_rejected() {
     let challenge = s256_challenge("verifier_jar_bad");
     let exp = chrono::Utc::now().timestamp() + 300;
     let jar_claims = json!({
+        "client_id": "client_jar_bad",
         "iss": "client_jar_bad",
         "aud": "http://localhost/oauth/authorize",
         "exp": exp,
@@ -763,6 +790,7 @@ async fn wave2_c1_public_client_jar_rejects_non_none_alg_header() {
 
     let challenge = s256_challenge("verifier_c1_pub");
     let jar_claims = json!({
+        "client_id": "client_c1_pub",
         "redirect_uri": "https://cb.example/cb",
         "scope": "openid read",
         "code_challenge": challenge,
@@ -824,6 +852,7 @@ async fn wave2_c1_public_client_jar_rejects_nonempty_signature_with_alg_none() {
 
     let challenge = s256_challenge("verifier_c1_sig");
     let jar_claims = json!({
+        "client_id": "client_c1_sig",
         "redirect_uri": "https://cb.example/cb",
         "scope": "openid read",
         "code_challenge": challenge,

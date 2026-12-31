@@ -11,7 +11,7 @@
 //! * resolves the host itself and refuses special-use IP ranges, then pins the
 //!   connection to those exact addresses so a DNS rebind between the check and
 //!   the fetch cannot reach a private address,
-//! * refuses redirects, caps the response body, and requires a JSON media type.
+//! * disables proxies and redirects, caps the body, and requires a JSON media type.
 //!
 //! Successful documents are cached; failures never are.
 
@@ -152,7 +152,7 @@ impl CimdFetcher {
         let port: u16 = url.port_or_known_default().unwrap_or(443);
         let addrs: Vec<SocketAddr> = self.resolve_host(&host, port).await?;
 
-        let (doc, ttl) = fetch_document(raw_host, &addrs, client_id).await?;
+        let (doc, ttl) = fetch_document(&url, &addrs).await?;
         let client: Client = document_to_client(&doc, client_id, &host)?;
 
         self.store(client_id, &client, ttl)?;
@@ -263,31 +263,35 @@ fn is_dot_segment(segment: &str) -> bool {
     decoded == "." || decoded == ".."
 }
 
-// Special-use address classification now lives in
-// net_policy::is_special_use, shared with the JWKS fetcher so the two guards
-// cannot drift apart.
-/// Fetch and parse the metadata document, returning it with its cache TTL.
-async fn fetch_document(
-    host: &str,
-    addrs: &[SocketAddr],
-    client_id: &str,
-) -> Result<(Value, Duration), OAuth2Error> {
-    // Pinning the already-vetted addresses closes the DNS-rebinding window
-    // between the check above and the connection below.
-    let http_client: reqwest::Client = reqwest::Client::builder()
+/// Fetch the already validated URL directly, using only the vetted addresses.
+async fn fetch_document(url: &Url, addrs: &[SocketAddr]) -> Result<(Value, Duration), OAuth2Error> {
+    let client_id = url.as_str();
+    let port = url.port_or_known_default();
+    if addrs.is_empty() || addrs.iter().any(|addr| Some(addr.port()) != port) {
+        return Err(OAuth2Error::invalid_client(FETCH_FAILED_DESC));
+    }
+
+    // Keep the original authority for Host and TLS, including any trailing dot.
+    // An IP literal skips DNS, so it must match the vetted addresses directly.
+    let builder = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
-        .resolve_to_addrs(host, addrs)
-        .build()
-        .map_err(|e| {
-            OAuth2Error::new(
-                "server_error",
-                Some(&format!("Failed to build HTTP client: {e}")),
-            )
-        })?;
+        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS));
+    let builder = match url.host() {
+        Some(url::Host::Domain(host)) => builder.resolve_to_addrs(host, addrs),
+        Some(url::Host::Ipv4(ip)) if addrs.iter().all(|a| a.ip() == ip) => builder,
+        Some(url::Host::Ipv6(ip)) if addrs.iter().all(|a| a.ip() == ip) => builder,
+        _ => return Err(OAuth2Error::invalid_client(FETCH_FAILED_DESC)),
+    };
+    let http_client = builder.build().map_err(|e| {
+        OAuth2Error::new(
+            "server_error",
+            Some(&format!("Failed to build HTTP client: {e}")),
+        )
+    })?;
 
     let mut response: reqwest::Response = http_client
-        .get(client_id)
+        .get(url.clone())
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
@@ -649,6 +653,39 @@ mod tests {
     // ---------------------------------------------------------------
     // SSRF / host policy
     // ---------------------------------------------------------------
+
+    #[actix_web::test]
+    async fn fetch_requires_matching_address_pins_before_connecting() {
+        let (base, hits) = spawn_server();
+        let url = validate_client_id_url(&format!("{base}/good"), true).unwrap();
+        let port = url.port().unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let wrong_ip = SocketAddr::from(([127, 0, 0, 2], port));
+        let wrong_port = SocketAddr::from(([127, 0, 0, 1], 0));
+
+        for pins in [vec![], vec![addr, wrong_ip], vec![wrong_port]] {
+            let err = fetch_document(&url, &pins).await.unwrap_err();
+            assert_eq!(err.error, "invalid_client");
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+        }
+
+        let (doc, _) = fetch_document(&url, &[addr]).await.unwrap();
+        assert_eq!(doc["client_id"], url.as_str());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[actix_web::test]
+    async fn fetch_pins_the_exact_domain_and_preserves_the_authority() {
+        let (base, hits) = spawn_server();
+        let port = Url::parse(&base).unwrap().port().unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        // Exercise the transport in isolation. This reserved name can only reach
+        // the in-process HTTP fixture via the pin, not ordinary DNS resolution.
+        let url = Url::parse(&format!("http://metadata.invalid.:{port}/good")).unwrap();
+        let (doc, _) = fetch_document(&url, &[addr]).await.unwrap();
+        assert_eq!(doc["client_id"], url.as_str());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
 
     #[actix_web::test]
     async fn resolve_rejects_loopback_without_test_flag() {

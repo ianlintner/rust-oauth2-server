@@ -684,6 +684,7 @@ fn client_verification_key(
 /// Returns the decoded JWT claims on success.
 fn process_jar(
     client: &oauth2_core::Client,
+    outer_client_id: &str,
     jar_jwt: &str,
     authorization_endpoint_url: &str,
     resolved_jwks: Option<&serde_json::Value>,
@@ -697,15 +698,15 @@ fn process_jar(
         ));
     }
 
-    // R-13/D4 keeps legacy objects without client_id; when supplied, it must
-    // identify the outer client even for opt-in unsigned request objects.
+    // RFC 9101 §6.3: bind the object to the exact outer identifier, even for
+    // opted-in unsigned objects. Client resolution can canonicalize a URL.
     let bind = |claims: serde_json::Value| {
-        if let Some(id) = claims.get("client_id") {
-            if id.as_str() != Some(client.client_id.as_str()) {
-                return Err(OAuth2Error::invalid_request_object(
-                    "JAR 'client_id' claim must equal client_id",
-                ));
-            }
+        if outer_client_id != client.client_id
+            || claims.get("client_id").and_then(serde_json::Value::as_str) != Some(outer_client_id)
+        {
+            return Err(OAuth2Error::invalid_request_object(
+                "JAR 'client_id' claim must equal client_id",
+            ));
         }
         Ok(claims)
     };
@@ -971,6 +972,7 @@ pub async fn authorize(
             })?;
         let jar_claims = process_jar(
             &client,
+            &query.client_id,
             jar_jwt,
             &format!("{}/oauth/authorize", oidc_config.issuer),
             jar_jwks.as_ref(),
@@ -3427,10 +3429,16 @@ mod client_auth_tests {
         use serde_json::json;
         let b64 = general_purpose::URL_SAFE_NO_PAD;
         let header = b64.encode(br#"{"alg":"none"}"#);
-        for id in [json!("rp"), json!(42), json!("other"), json!(null)] {
+        for (outer, id) in [
+            ("rp", json!("rp")),
+            ("rp", json!(42)),
+            ("rp", json!("other")),
+            ("rp", json!(null)),
+            ("other", json!("rp")),
+        ] {
             let payload = b64.encode(json!({"client_id": id}).to_string());
-            let result = process_jar(&client, &format!("{header}.{payload}."), "", None);
-            if id == "rp" {
+            let result = process_jar(&client, outer, &format!("{header}.{payload}."), "", None);
+            if outer == "rp" && id == "rp" {
                 assert_eq!(result.unwrap()["client_id"], id);
             } else {
                 assert_eq!(result.unwrap_err().error, "invalid_request_object");
